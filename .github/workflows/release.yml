@@ -91,7 +91,8 @@ jobs:
             pkg-config \
             curl \
             file \
-            python3-pil
+            python3-pil \
+            desktop-file-utils
       - name: Download appimagetool
         run: |
           curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
@@ -111,10 +112,14 @@ jobs:
             dist/*.tar.gz
 
   build-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Build macOS arm64 .dmg
         run: bash packaging/build-macos.sh --target aarch64-apple-darwin
@@ -138,6 +143,11 @@ jobs:
 
   publish-draft-release:
     needs: [build-windows, build-linux, build-macos-arm64, build-macos-x64]
+    if: >-
+      always() &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos-arm64.result == 'success' || needs.build-macos-x64.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
