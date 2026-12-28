@@ -47,6 +47,8 @@ iced = { version = "0.14", default-features = false, features = [
     "image",
     "tokio",
     "advanced-shaping",
+    "x11",
+    "wayland",
 ] }
 keyring = { version = "3.6", features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
 m3u8-rs = "6.0"
