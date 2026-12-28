@@ -453,3 +453,88 @@ fn hundred_track_switch_soak_zero_underruns_zero_rt_allocs() {
     assert_eq!(total_rt_allocs, 0);
     assert_eq!(total_rt_deallocs, 0);
 }
+
+#[test]
+fn solo_fade_out_and_standby_fade_in_are_click_free_and_exact() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let (mut pa, ca) = RingBuffer::new(sr as usize * 4);
+    let (mut pb, cb) = RingBuffer::new(sr as usize * 4);
+    push_all(&mut pa, &fill_sine(sr, 440.0, 0.4, sr as usize * 2));
+    push_all(&mut pb, &fill_sine(sr, 660.0, 0.4, sr as usize * 2));
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca,
+            auto_level_gain: 1.0,
+            make_active: true,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::B,
+            consumer: cb,
+            auto_level_gain: 1.0,
+            make_active: false,
+        })
+        .unwrap();
+
+    let mut warmup = vec![0.0_f32; 1024 * 2];
+    mixer.render_stereo_f32(&mut warmup);
+
+    // Solo fade-out over 0.25s = 12,000 frames must smoothly hit 0 and pause Deck A.
+    cmd_tx
+        .push(MixerCommand::StartFadeOut {
+            duration_secs: 0.25,
+            curve: CrossfadeCurve::Smooth,
+        })
+        .unwrap();
+    let mut fade_out_buf = vec![0.0_f32; 12_000 * 2];
+    mixer.render_stereo_f32(&mut fade_out_buf);
+
+    assert!(!tel.playing.load(Ordering::Relaxed));
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+    assert!(
+        max_adjacent_delta(&fade_out_buf) < 0.12,
+        "solo fade-out click: {}",
+        max_adjacent_delta(&fade_out_buf)
+    );
+    let tail_peak = fade_out_buf[fade_out_buf.len() - 200..]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(tail_peak < 0.02, "expected silent tail, got {tail_peak}");
+
+    // Standby fade-in swap to Deck B over 0.25s must resume cleanly with 0 underruns and no click.
+    cmd_tx
+        .push(MixerCommand::PreemptToStandbyWithFadeIn {
+            duration_secs: 0.25,
+            curve: CrossfadeCurve::Smooth,
+        })
+        .unwrap();
+    let mut fade_in_buf = vec![0.0_f32; 12_000 * 2];
+    mixer.render_stereo_f32(&mut fade_in_buf);
+
+    assert!(tel.playing.load(Ordering::Relaxed));
+    assert_eq!(tel.active_deck.load(Ordering::Relaxed), 1);
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+    assert!(
+        max_adjacent_delta(&fade_in_buf) < 0.12,
+        "standby fade-in click: {}",
+        max_adjacent_delta(&fade_in_buf)
+    );
+    let start_peak = fade_in_buf[..100]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f32, f32::max);
+    let end_peak = fade_in_buf[fade_in_buf.len() - 400..]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(start_peak < 0.05 && end_peak > 0.25);
+
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+}

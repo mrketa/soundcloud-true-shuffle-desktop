@@ -37,6 +37,7 @@ discord-rich-presence = "1.2"
 global-hotkey = "0.11"
 hex = "0.4"
 iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
     "tiny-skia",
     "crisp",
     "web-colors",
@@ -44,7 +45,7 @@ iced = { version = "0.14", default-features = false, features = [
     "canvas",
     "image",
     "tokio",
-    "fira-sans",
+    "advanced-shaping",
 ] }
 keyring = { version = "3.6", features = ["windows-native"] }
 m3u8-rs = "6.0"

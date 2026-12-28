@@ -2,7 +2,7 @@ use iced::mouse;
 use iced::widget::canvas::{Action, Event, Frame, Geometry, Path, Program};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::theme::{BORDER_SUBTLE, TEXT_MUTED};
+use crate::theme::palette_of;
 
 pub const WAVEFORM_BARS: usize = 120;
 
@@ -43,6 +43,7 @@ pub fn default_waveform() -> Vec<f32> {
 pub struct WaveformScrubber<'a, M> {
     pub bars: &'a [f32],
     pub progress: f32,
+    pub reveal: f32,
     pub on_seek: fn(f32) -> M,
 }
 
@@ -61,24 +62,26 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<M>> {
+        let pad_x = 6.0_f32;
+        let track_w = (bounds.width - pad_x * 2.0).max(1.0);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
                     state.dragging = true;
-                    let frac = (pos.x / bounds.width.max(1.0)).clamp(0.0, 1.0);
+                    let frac = ((pos.x - pad_x) / track_w).clamp(0.0, 1.0);
                     return Some(Action::publish((self.on_seek)(frac)).and_capture());
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
                 if let Some(pos) = cursor.position() {
-                    let frac = ((pos.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0);
+                    let frac = ((pos.x - bounds.x - pad_x) / track_w).clamp(0.0, 1.0);
                     return Some(Action::publish((self.on_seek)(frac)));
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
                 state.dragging = false;
                 if let Some(pos) = cursor.position() {
-                    let frac = ((pos.x - bounds.x) / bounds.width.max(1.0)).clamp(0.0, 1.0);
+                    let frac = ((pos.x - bounds.x - pad_x) / track_w).clamp(0.0, 1.0);
                     return Some(Action::publish((self.on_seek)(frac)));
                 }
             }
@@ -89,75 +92,83 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        let _ = self.bars;
         let mut frame = Frame::new(renderer, bounds.size());
-        let accent = theme.palette().primary;
-        let bars = if self.bars.is_empty() {
-            &[]
-        } else {
-            self.bars
-        };
-        let count = bars.len().max(1);
-        let step = bounds.width / count as f32;
-        let bar_w = (step * 0.65).max(1.5);
-        let mid_y = bounds.height * 0.56;
-        let max_up = bounds.height * 0.46;
-        let max_down = bounds.height * 0.24;
-        let progress_x = bounds.width * self.progress.clamp(0.0, 1.0);
+        let p = palette_of(theme);
+        let accent = p.accent;
+        let hovered = cursor.is_over(bounds);
+        let active = state.dragging || hovered;
 
-        // Subtle center baseline hairline for visual crispness
+        let pad_x = 6.0_f32;
+        let track_w = (bounds.width - pad_x * 2.0).max(1.0);
+        let cy = bounds.height * 0.5;
+        let reveal = self.reveal.clamp(0.0, 1.0);
+        let track_h = (if active { 5.5 } else { 4.0 }) * (0.55 + 0.45 * reveal);
+        let track_y = cy - track_h * 0.5;
+        let radius = track_h * 0.5;
+        let fill_w = track_w * self.progress.clamp(0.0, 1.0);
+
+        // Unplayed capsule rail
         frame.fill(
-            &Path::rectangle(
-                Point::new(0.0, mid_y),
-                Size::new(bounds.width, 1.0),
+            &Path::rounded_rectangle(
+                Point::new(pad_x, track_y),
+                Size::new(track_w, track_h),
+                radius.into(),
             ),
-            Color { a: 0.35, ..BORDER_SUBTLE },
+            p.overlay(0.14),
         );
 
-        for (i, &amp) in bars.iter().enumerate() {
-            let x = i as f32 * step;
-            let played = x <= progress_x;
-            let top_color = if played { accent } else { BORDER_SUBTLE };
-            let bot_color = if played {
-                Color { a: 0.42, ..accent }
+        // Subtle hover preview segment ahead of playhead
+        if hovered
+            && !state.dragging
+            && let Some(pos) = cursor.position_in(bounds)
+        {
+            let hover_x = (pos.x - pad_x).clamp(0.0, track_w);
+            if hover_x > fill_w {
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(pad_x, track_y),
+                        Size::new(hover_x.max(track_h), track_h),
+                        radius.into(),
+                    ),
+                    p.overlay(0.16),
+                );
+            }
+        }
+
+        // Played accent capsule fill
+        if fill_w > 0.5 {
+            let played_color = if active {
+                Color {
+                    r: (accent.r + 0.06).min(1.0),
+                    g: (accent.g + 0.06).min(1.0),
+                    b: (accent.b + 0.06).min(1.0),
+                    a: accent.a,
+                }
             } else {
-                Color { a: 0.45, ..BORDER_SUBTLE }
+                accent
             };
-            let up_h = (amp * max_up).max(2.0);
-            let down_h = (amp * max_down).max(1.0);
             frame.fill(
-                &Path::rectangle(Point::new(x, mid_y - up_h), Size::new(bar_w, up_h)),
-                top_color,
-            );
-            frame.fill(
-                &Path::rectangle(Point::new(x, mid_y + 1.0), Size::new(bar_w, down_h)),
-                bot_color,
+                &Path::rounded_rectangle(
+                    Point::new(pad_x, track_y),
+                    Size::new(fill_w.max(track_h), track_h),
+                    radius.into(),
+                ),
+                played_color,
             );
         }
 
-        // Playhead hairline
-        frame.fill(
-            &Path::rectangle(
-                Point::new(progress_x.clamp(0.0, (bounds.width - 2.0).max(0.0)), 2.0),
-                Size::new(2.0, (bounds.height - 4.0).max(0.0)),
-            ),
-            accent,
-        );
-
-        // Subtle hover cursor hairline
-        if let Some(pos) = cursor.position_in(bounds) {
-            frame.fill(
-                &Path::rectangle(
-                    Point::new(pos.x, 0.0),
-                    Size::new(1.0, bounds.height),
-                ),
-                Color { a: 0.55, ..TEXT_MUTED },
-            );
+        // Circular thumb knob on hover/drag
+        if active {
+            let knob_center = Point::new(pad_x + fill_w, cy);
+            frame.fill(&Path::circle(knob_center, 7.0), p.bg_base);
+            frame.fill(&Path::circle(knob_center, 5.5), p.text_primary);
         }
 
         vec![frame.into_geometry()]

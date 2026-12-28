@@ -196,6 +196,10 @@ struct Args {
     /// Optional custom window title
     #[arg(long)]
     window_title: Option<String>,
+
+    /// Run as a headless, ultra-stripped low-RAM WebView2 DRM audio deck controlled via stdin/stdout JSON lines
+    #[arg(long, default_value_t = false)]
+    drm_player: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -349,6 +353,26 @@ fn validate_action_url(raw: &str) -> Result<Url> {
         bail!("Action URL host must be soundcloud.com or www.soundcloud.com (got '{host}')");
     }
     Ok(parsed)
+}
+
+fn validate_drm_url(raw: &str) -> Result<Url> {
+    let parsed = Url::parse(raw.trim()).with_context(|| format!("invalid DRM URL: {raw}"))?;
+    if parsed.scheme() != "https" {
+        bail!("DRM URL must use https:// scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("DRM URL must not contain embedded credentials");
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.eq_ignore_ascii_case("soundcloud.com")
+        || host.eq_ignore_ascii_case("www.soundcloud.com")
+    {
+        return Ok(parsed);
+    }
+    if host.eq_ignore_ascii_case("w.soundcloud.com") && parsed.path().starts_with("/player") {
+        return Ok(parsed);
+    }
+    bail!("DRM URL host/path not allowed (got '{host}{}')", parsed.path())
 }
 
 fn is_essential_cookie_name(name: &str) -> bool {
@@ -611,8 +635,1230 @@ fn default_user_data_dir() -> PathBuf {
     std::env::temp_dir().join(format!("sc-desktop-login-wv2-{}", std::process::id()))
 }
 
+const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
+  if (window.__scDrmBridgeInstalled) return;
+  window.__scDrmBridgeInstalled = true;
+
+  // Prevent Chromium from spawning VideoCaptureService utility (~11 MB Private / ~35 MB WS)
+  try {
+    Object.defineProperty(navigator, "mediaDevices", {
+      get: () => undefined,
+      configurable: true
+    });
+  } catch (_) {}
+
+  let currentGen = 0;
+  let desiredVolume = 0.75;
+  let desiredMuted = false;
+  let activeVolumeMultiplier = 1.0;
+  let cueMode = false;
+  let cueReady = false;
+  let pendingFadeIn = null;
+  let suppressAutoplay = false;
+  let manualPause = false;
+  let lastObservedPos = 0;
+  let lastObservedDur = 0;
+  let applyingVolume = false;
+  let activeAudio = null;
+  let watchdogTimer = null;
+  let stateTimer = null;
+  let rampTimer = null;
+  let lastClickAt = 0;
+  let lastEndedGen = 0;
+  let trimmedForGen = 0;
+  const audioElements = new Set();
+  const hookedElements = new WeakSet();
+
+  function evalCubicBezierY(t, p1, p2) {
+    const x1 = Math.max(0, Math.min(1, Number(p1 && p1[0]) || 0));
+    const y1 = Math.max(0, Math.min(1, Number(p1 && p1[1]) || 0));
+    const x2 = Math.max(0, Math.min(1, Number(p2 && p2[0]) || 1));
+    const y2 = Math.max(0, Math.min(1, Number(p2 && p2[1]) || 1));
+    const bez = (u, c1, c2) => {
+      const inv = 1 - u;
+      return 3 * inv * inv * u * c1 + 3 * inv * u * u * c2 + u * u * u;
+    };
+    const dbez = (u, c1, c2) => {
+      const inv = 1 - u;
+      return 3 * inv * inv * c1 + 6 * inv * u * (c2 - c1) + 3 * u * u * (1 - c2);
+    };
+    let u = t, lo = 0, hi = 1;
+    for (let i = 0; i < 8; i++) {
+      const err = bez(u, x1, x2) - t;
+      if (Math.abs(err) < 1e-5) break;
+      if (err < 0) lo = u; else hi = u;
+      const dx = dbez(u, x1, x2);
+      if (Math.abs(dx) > 1e-5) {
+        const next = u - err / dx;
+        if (next > lo && next < hi) { u = next; continue; }
+      }
+      u = 0.5 * (lo + hi);
+    }
+    return Math.max(0, Math.min(1, bez(u, y1, y2)));
+  }
+
+  function evalCrossfadeGains(curveObj, t) {
+    if (!Number.isFinite(t) || t <= 0) return { outGain: 1, inGain: 0 };
+    if (t >= 1) return { outGain: 0, inGain: 1 };
+    const kind = (curveObj && curveObj.kind) || "smooth";
+    if (kind === "clean") {
+      const s = t * t * (3 - 2 * t);
+      return { outGain: 1 - s, inGain: s };
+    }
+    if (kind === "dj") {
+      const outA = Math.pow(t, 1.5) * (Math.PI / 2);
+      const inA = Math.pow(t, 0.75) * (Math.PI / 2);
+      return { outGain: Math.cos(outA), inGain: Math.sin(inA) };
+    }
+    if (kind === "custom_bezier") {
+      const yIn = evalCubicBezierY(t, curveObj.in_p1, curveObj.in_p2);
+      const yOut = curveObj.linked
+        ? 1 - yIn
+        : 1 - evalCubicBezierY(t, curveObj.out_p1, curveObj.out_p2);
+      return {
+        outGain: Math.max(0, Math.min(1, yOut)),
+        inGain: Math.max(0, Math.min(1, yIn))
+      };
+    }
+    const angle = t * (Math.PI / 2);
+    return { outGain: Math.cos(angle), inGain: Math.sin(angle) };
+  }
+
+  function clearRamp() {
+    if (rampTimer) {
+      clearInterval(rampTimer);
+      rampTimer = null;
+    }
+  }
+
+  function startFadeInRamp(gen, fadeInSecs, curveObj) {
+    clearRamp();
+    const durMs = Math.max(50, (Number(fadeInSecs) || 0) * 1000);
+    const startedAt = Date.now();
+    activeVolumeMultiplier = 0.0;
+    const cur = pickBestAudio();
+    if (cur) applyAudioSettings(cur);
+    rampTimer = setInterval(() => {
+      if (currentGen !== gen || cueMode || suppressAutoplay) {
+        clearRamp();
+        return;
+      }
+      const t = Math.min(1, (Date.now() - startedAt) / durMs);
+      const g = evalCrossfadeGains(curveObj, t);
+      activeVolumeMultiplier = g.inGain;
+      for (const a of audioElements) applyAudioSettings(a);
+      if (t >= 1) {
+        activeVolumeMultiplier = 1.0;
+        for (const a of audioElements) applyAudioSettings(a);
+        clearRamp();
+      }
+    }, 25);
+  }
+
+  function startFadeOutRamp(gen, durationSecs, curveObj) {
+    clearRamp();
+    const durMs = Math.max(50, (Number(durationSecs) || 0) * 1000);
+    const startedAt = Date.now();
+    rampTimer = setInterval(() => {
+      if (currentGen !== gen) {
+        clearRamp();
+        return;
+      }
+      const t = Math.min(1, (Date.now() - startedAt) / durMs);
+      const g = evalCrossfadeGains(curveObj, t);
+      activeVolumeMultiplier = g.outGain;
+      for (const a of audioElements) applyAudioSettings(a);
+      if (t >= 1) {
+        clearRamp();
+        suppressAutoplay = true;
+        manualPause = true;
+        activeVolumeMultiplier = 0.0;
+        for (const a of audioElements) {
+          try { a.pause(); } catch (_) {}
+        }
+        postIpc({ type: "fade_out_done", gen: gen });
+      }
+    }, 25);
+  }
+
+  function emitEndedIfNeeded(reason) {
+    if (currentGen <= 0 || suppressAutoplay || lastEndedGen === currentGen) return;
+    lastEndedGen = currentGen;
+    suppressAutoplay = true;
+    for (const a of audioElements) {
+      try { a.pause(); } catch (_) {}
+    }
+    postIpc({ type: "debug", msg: "ended_triggered: " + reason + " pos=" + lastObservedPos + " dur=" + lastObservedDur });
+    postIpc({ type: "ended", gen: currentGen });
+  }
+
+  function updateProgressSnapshot(el) {
+    if (!el || el !== activeAudio) return;
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      lastObservedDur = el.duration;
+    }
+    if (!el.paused && !el.ended && Number.isFinite(el.currentTime) && el.currentTime > 0) {
+      lastObservedPos = el.currentTime;
+    }
+  }
+
+  function checkWidgetEndOfTrack(el) {
+    if (!el || el !== activeAudio) return;
+    if (!el.paused || manualPause || suppressAutoplay || currentGen <= 0) return;
+    if (lastObservedDur <= 3.0) return;
+    const cur = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    if (lastObservedPos >= lastObservedDur - 0.85 && (cur >= lastObservedDur - 0.85 || cur <= 0.5)) {
+      emitEndedIfNeeded("widget_pause_reset");
+    }
+  }
+
+  function postIpc(obj) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(obj));
+      }
+    } catch (_) {}
+  }
+
+  function applyAudioSettings(el) {
+    if (!el || applyingVolume) return;
+    applyingVolume = true;
+    try {
+      const base = Math.max(0, Math.min(1, Number(desiredVolume) || 0));
+      const v = Math.max(0, Math.min(1, base * activeVolumeMultiplier));
+      const m = cueMode ? true : Boolean(desiredMuted);
+      if (Math.abs((el.volume || 0) - v) > 0.004) el.volume = v;
+      if (Boolean(el.muted) !== m) el.muted = m;
+    } catch (_) {}
+    applyingVolume = false;
+  }
+
+  function finishCueIfReady(el) {
+    if (!cueMode || cueReady || !el || currentGen <= 0) return false;
+    if (el.paused || el.ended) return false;
+    const pos = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    if (pos < 0.04) return false;
+    cueReady = true;
+    manualPause = true;
+    clearWatchdog();
+    try { el.pause(); } catch (_) {}
+    try { el.currentTime = 0; } catch (_) {}
+    lastObservedPos = 0;
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : lastObservedDur;
+    if (dur > 0) lastObservedDur = dur;
+    postIpc({ type: "cued", gen: currentGen, duration_secs: dur || 0 });
+    return true;
+  }
+
+  function emitState(forceBuffering) {
+    if (currentGen <= 0) return;
+    const el = activeAudio;
+    let playing = false;
+    let pos = 0;
+    let dur = 0;
+    let buffering = Boolean(forceBuffering);
+    if (el) {
+      playing = !el.paused && !el.ended;
+      pos = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
+      dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      if (forceBuffering === undefined) {
+        buffering = !el.paused && el.readyState < 3 && !el.ended;
+      }
+    }
+    postIpc({
+      type: "state",
+      gen: currentGen,
+      playing: playing,
+      position_secs: pos,
+      duration_secs: dur,
+      buffering: buffering
+    });
+  }
+
+  function pickBestAudio() {
+    if (activeAudio && !activeAudio.ended && (!activeAudio.paused || activeAudio.currentTime > 0)) {
+      return activeAudio;
+    }
+    for (const el of audioElements) {
+      if (!el.paused && !el.ended) {
+        activeAudio = el;
+        return el;
+      }
+    }
+    for (const el of audioElements) {
+      if (el.src || el.currentSrc) {
+        activeAudio = el;
+        return el;
+      }
+    }
+    return activeAudio;
+  }
+
+  function registerAudio(el, preferActive) {
+    if (!el || typeof el.addEventListener !== "function") return;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag !== "audio") return;
+    audioElements.add(el);
+    if (preferActive || !activeAudio) activeAudio = el;
+    if (hookedElements.has(el)) {
+      applyAudioSettings(el);
+      return;
+    }
+    hookedElements.add(el);
+    applyAudioSettings(el);
+
+    el.addEventListener("volumechange", () => {
+      if (currentGen > 0) applyAudioSettings(el);
+    });
+    el.addEventListener("playing", () => {
+      if (suppressAutoplay) {
+        try { el.pause(); } catch (_) {}
+        return;
+      }
+      activeAudio = el;
+      if (cueMode) {
+        applyAudioSettings(el);
+        updateProgressSnapshot(el);
+        finishCueIfReady(el);
+        return;
+      }
+      manualPause = false;
+      if (pendingFadeIn) {
+        const pf = pendingFadeIn;
+        pendingFadeIn = null;
+        if (pf.fadeInSecs > 0.05 && !desiredMuted) {
+          startFadeInRamp(currentGen, pf.fadeInSecs, pf.curve);
+        } else {
+          activeVolumeMultiplier = 1.0;
+        }
+      }
+      applyAudioSettings(el);
+      updateProgressSnapshot(el);
+      clearWatchdog();
+      emitState(false);
+    });
+    el.addEventListener("play", () => {
+      if (suppressAutoplay) {
+        try { el.pause(); } catch (_) {}
+        return;
+      }
+      activeAudio = el;
+      if (!cueMode) manualPause = false;
+      applyAudioSettings(el);
+      if (!cueMode) emitState();
+    });
+    el.addEventListener("timeupdate", () => {
+      if (cueMode) {
+        updateProgressSnapshot(el);
+        finishCueIfReady(el);
+        return;
+      }
+      updateProgressSnapshot(el);
+      if (
+        !el.paused &&
+        currentGen > 0 &&
+        trimmedForGen !== currentGen &&
+        Number.isFinite(el.currentTime) &&
+        el.currentTime >= 1.2
+      ) {
+        trimmedForGen = currentGen;
+        postIpc({ type: "trim_ram" });
+      }
+    });
+    el.addEventListener("pause", () => {
+      if (el === activeAudio) {
+        checkWidgetEndOfTrack(el);
+        emitState(false);
+      }
+    });
+    el.addEventListener("seeked", () => {
+      if (el === activeAudio) {
+        updateProgressSnapshot(el);
+        checkWidgetEndOfTrack(el);
+        emitState(false);
+      }
+    });
+    el.addEventListener("durationchange", () => {
+      if (el === activeAudio) {
+        updateProgressSnapshot(el);
+        emitState();
+      }
+    });
+    el.addEventListener("waiting", () => {
+      if (el === activeAudio) emitState(true);
+    });
+    el.addEventListener("canplay", () => {
+      if (el === activeAudio) emitState(false);
+    });
+    el.addEventListener("ended", () => {
+      if (el === activeAudio) {
+        emitEndedIfNeeded("native_ended");
+      }
+    });
+    el.addEventListener("error", () => {
+      if (el === activeAudio && currentGen > 0 && !suppressAutoplay) {
+        postIpc({ type: "error", gen: currentGen, message: "Audio element reported playback error" });
+      }
+    });
+  }
+
+  function clearWatchdog() {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  function ensureStateTimer() {
+    if (stateTimer) return;
+    stateTimer = setInterval(() => {
+      if (currentGen <= 0) return;
+      pickBestAudio();
+      if (activeAudio) {
+        applyAudioSettings(activeAudio);
+        updateProgressSnapshot(activeAudio);
+        if (cueMode) {
+          finishCueIfReady(activeAudio);
+          return;
+        }
+        checkWidgetEndOfTrack(activeAudio);
+      }
+      if (!cueMode) emitState();
+    }, 250);
+  }
+
+  function findTrackPlayButton() {
+    const selectors = [
+      ".listenEngagement__playButton",
+      ".fullHero__play",
+      ".soundTitle__playButton button",
+      ".sc-button-play.playButton__play",
+      "button.playButton",
+      ".playButton",
+      "main button[aria-label=\"Play\"]",
+      "main button[title=\"Play\"]",
+      "main .sc-button-play",
+      "button.sc-button-play"
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      if (el.closest && el.closest(".playControls")) continue;
+      return el;
+    }
+    return null;
+  }
+
+  function startAutoPlayWatchdog(gen) {
+    clearWatchdog();
+    const startedAt = Date.now();
+    watchdogTimer = setInterval(() => {
+      if (currentGen !== gen || suppressAutoplay) {
+        clearWatchdog();
+        return;
+      }
+      const el = pickBestAudio();
+      if (el && !el.paused && el.currentTime > 0.04) {
+        if (cueMode) {
+          finishCueIfReady(el);
+          return;
+        }
+        clearWatchdog();
+        emitState(false);
+        return;
+      }
+      if (Date.now() - startedAt > 15000) {
+        clearWatchdog();
+        postIpc({
+          type: "error",
+          gen: gen,
+          message: "DRM playback timed out waiting for SoundCloud player"
+        });
+        return;
+      }
+      const rejectBtn = document.querySelector("#onetrust-reject-all-handler");
+      if (rejectBtn && typeof rejectBtn.click === "function") {
+        try { rejectBtn.click(); } catch (_) {}
+      }
+      if (Date.now() - lastClickAt >= 1500) {
+        const playBtn = findTrackPlayButton();
+        if (playBtn) {
+          const isPauseState =
+            playBtn.classList.contains("sc-button-pause") ||
+            /pause/i.test(playBtn.getAttribute("title") || "") ||
+            /pause/i.test(playBtn.getAttribute("aria-label") || "");
+          if (!isPauseState) {
+            lastClickAt = Date.now();
+            postIpc({ type: "debug", msg: "clicking_play: " + (playBtn.className || playBtn.tagName) });
+            try { playBtn.click(); } catch (_) {}
+          }
+        } else {
+          postIpc({ type: "debug", msg: "no_play_btn audios=" + audioElements.size + " bodyLen=" + ((document.body && document.body.innerText) ? document.body.innerText.length : 0) });
+        }
+      }
+    }, 250);
+  }
+
+  const origPlay = HTMLMediaElement.prototype.play;
+  if (typeof origPlay === "function") {
+    HTMLMediaElement.prototype.play = function() {
+      registerAudio(this, true);
+      if (suppressAutoplay) {
+        try { this.pause(); } catch (_) {}
+        return Promise.resolve();
+      }
+      applyAudioSettings(this);
+      return origPlay.apply(this, arguments);
+    };
+  }
+
+  if (typeof HTMLMediaElement.prototype.setMediaKeys === "function") {
+    const origSetMediaKeys = HTMLMediaElement.prototype.setMediaKeys;
+    HTMLMediaElement.prototype.setMediaKeys = function() {
+      registerAudio(this, true);
+      return origSetMediaKeys.apply(this, arguments);
+    };
+  }
+
+  const origCreateElement = document.createElement.bind(document);
+  document.createElement = function(tagName, options) {
+    const el = origCreateElement(tagName, options);
+    try {
+      if (typeof tagName === "string" && tagName.toLowerCase() === "audio") {
+        registerAudio(el, false);
+      }
+    } catch (_) {}
+    return el;
+  };
+
+  if (typeof window.Audio === "function") {
+    const OrigAudio = window.Audio;
+    window.Audio = function(src) {
+      const el = arguments.length ? new OrigAudio(src) : new OrigAudio();
+      registerAudio(el, false);
+      return el;
+    };
+    window.Audio.prototype = OrigAudio.prototype;
+  }
+
+  window.__scDrmBridge = {
+    configure(gen, volume, muted, autoPlay, isCue) {
+      clearRamp();
+      currentGen = Number(gen) || 0;
+      desiredVolume = Math.max(0, Math.min(1, Number(volume)));
+      desiredMuted = Boolean(muted);
+      cueMode = Boolean(isCue);
+      cueReady = false;
+      pendingFadeIn = null;
+      activeVolumeMultiplier = cueMode ? 0.0 : 1.0;
+      suppressAutoplay = false;
+      manualPause = false;
+      lastObservedPos = 0;
+      lastObservedDur = 0;
+      lastClickAt = 0;
+      trimmedForGen = 0;
+      const el = pickBestAudio();
+      if (el) applyAudioSettings(el);
+      ensureStateTimer();
+      if (!cueMode) emitState(true);
+      if (autoPlay && currentGen > 0) {
+        startAutoPlayWatchdog(currentGen);
+      }
+    },
+    playFromCue(gen, volume, muted, fadeInSecs, curveObj) {
+      if (Number(gen) && currentGen !== Number(gen)) {
+        currentGen = Number(gen);
+      }
+      clearRamp();
+      cueMode = false;
+      suppressAutoplay = false;
+      manualPause = false;
+      desiredVolume = Math.max(0, Math.min(1, Number(volume)));
+      desiredMuted = Boolean(muted);
+      trimmedForGen = 0;
+      const useFade = (Number(fadeInSecs) || 0) > 0.05 && !desiredMuted;
+      const el = pickBestAudio();
+      if (el && (cueReady || !el.paused || el.readyState >= 2)) {
+        if (cueReady && el.currentTime > 0.15) {
+          try { el.currentTime = 0; } catch (_) {}
+          lastObservedPos = 0;
+        }
+        cueReady = false;
+        clearWatchdog();
+        if (useFade) {
+          activeVolumeMultiplier = 0.0;
+          applyAudioSettings(el);
+          const res = origPlay ? origPlay.call(el) : el.play();
+          if (res && typeof res.catch === "function") res.catch(() => {});
+          startFadeInRamp(currentGen, fadeInSecs, curveObj);
+        } else {
+          activeVolumeMultiplier = 1.0;
+          applyAudioSettings(el);
+          const res = origPlay ? origPlay.call(el) : el.play();
+          if (res && typeof res.catch === "function") res.catch(() => {});
+        }
+        emitState(false);
+      } else {
+        cueReady = false;
+        pendingFadeIn = useFade ? { fadeInSecs: fadeInSecs, curve: curveObj } : null;
+        activeVolumeMultiplier = useFade ? 0.0 : 1.0;
+        if (el) applyAudioSettings(el);
+        ensureStateTimer();
+        startAutoPlayWatchdog(currentGen);
+        emitState(true);
+      }
+    },
+    fadeOut(gen, durationSecs, curveObj) {
+      if (currentGen !== Number(gen)) return;
+      cueMode = false;
+      clearWatchdog();
+      startFadeOutRamp(currentGen, durationSecs, curveObj);
+    },
+    play() {
+      suppressAutoplay = false;
+      manualPause = false;
+      cueMode = false;
+      const el = pickBestAudio();
+      if (el) {
+        applyAudioSettings(el);
+        const res = origPlay ? origPlay.call(el) : el.play();
+        if (res && typeof res.catch === "function") res.catch(() => {});
+        emitState();
+      } else {
+        const playBtn = findTrackPlayButton();
+        if (playBtn) {
+          try { playBtn.click(); } catch (_) {}
+        }
+      }
+    },
+    pause() {
+      manualPause = true;
+      clearWatchdog();
+      clearRamp();
+      for (const a of audioElements) {
+        try { a.pause(); } catch (_) {}
+      }
+      emitState(false);
+    },
+    seek(secs) {
+      const el = pickBestAudio();
+      if (el && Number.isFinite(secs)) {
+        const target = Math.max(0, secs);
+        lastObservedPos = target;
+        try {
+          el.currentTime = target;
+        } catch (_) {}
+        emitState();
+      }
+    },
+    setVolume(volume) {
+      desiredVolume = Math.max(0, Math.min(1, Number(volume)));
+      const el = pickBestAudio();
+      if (el) applyAudioSettings(el);
+      for (const a of audioElements) applyAudioSettings(a);
+    },
+    setMuted(muted) {
+      desiredMuted = Boolean(muted);
+      const el = pickBestAudio();
+      if (el) applyAudioSettings(el);
+      for (const a of audioElements) applyAudioSettings(a);
+    },
+    stop() {
+      suppressAutoplay = true;
+      manualPause = true;
+      cueMode = false;
+      cueReady = false;
+      pendingFadeIn = null;
+      currentGen = 0;
+      clearWatchdog();
+      clearRamp();
+      for (const a of audioElements) {
+        try { a.pause(); } catch (_) {}
+      }
+    }
+  };
+
+  function notifyPageReady() {
+    if (!location.href || location.href === "about:blank") {
+      postIpc({ type: "blank_ready" });
+    } else {
+      postIpc({ type: "page_ready", href: location.href });
+    }
+  }
+
+  window.addEventListener("error", (ev) => {
+    postIpc({ type: "debug", msg: "window_error: " + (ev && ev.message ? ev.message : "unknown") });
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    postIpc({ type: "debug", msg: "unhandled_rejection: " + (ev && ev.reason ? String(ev.reason) : "unknown") });
+  });
+
+  window.addEventListener("DOMContentLoaded", notifyPageReady);
+  window.addEventListener("load", notifyPageReady);
+})();"##;
+
+const DRM_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-gpu --disable-gpu-compositing --in-process-gpu --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --js-flags=--max-old-space-size=48 --disable-extensions --disable-sync --disable-translate --disable-background-networking --disable-default-apps --disable-component-extensions-with-background-pages --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion,AudioServiceOutOfProcess";
+
+const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
+    "*google-analytics.com*",
+    "*googletagmanager.com*",
+    "*doubleclick.net*",
+    "*googlesyndication.com*",
+    "*adnxs.com*",
+    "*amazon-adsystem.com*",
+    "*facebook.net*",
+    "*sentry.io*",
+    "*eventlogger.soundcloud.com*",
+    "*promoted.soundcloud.com*",
+    "*ads.soundcloud.com*",
+    "*scorecardresearch.com*",
+    "*quantserve.com*",
+    "*wave.sndcdn.com*",
+    "*i1.sndcdn.com*",
+    "*a1.sndcdn.com*",
+    "*style.sndcdn.com*",
+    "*api-v2.soundcloud.com/tracks/*/comments*",
+    "*api-v2.soundcloud.com/tracks/*/related*",
+    "*api-v2.soundcloud.com/tracks/*/reposters*",
+    "*api-v2.soundcloud.com/tracks/*/likers*",
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum DrmCmd {
+    Load {
+        url: String,
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+    },
+    Cue {
+        url: String,
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+    },
+    PlayFromCue {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+        fade_in_secs: f32,
+        curve: serde_json::Value,
+    },
+    FadeOut {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        duration_secs: f32,
+        curve: serde_json::Value,
+    },
+    Play,
+    Pause,
+    Seek {
+        secs: f64,
+    },
+    Volume {
+        volume: f32,
+    },
+    Mute {
+        muted: bool,
+    },
+    Stop,
+    Quit,
+}
+
+#[derive(Debug)]
+enum DrmUserEvent {
+    Cmd(DrmCmd),
+    PageReady,
+    BlankReady,
+    TrimRam,
+}
+
+#[cfg(windows)]
+fn trim_own_process_tree_working_set() {
+    use std::collections::{HashMap, VecDeque};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    };
+
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                children
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+
+        let root_pid = std::process::id();
+        let mut queue = VecDeque::new();
+        let mut targets = Vec::new();
+        queue.push_back(root_pid);
+        while let Some(pid) = queue.pop_front() {
+            if targets.contains(&pid) {
+                continue;
+            }
+            targets.push(pid);
+            if let Some(kids) = children.get(&pid) {
+                for &kid in kids {
+                    queue.push_back(kid);
+                }
+            }
+        }
+
+        for pid in targets {
+            if let Ok(handle) =
+                OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid)
+            {
+                let _ = EmptyWorkingSet(handle);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_own_process_tree_working_set() {}
+
+#[cfg(windows)]
+fn suspend_drm_webview(wv: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use webview2_com::TrySuspendCompletedHandler;
+    use windows_core::Interface;
+    use wry::{MemoryUsageLevel, WebViewExtWindows};
+
+    let _ = wv.set_memory_usage_level(MemoryUsageLevel::Low);
+    if let Ok(wv3) = wv.webview().cast::<ICoreWebView2_3>() {
+        unsafe {
+            let _ = wv3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn suspend_drm_webview(_wv: &WebView) {}
+
+#[cfg(windows)]
+fn resume_drm_webview(wv: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    if let Ok(wv3) = wv.webview().cast::<ICoreWebView2_3>() {
+        unsafe {
+            let _ = wv3.Resume();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn resume_drm_webview(_wv: &WebView) {}
+
+fn emit_drm_stdout(value: &serde_json::Value) {
+    use std::io::Write;
+    if let Ok(line) = serde_json::to_string(value) {
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        let _ = writeln!(handle, "{line}");
+        let _ = handle.flush();
+    }
+}
+
+#[cfg(windows)]
+fn install_drm_resource_filter(wv: &WebView) -> Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    };
+    use webview2_com::WebResourceRequestedEventHandler;
+    use windows_core::HSTRING;
+    use wry::WebViewExtWindows;
+
+    let webview = wv.webview();
+    let env = wv.environment();
+    let all = HSTRING::from("*");
+
+    unsafe {
+        for ctx in [
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+        ] {
+            let _ = webview.AddWebResourceRequestedFilter(&all, ctx);
+        }
+        for pat in DRM_BLOCKED_TRACKER_PATTERNS {
+            let filter = HSTRING::from(*pat);
+            let _ = webview.AddWebResourceRequestedFilter(
+                &filter,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+        }
+
+        let mut token: i64 = 0;
+        let reason = HSTRING::from("No Content");
+        let headers = HSTRING::from("");
+        webview
+            .add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args
+                        && let Ok(resp) = env.CreateWebResourceResponse(None, 204, &reason, &headers)
+                    {
+                        let _ = args.SetResponse(&resp);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .context("failed to register WebResourceRequested filter")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_drm_resource_filter(_wv: &WebView) -> Result<()> {
+    Ok(())
+}
+
+fn run_drm_player(args: Args) -> Result<()> {
+    use std::io::BufRead;
+
+    let owns_user_data_dir = args.user_data_dir.is_none();
+    let user_data_dir = args.user_data_dir.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("sc-desktop-drm-wv2-{}", std::process::id()))
+    });
+    std::fs::create_dir_all(&user_data_dir)
+        .with_context(|| format!("failed to create DRM user data dir {}", user_data_dir.display()))?;
+
+    let event_loop = EventLoopBuilder::<DrmUserEvent>::with_user_event().build();
+    let proxy_ipc = event_loop.create_proxy();
+    let proxy_stdin = event_loop.create_proxy();
+
+    #[cfg(windows)]
+    let window = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        WindowBuilder::new()
+            .with_title("sc-drm-deck")
+            .with_inner_size(LogicalSize::new(1.0, 1.0))
+            .with_visible(false)
+            .with_skip_taskbar(true)
+            .build(&event_loop)
+            .context("failed to build hidden DRM window")?
+    };
+    #[cfg(not(windows))]
+    let window = WindowBuilder::new()
+        .with_title("sc-drm-deck")
+        .with_inner_size(LogicalSize::new(1.0, 1.0))
+        .with_visible(false)
+        .build(&event_loop)
+        .context("failed to build hidden DRM window")?;
+
+    let mut web_context = WebContext::new(Some(user_data_dir.clone()));
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url("about:blank")
+        .with_clipboard(false)
+        .with_devtools(false)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_initialization_script(DRM_BRIDGE_SCRIPT)
+        .with_ipc_handler(move |req: Request<String>| {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(req.body()) else {
+                return;
+            };
+            match val.get("type").and_then(|v| v.as_str()) {
+                Some("page_ready") => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[drm-debug] page_ready href={}", val.get("href").and_then(|v| v.as_str()).unwrap_or(""));
+                    let _ = proxy_ipc.send_event(DrmUserEvent::PageReady);
+                }
+                Some("blank_ready") => {
+                    let _ = proxy_ipc.send_event(DrmUserEvent::BlankReady);
+                }
+                Some("trim_ram") => {
+                    let _ = proxy_ipc.send_event(DrmUserEvent::TrimRam);
+                }
+                Some("cued") => {
+                    emit_drm_stdout(&val);
+                    let _ = proxy_ipc.send_event(DrmUserEvent::TrimRam);
+                }
+                Some("debug") => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[drm-debug] {}", val.get("msg").and_then(|v| v.as_str()).unwrap_or(""));
+                }
+                Some("state") | Some("ended") | Some("fade_out_done") | Some("error") => {
+                    emit_drm_stdout(&val);
+                }
+                _ => {}
+            }
+        });
+
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(DRM_BROWSER_ARGS)
+    };
+
+    let webview = builder
+        .build(&window)
+        .context("failed to build stripped DRM WebView2 instance")?;
+
+    #[cfg(windows)]
+    {
+        use wry::{MemoryUsageLevel, WebViewExtWindows};
+        let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+    }
+
+    if let Err(err) = install_drm_resource_filter(&webview) {
+        eprintln!("Warning: DRM resource filter setup failed: {err:#}");
+    }
+
+    seed_session_cookies(&webview);
+
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<DrmCmd>(trimmed) {
+                Ok(cmd) => {
+                    let is_quit = matches!(cmd, DrmCmd::Quit);
+                    if proxy_stdin.send_event(DrmUserEvent::Cmd(cmd)).is_err() {
+                        break;
+                    }
+                    if is_quit {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[drm-debug] invalid cmd json: {err}");
+                }
+            }
+        }
+        let _ = proxy_stdin.send_event(DrmUserEvent::Cmd(DrmCmd::Quit));
+    });
+
+    emit_drm_stdout(&serde_json::json!({ "type": "ready" }));
+
+    let mut webview_opt = Some(webview);
+    let mut active_gen: u64 = 0;
+    let mut active_url = String::new();
+    let mut desired_volume: f32 = 0.75;
+    let mut desired_muted = false;
+    let mut active_is_cue = false;
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::UserEvent(DrmUserEvent::TrimRam) => {
+                trim_own_process_tree_working_set();
+            }
+            Event::UserEvent(DrmUserEvent::BlankReady) => {
+                if active_gen == 0
+                    && let Some(wv) = webview_opt.as_ref()
+                {
+                    suspend_drm_webview(wv);
+                    trim_own_process_tree_working_set();
+                }
+            }
+            Event::UserEvent(DrmUserEvent::PageReady) => {
+                if active_gen > 0
+                    && let Some(wv) = webview_opt.as_ref()
+                {
+                    let js = format!(
+                        "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, {desired_volume:.4}, {desired_muted}, true, {active_is_cue});"
+                    );
+                    let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(DrmUserEvent::Cmd(cmd)) => {
+                let Some(wv) = webview_opt.as_ref() else {
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                };
+                match cmd {
+                    DrmCmd::Load {
+                        url,
+                        playback_gen,
+                        volume,
+                        muted,
+                    } => {
+                        let validated = match validate_drm_url(&url) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                emit_drm_stdout(&serde_json::json!({
+                                    "type": "error",
+                                    "gen": playback_gen,
+                                    "message": err.to_string(),
+                                }));
+                                return;
+                            }
+                        };
+                        resume_drm_webview(wv);
+                        active_gen = playback_gen;
+                        active_is_cue = false;
+                        desired_volume = volume.clamp(0.0, 1.0);
+                        desired_muted = muted;
+                        let target = validated.as_str().to_string();
+                        if active_url == target {
+                            let js = format!(
+                                "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, {desired_volume:.4}, {desired_muted}, true, false);"
+                            );
+                            let _ = wv.evaluate_script(&js);
+                        } else {
+                            active_url = target.clone();
+                            #[cfg(debug_assertions)]
+                            eprintln!("[drm-debug] load_url={target}");
+                            let _ = wv.load_url(&target);
+                        }
+                    }
+                    DrmCmd::Cue { url, playback_gen } => {
+                        let validated = match validate_drm_url(&url) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                emit_drm_stdout(&serde_json::json!({
+                                    "type": "error",
+                                    "gen": playback_gen,
+                                    "message": err.to_string(),
+                                }));
+                                return;
+                            }
+                        };
+                        resume_drm_webview(wv);
+                        active_gen = playback_gen;
+                        active_is_cue = true;
+                        let target = validated.as_str().to_string();
+                        if active_url == target {
+                            let js = format!(
+                                "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, 0.0, true, true, true);"
+                            );
+                            let _ = wv.evaluate_script(&js);
+                        } else {
+                            active_url = target.clone();
+                            let _ = wv.load_url(&target);
+                        }
+                    }
+                    DrmCmd::PlayFromCue {
+                        playback_gen,
+                        volume,
+                        muted,
+                        fade_in_secs,
+                        curve,
+                    } => {
+                        resume_drm_webview(wv);
+                        active_gen = playback_gen;
+                        active_is_cue = false;
+                        desired_volume = volume.clamp(0.0, 1.0);
+                        desired_muted = muted;
+                        let curve_json = serde_json::to_string(&curve)
+                            .unwrap_or_else(|_| r#"{"kind":"smooth"}"#.to_string());
+                        let fade = fade_in_secs.max(0.0);
+                        let js = format!(
+                            "window.__scDrmBridge && window.__scDrmBridge.playFromCue({playback_gen}, {desired_volume:.4}, {desired_muted}, {fade:.4}, {curve_json});"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                    }
+                    DrmCmd::FadeOut {
+                        playback_gen,
+                        duration_secs,
+                        curve,
+                    } => {
+                        let curve_json = serde_json::to_string(&curve)
+                            .unwrap_or_else(|_| r#"{"kind":"smooth"}"#.to_string());
+                        let dur = duration_secs.max(0.05);
+                        let js = format!(
+                            "window.__scDrmBridge && window.__scDrmBridge.fadeOut({playback_gen}, {dur:.4}, {curve_json});"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                    }
+                    DrmCmd::Play => {
+                        let _ = wv.evaluate_script(
+                            "window.__scDrmBridge && window.__scDrmBridge.play();",
+                        );
+                    }
+                    DrmCmd::Pause => {
+                        let _ = wv.evaluate_script(
+                            "window.__scDrmBridge && window.__scDrmBridge.pause();",
+                        );
+                    }
+                    DrmCmd::Seek { secs } => {
+                        let clamped = secs.max(0.0);
+                        let js = format!(
+                            "window.__scDrmBridge && window.__scDrmBridge.seek({clamped:.3});"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                    }
+                    DrmCmd::Volume { volume } => {
+                        desired_volume = volume.clamp(0.0, 1.0);
+                        let js = format!(
+                            "window.__scDrmBridge && window.__scDrmBridge.setVolume({desired_volume:.4});"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                    }
+                    DrmCmd::Mute { muted } => {
+                        desired_muted = muted;
+                        let js = format!(
+                            "window.__scDrmBridge && window.__scDrmBridge.setMuted({desired_muted});"
+                        );
+                        let _ = wv.evaluate_script(&js);
+                    }
+                    DrmCmd::Stop => {
+                        active_gen = 0;
+                        active_url.clear();
+                        let _ = wv.evaluate_script(
+                            "window.__scDrmBridge && window.__scDrmBridge.stop();",
+                        );
+                        let _ = wv.load_url("about:blank");
+                        suspend_drm_webview(wv);
+                    }
+                    DrmCmd::Quit => {
+                        let _ = wv.evaluate_script(
+                            "window.__scDrmBridge && window.__scDrmBridge.stop();",
+                        );
+                        let _ = webview_opt.take();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+            }
+            Event::LoopDestroyed => {
+                let _ = webview_opt.take();
+                if owns_user_data_dir {
+                    let _ = std::fs::remove_dir_all(&user_data_dir);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.drm_player {
+        return run_drm_player(args);
+    }
     let action_url = args
         .action_url
         .as_deref()

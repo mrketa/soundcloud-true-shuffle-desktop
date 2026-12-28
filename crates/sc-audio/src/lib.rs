@@ -16,7 +16,7 @@ use thiserror::Error;
 pub use decoder::{AudioSource, DecodeReport, DecoderCommand, DecoderHandle, spawn_decoder_worker};
 pub use dsp::{
     AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq, RunningLevelMeter, compute_auto_level_gain,
-    evaluate_crossfade_gains, soft_clip,
+    evaluate_crossfade_gains, perceptual_volume_gain, soft_clip,
 };
 pub use mixer::{DualDeckMixer, MixerCommand, MixerSharedTelemetry};
 pub use output::{OutputSupervisor, list_output_devices};
@@ -272,6 +272,46 @@ impl AudioEngine {
             duration_secs,
             curve,
         })
+    }
+
+    pub fn start_fade_out(
+        &mut self,
+        duration_secs: f32,
+        curve: CrossfadeCurve,
+    ) -> Result<(), AudioError> {
+        self.reap_retired_consumers();
+        self.send_cmd(MixerCommand::StartFadeOut {
+            duration_secs,
+            curve,
+        })
+    }
+
+    /// Instant swap to warm standby deck with curve-shaped fade-in (for DRM -> Native crossfade).
+    pub fn preempt_to_standby_with_fade_in(
+        &mut self,
+        duration_secs: f32,
+        curve: CrossfadeCurve,
+    ) -> Result<(), AudioError> {
+        self.reap_retired_consumers();
+        let old_active = self.active_deck();
+        self.send_cmd(MixerCommand::PreemptToStandbyWithFadeIn {
+            duration_secs,
+            curve,
+        })?;
+        match old_active {
+            DeckId::A => {
+                if let Some(h) = self.deck_a.take() {
+                    h.signal_stop();
+                }
+            }
+            DeckId::B => {
+                if let Some(h) = self.deck_b.take() {
+                    h.signal_stop();
+                }
+            }
+        }
+        self.standby_deck = None;
+        Ok(())
     }
 
     /// Instant manual skip to warm standby deck with 5 ms anti-click micro-fade (< 50 ms perceived latency).

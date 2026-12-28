@@ -23,6 +23,17 @@ pub fn linear_to_db(lin: f32) -> f32 {
     }
 }
 
+/// Maps a UI volume slider value in `[0.0, 1.0]` to linear amplitude gain using a cubic
+/// perceptual curve (`v³`, ~-18 dB at 50%, ~-27 dB at 35%, ~-60 dB at 10%, 0 dB at 100%).
+#[inline]
+pub fn perceptual_volume_gain(slider_vol: f32) -> f32 {
+    if !slider_vol.is_finite() {
+        return 0.0;
+    }
+    let v = slider_vol.clamp(0.0, 1.0);
+    v * v * v
+}
+
 /// Evaluate outgoing and incoming gains for normalized crossfade progress `t` in `[0.0, 1.0]`.
 /// Allocation-free and monotonic at boundaries (`t <= 0 => (1, 0)`, `t >= 1 => (0, 1)`).
 pub fn evaluate_crossfade_gains(curve: &CrossfadeCurve, t: f32) -> (f32, f32) {
@@ -424,5 +435,30 @@ impl RunningLevelMeter {
             peak_db,
             updated_at_unix: now_unix,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perceptual_volume_gain_is_monotonic_and_tapered() {
+        assert_eq!(perceptual_volume_gain(0.0), 0.0);
+        assert_eq!(perceptual_volume_gain(-0.5), 0.0);
+        assert_eq!(perceptual_volume_gain(f32::NAN), 0.0);
+        assert_eq!(perceptual_volume_gain(f32::INFINITY), 0.0);
+        assert_eq!(perceptual_volume_gain(1.0), 1.0);
+        assert_eq!(perceptual_volume_gain(1.5), 1.0);
+        assert!((perceptual_volume_gain(0.5) - 0.125).abs() < 1e-6);
+        assert!((perceptual_volume_gain(0.25) - 0.015625).abs() < 1e-6);
+
+        let mut prev = -1.0_f32;
+        for step in 0..=100 {
+            let v = step as f32 / 100.0;
+            let g = perceptual_volume_gain(v);
+            assert!(g > prev, "expected monotonic increase at step {step}: {g} <= {prev}");
+            prev = g;
+        }
     }
 }

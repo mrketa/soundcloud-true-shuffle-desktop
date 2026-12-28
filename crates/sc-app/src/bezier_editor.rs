@@ -4,7 +4,7 @@ use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use sc_audio::evaluate_crossfade_gains;
 use sc_model::CrossfadeCurve;
 
-use crate::theme::{BG_SURFACE, BORDER_SUBTLE, COLOR_DANGER, TEXT_MUTED, TEXT_PRIMARY};
+use crate::theme::palette_of;
 
 pub const PLOT_PADDING: f32 = 18.0;
 pub const HANDLE_RADIUS: f32 = 7.0;
@@ -171,10 +171,11 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         &self,
         state: &Self::State,
         renderer: &Renderer,
-        _theme: &Theme,
+        theme: &Theme,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        let p_theme = palette_of(theme);
         let mut frame = Frame::new(renderer, bounds.size());
         let w = (bounds.width - PLOT_PADDING * 2.0).max(1.0);
         let h = (bounds.height - PLOT_PADDING * 2.0).max(1.0);
@@ -182,12 +183,12 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         // Plot surface background
         frame.fill(
             &Path::rectangle(Point::ORIGIN, bounds.size()),
-            BG_SURFACE,
+            p_theme.bg_surface,
         );
 
         // 4x4 grid lines
         let grid_stroke = Stroke::default()
-            .with_color(Color { a: 0.45, ..BORDER_SUBTLE })
+            .with_color(Color { a: 0.45, ..p_theme.border_subtle })
             .with_width(1.0);
         for i in 0..=4 {
             let frac = i as f32 / 4.0;
@@ -201,21 +202,21 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         frame.fill_text(Text {
             content: "1.0".to_string(),
             position: Point::new(2.0, PLOT_PADDING - 5.0),
-            color: TEXT_MUTED,
+            color: p_theme.text_muted,
             size: 9.0.into(),
             ..Default::default()
         });
         frame.fill_text(Text {
             content: "0.0".to_string(),
             position: Point::new(2.0, PLOT_PADDING + h - 5.0),
-            color: TEXT_MUTED,
+            color: p_theme.text_muted,
             size: 9.0.into(),
             ..Default::default()
         });
         frame.fill_text(Text {
             content: "OUT".to_string(),
             position: Point::new(PLOT_PADDING + 4.0, PLOT_PADDING + 2.0),
-            color: COLOR_DANGER,
+            color: p_theme.danger,
             size: 9.0.into(),
             ..Default::default()
         });
@@ -261,7 +262,7 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         });
         frame.stroke(
             &out_path,
-            Stroke::default().with_color(COLOR_DANGER).with_width(2.2),
+            Stroke::default().with_color(p_theme.danger).with_width(2.2),
         );
         frame.stroke(
             &in_path,
@@ -288,22 +289,22 @@ impl<M> Program<M> for BezierEditor<'_, M> {
             let out_p1_px = handle_to_screen(bounds.size(), 2, handles.out_p1);
             let out_p2_px = handle_to_screen(bounds.size(), 3, handles.out_p2);
             let out_guide = Stroke::default()
-                .with_color(Color { a: 0.45, ..COLOR_DANGER })
+                .with_color(Color { a: 0.45, ..p_theme.danger })
                 .with_width(1.0);
             frame.stroke(&Path::line(to_pt(0.0, 1.0), out_p1_px), out_guide);
             frame.stroke(&Path::line(to_pt(1.0, 0.0), out_p2_px), out_guide);
-            draw_list.push((2usize, out_p1_px, COLOR_DANGER));
-            draw_list.push((3usize, out_p2_px, COLOR_DANGER));
+            draw_list.push((2usize, out_p1_px, p_theme.danger));
+            draw_list.push((3usize, out_p2_px, p_theme.danger));
         }
 
         for (idx, center, color) in draw_list {
             let active = state.dragging_handle == Some(idx) || hovered == Some(idx);
             let r = if active { HANDLE_RADIUS + 2.0 } else { HANDLE_RADIUS };
-            frame.fill(&Path::circle(center, r), BG_SURFACE);
+            frame.fill(&Path::circle(center, r), p_theme.bg_surface);
             frame.stroke(
                 &Path::circle(center, r),
                 Stroke::default()
-                    .with_color(if active { TEXT_PRIMARY } else { color })
+                    .with_color(if active { p_theme.text_primary } else { color })
                     .with_width(if active { 2.5 } else { 2.0 }),
             );
             frame.fill(&Path::circle(center, 2.5), color);

@@ -1,0 +1,704 @@
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sc_model::CrossfadeCurve;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DrmTelemetry {
+    pub playback_gen: u64,
+    pub playing: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub buffering: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DrmPollResult {
+    pub telemetry: DrmTelemetry,
+    pub cued: Option<(u64, f64)>,
+    pub ended_gen: Option<u64>,
+    pub fade_out_done_gen: Option<u64>,
+    pub error: Option<(u64, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CurveWire {
+    pub kind: &'static str,
+    pub linked: bool,
+    pub out_p1: (f32, f32),
+    pub out_p2: (f32, f32),
+    pub in_p1: (f32, f32),
+    pub in_p2: (f32, f32),
+}
+
+impl CurveWire {
+    pub fn from_curve(curve: &CrossfadeCurve) -> Self {
+        match *curve {
+            CrossfadeCurve::Smooth => Self {
+                kind: "smooth",
+                linked: true,
+                out_p1: (0.0, 0.0),
+                out_p2: (1.0, 1.0),
+                in_p1: (0.0, 0.0),
+                in_p2: (1.0, 1.0),
+            },
+            CrossfadeCurve::Clean => Self {
+                kind: "clean",
+                linked: true,
+                out_p1: (0.0, 0.0),
+                out_p2: (1.0, 1.0),
+                in_p1: (0.0, 0.0),
+                in_p2: (1.0, 1.0),
+            },
+            CrossfadeCurve::Dj => Self {
+                kind: "dj",
+                linked: false,
+                out_p1: (0.0, 0.0),
+                out_p2: (1.0, 1.0),
+                in_p1: (0.0, 0.0),
+                in_p2: (1.0, 1.0),
+            },
+            CrossfadeCurve::CustomBezier {
+                linked,
+                out_p1,
+                out_p2,
+                in_p1,
+                in_p2,
+            } => Self {
+                kind: "custom_bezier",
+                linked,
+                out_p1,
+                out_p2,
+                in_p1,
+                in_p2,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum DrmCmd<'a> {
+    Load {
+        url: &'a str,
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+    },
+    Cue {
+        url: &'a str,
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+    },
+    PlayFromCue {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+        fade_in_secs: f32,
+        curve: CurveWire,
+    },
+    FadeOut {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        duration_secs: f32,
+        curve: CurveWire,
+    },
+    Play,
+    Pause,
+    Seek {
+        secs: f64,
+    },
+    Volume {
+        volume: f32,
+    },
+    Mute {
+        muted: bool,
+    },
+    Stop,
+    Quit,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DrmEvent {
+    Ready,
+    Cued {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        duration_secs: f64,
+    },
+    State {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        playing: bool,
+        position_secs: f64,
+        duration_secs: f64,
+        buffering: bool,
+    },
+    Ended {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+    },
+    FadeOutDone {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+    },
+    Error {
+        #[serde(rename = "gen")]
+        playback_gen: u64,
+        message: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct SharedDrmState {
+    ready: bool,
+    telemetry: DrmTelemetry,
+    cued: Option<(u64, f64)>,
+    ended_gen: Option<u64>,
+    fade_out_done_gen: Option<u64>,
+    error: Option<(u64, String)>,
+    stdout_closed: bool,
+}
+
+pub fn parse_drm_event(line: &str) -> Option<DrmEvent> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<DrmEvent>(trimmed).ok()
+}
+
+pub fn serialize_drm_cmd(cmd: &DrmCmd<'_>) -> Result<String, String> {
+    serde_json::to_string(cmd).map_err(|e| format!("failed to serialize DRM command: {e}"))
+}
+
+pub struct DrmDeck {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    user_data_dir: Option<PathBuf>,
+    state: Arc<Mutex<SharedDrmState>>,
+    last_gen: u64,
+}
+
+impl Default for DrmDeck {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DrmDeck {
+    pub fn new() -> Self {
+        Self {
+            child: None,
+            stdin: None,
+            user_data_dir: None,
+            state: Arc::new(Mutex::new(SharedDrmState::default())),
+            last_gen: 0,
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            _ => {
+                self.child = None;
+                self.stdin = None;
+                self.cleanup_user_data_dir();
+                false
+            }
+        }
+    }
+
+    pub fn ensure_warm(&mut self) -> Result<(), String> {
+        if self.is_running() {
+            return Ok(());
+        }
+
+        let helper_exe = resolve_helper_exe()?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "sc-desktop-drm-wv2-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| format!("failed to create DRM WebView2 profile dir: {e}"))?;
+
+        let mut cmd = Command::new(&helper_exe);
+        cmd.arg("--drm-player")
+            .arg("--user-data-dir")
+            .arg(&temp_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+
+        #[cfg(debug_assertions)]
+        cmd.stderr(Stdio::inherit());
+        #[cfg(not(debug_assertions))]
+        cmd.stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = remove_dir_with_retries(&temp_dir);
+                return Err(format!("failed to spawn DRM helper: {err}"));
+            }
+        };
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+
+        let shared = Arc::new(Mutex::new(SharedDrmState::default()));
+        self.state = Arc::clone(&shared);
+        self.child = Some(child);
+        self.stdin = stdin;
+        self.user_data_dir = Some(temp_dir);
+
+        if let Some(out) = stdout {
+            thread::Builder::new()
+                .name("sc-drm-stdout".to_string())
+                .spawn(move || {
+                    let reader = BufReader::new(out);
+                    for line in reader.lines() {
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        let Some(ev) = parse_drm_event(&line) else {
+                            continue;
+                        };
+                        if let Ok(mut guard) = shared.lock() {
+                            match ev {
+                                DrmEvent::Ready => {
+                                    guard.ready = true;
+                                }
+                                DrmEvent::Cued {
+                                    playback_gen,
+                                    duration_secs,
+                                } => {
+                                    guard.cued = Some((playback_gen, duration_secs.max(0.0)));
+                                }
+                                DrmEvent::State {
+                                    playback_gen,
+                                    playing,
+                                    position_secs,
+                                    duration_secs,
+                                    buffering,
+                                } => {
+                                    if playback_gen >= guard.telemetry.playback_gen {
+                                        guard.telemetry = DrmTelemetry {
+                                            playback_gen,
+                                            playing,
+                                            position_secs: position_secs.max(0.0),
+                                            duration_secs: duration_secs.max(0.0),
+                                            buffering,
+                                        };
+                                    }
+                                }
+                                DrmEvent::Ended { playback_gen } => {
+                                    if playback_gen >= guard.telemetry.playback_gen {
+                                        guard.telemetry.playing = false;
+                                        guard.telemetry.buffering = false;
+                                        guard.ended_gen = Some(playback_gen);
+                                    }
+                                }
+                                DrmEvent::FadeOutDone { playback_gen } => {
+                                    guard.fade_out_done_gen = Some(playback_gen);
+                                }
+                                DrmEvent::Error {
+                                    playback_gen,
+                                    message,
+                                } => {
+                                    if playback_gen == 0 || playback_gen >= guard.telemetry.playback_gen
+                                    {
+                                        guard.telemetry.playing = false;
+                                        guard.telemetry.buffering = false;
+                                        guard.error = Some((playback_gen, message));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = shared.lock() {
+                        guard.stdout_closed = true;
+                    }
+                })
+                .map_err(|e| format!("failed to spawn DRM reader thread: {e}"))?;
+        }
+
+        Ok(())
+    }
+
+    pub fn load_track(
+        &mut self,
+        url: &str,
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+    ) -> Result<(), String> {
+        self.ensure_warm()?;
+        self.last_gen = playback_gen;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.telemetry = DrmTelemetry {
+                playback_gen,
+                playing: false,
+                position_secs: 0.0,
+                duration_secs: 0.0,
+                buffering: true,
+            };
+            guard.cued = None;
+            guard.ended_gen = None;
+            guard.fade_out_done_gen = None;
+            guard.error = None;
+        }
+        self.send_cmd(&DrmCmd::Load {
+            url,
+            playback_gen,
+            volume: volume.clamp(0.0, 1.0),
+            muted,
+        })
+    }
+
+    pub fn cue_track(&mut self, url: &str, playback_gen: u64) -> Result<(), String> {
+        self.ensure_warm()?;
+        self.last_gen = playback_gen;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cued = None;
+            guard.ended_gen = None;
+            guard.fade_out_done_gen = None;
+            guard.error = None;
+        }
+        self.send_cmd(&DrmCmd::Cue { url, playback_gen })
+    }
+
+    pub fn play_from_cue(
+        &mut self,
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+        fade_in_secs: f32,
+        curve: &CrossfadeCurve,
+    ) -> Result<(), String> {
+        self.last_gen = playback_gen;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.telemetry = DrmTelemetry {
+                playback_gen,
+                playing: true,
+                position_secs: 0.0,
+                duration_secs: guard.telemetry.duration_secs,
+                buffering: false,
+            };
+            guard.cued = None;
+            guard.ended_gen = None;
+            guard.fade_out_done_gen = None;
+            guard.error = None;
+        }
+        self.send_cmd(&DrmCmd::PlayFromCue {
+            playback_gen,
+            volume: volume.clamp(0.0, 1.0),
+            muted,
+            fade_in_secs: fade_in_secs.max(0.0),
+            curve: CurveWire::from_curve(curve),
+        })
+    }
+
+    pub fn fade_out(
+        &mut self,
+        playback_gen: u64,
+        duration_secs: f32,
+        curve: &CrossfadeCurve,
+    ) -> Result<(), String> {
+        self.send_cmd(&DrmCmd::FadeOut {
+            playback_gen,
+            duration_secs: duration_secs.max(0.05),
+            curve: CurveWire::from_curve(curve),
+        })
+    }
+
+    pub fn play(&mut self) {
+        let _ = self.send_cmd(&DrmCmd::Play);
+    }
+
+    pub fn pause(&mut self) {
+        let _ = self.send_cmd(&DrmCmd::Pause);
+    }
+
+    pub fn seek(&mut self, secs: f64) {
+        let _ = self.send_cmd(&DrmCmd::Seek {
+            secs: secs.max(0.0),
+        });
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        let _ = self.send_cmd(&DrmCmd::Volume {
+            volume: volume.clamp(0.0, 1.0),
+        });
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        let _ = self.send_cmd(&DrmCmd::Mute { muted });
+    }
+
+    pub fn stop_idle(&mut self) {
+        self.last_gen = 0;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.telemetry = DrmTelemetry::default();
+            guard.cued = None;
+            guard.ended_gen = None;
+            guard.fade_out_done_gen = None;
+            guard.error = None;
+        }
+        if self.is_running() {
+            let _ = self.send_cmd(&DrmCmd::Stop);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        let active_gen = self.last_gen;
+        self.last_gen = 0;
+        if let Some(mut stdin) = self.stdin.take() {
+            if let Ok(json) = serialize_drm_cmd(&DrmCmd::Quit) {
+                let _ = writeln!(stdin, "{json}");
+                let _ = stdin.flush();
+            }
+            drop(stdin);
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                    Err(_) => break,
+                }
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if active_gen > 0
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.telemetry = DrmTelemetry::default();
+            guard.cued = None;
+            guard.ended_gen = None;
+            guard.fade_out_done_gen = None;
+            guard.error = None;
+        }
+        self.cleanup_user_data_dir();
+    }
+
+    pub fn poll(&mut self) -> DrmPollResult {
+        let was_running = self.child.is_some();
+        let still_running = self.is_running();
+
+        let mut out = if let Ok(mut guard) = self.state.lock() {
+            let cued = guard.cued.take();
+            let ended_gen = guard.ended_gen.take();
+            let fade_out_done_gen = guard.fade_out_done_gen.take();
+            let error = guard.error.take();
+            DrmPollResult {
+                telemetry: guard.telemetry,
+                cued,
+                ended_gen,
+                fade_out_done_gen,
+                error,
+            }
+        } else {
+            DrmPollResult::default()
+        };
+
+        if was_running && !still_running && self.last_gen > 0 && out.error.is_none() {
+            let playback_gen = self.last_gen;
+            self.last_gen = 0;
+            out.telemetry.playing = false;
+            out.telemetry.buffering = false;
+            out.error = Some((playback_gen, "DRM helper exited unexpectedly".to_string()));
+        }
+
+        out
+    }
+
+    fn send_cmd(&mut self, cmd: &DrmCmd<'_>) -> Result<(), String> {
+        let json = serialize_drm_cmd(cmd)?;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("DRM helper stdin is not open".to_string());
+        };
+        if let Err(err) = writeln!(stdin, "{json}").and_then(|_| stdin.flush()) {
+            self.stdin = None;
+            return Err(format!("failed to send DRM command: {err}"));
+        }
+        Ok(())
+    }
+
+    fn cleanup_user_data_dir(&mut self) {
+        if let Some(dir) = self.user_data_dir.take() {
+            let _ = remove_dir_with_retries(&dir);
+        }
+    }
+}
+
+impl Drop for DrmDeck {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn resolve_helper_exe() -> Result<PathBuf, String> {
+    let current =
+        std::env::current_exe().map_err(|e| format!("failed to get current exe: {e}"))?;
+    let sibling = current
+        .parent()
+        .ok_or_else(|| "current exe has no parent directory".to_string())?
+        .join("sc-login-helper.exe");
+    if sibling.exists() {
+        Ok(sibling)
+    } else {
+        Err(format!(
+            "sibling sc-login-helper.exe not found at {}",
+            sibling.display()
+        ))
+    }
+}
+
+fn remove_dir_with_retries(path: &Path) -> bool {
+    for attempt in 0..10 {
+        if !path.exists() {
+            return true;
+        }
+        if std::fs::remove_dir_all(path).is_ok() {
+            return true;
+        }
+        if attempt < 9 {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    !path.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_drm_events() {
+        assert_eq!(parse_drm_event(r#"{"type":"ready"}"#), Some(DrmEvent::Ready));
+        assert_eq!(
+            parse_drm_event(r#"{"type":"cued","gen":5,"duration_secs":112.71}"#),
+            Some(DrmEvent::Cued {
+                playback_gen: 5,
+                duration_secs: 112.71,
+            })
+        );
+        assert_eq!(
+            parse_drm_event(
+                r#"{"type":"state","gen":7,"playing":true,"position_secs":12.5,"duration_secs":112.7,"buffering":false}"#
+            ),
+            Some(DrmEvent::State {
+                playback_gen: 7,
+                playing: true,
+                position_secs: 12.5,
+                duration_secs: 112.7,
+                buffering: false,
+            })
+        );
+        assert_eq!(
+            parse_drm_event(r#"{"type":"ended","gen":7}"#),
+            Some(DrmEvent::Ended { playback_gen: 7 })
+        );
+        assert_eq!(
+            parse_drm_event(r#"{"type":"fade_out_done","gen":7}"#),
+            Some(DrmEvent::FadeOutDone { playback_gen: 7 })
+        );
+        assert_eq!(
+            parse_drm_event(r#"{"type":"error","gen":7,"message":"timeout"}"#),
+            Some(DrmEvent::Error {
+                playback_gen: 7,
+                message: "timeout".to_string(),
+            })
+        );
+        assert_eq!(parse_drm_event("not json"), None);
+        assert_eq!(parse_drm_event(""), None);
+    }
+
+    #[test]
+    fn serializes_drm_commands() {
+        let load = serialize_drm_cmd(&DrmCmd::Load {
+            url: "https://soundcloud.com/djtorke/weck-die-nachbarn-auf",
+            playback_gen: 3,
+            volume: 0.4,
+            muted: false,
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&load).unwrap();
+        assert_eq!(v["cmd"], "load");
+        assert_eq!(v["gen"], 3);
+        assert_eq!(v["muted"], false);
+        assert_eq!(v["url"], "https://soundcloud.com/djtorke/weck-die-nachbarn-auf");
+
+        let cue = serialize_drm_cmd(&DrmCmd::Cue {
+            url: "https://w.soundcloud.com/player/?url=x",
+            playback_gen: 4,
+        })
+        .unwrap();
+        let cv: serde_json::Value = serde_json::from_str(&cue).unwrap();
+        assert_eq!(cv["cmd"], "cue");
+        assert_eq!(cv["gen"], 4);
+
+        let pfc = serialize_drm_cmd(&DrmCmd::PlayFromCue {
+            playback_gen: 4,
+            volume: 0.75,
+            muted: false,
+            fade_in_secs: 3.5,
+            curve: CurveWire::from_curve(&CrossfadeCurve::Smooth),
+        })
+        .unwrap();
+        let pv: serde_json::Value = serde_json::from_str(&pfc).unwrap();
+        assert_eq!(pv["cmd"], "play_from_cue");
+        assert_eq!(pv["curve"]["kind"], "smooth");
+
+        let fo = serialize_drm_cmd(&DrmCmd::FadeOut {
+            playback_gen: 4,
+            duration_secs: 2.0,
+            curve: CurveWire::from_curve(&CrossfadeCurve::Dj),
+        })
+        .unwrap();
+        let fv: serde_json::Value = serde_json::from_str(&fo).unwrap();
+        assert_eq!(fv["cmd"], "fade_out");
+        assert_eq!(fv["curve"]["kind"], "dj");
+
+        assert_eq!(serialize_drm_cmd(&DrmCmd::Play).unwrap(), r#"{"cmd":"play"}"#);
+        assert_eq!(serialize_drm_cmd(&DrmCmd::Stop).unwrap(), r#"{"cmd":"stop"}"#);
+        assert_eq!(serialize_drm_cmd(&DrmCmd::Quit).unwrap(), r#"{"cmd":"quit"}"#);
+        assert_eq!(
+            serialize_drm_cmd(&DrmCmd::Seek { secs: 15.0 }).unwrap(),
+            r#"{"cmd":"seek","secs":15.0}"#
+        );
+        assert_eq!(
+            serialize_drm_cmd(&DrmCmd::Mute { muted: true }).unwrap(),
+            r#"{"cmd":"mute","muted":true}"#
+        );
+    }
+}

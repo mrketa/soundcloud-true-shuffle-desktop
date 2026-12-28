@@ -1,46 +1,16 @@
+use std::sync::OnceLock;
+
 use iced::mouse;
 use iced::widget::canvas::{Frame, Geometry, Path, Program, Stroke};
+use iced::widget::image;
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::theme::BG_BASE;
-
-/// Minimal brand mark matching the tray icon (#090a0c disc + accent ring + play triangle).
-pub struct BrandMark {
-    pub accent: Color,
-}
-
-impl<M> Program<M> for BrandMark {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let side = bounds.width.min(bounds.height);
-        let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
-        let r = side * 0.44;
-
-        frame.fill(&Path::circle(center, r), BG_BASE);
-        frame.stroke(
-            &Path::circle(center, r),
-            Stroke::default().with_color(self.accent).with_width(1.6),
-        );
-
-        let tri = Path::new(|b| {
-            b.move_to(Point::new(center.x - r * 0.28, center.y - r * 0.42));
-            b.line_to(Point::new(center.x + r * 0.44, center.y));
-            b.line_to(Point::new(center.x - r * 0.28, center.y + r * 0.42));
-            b.close();
-        });
-        frame.fill(&tri, self.accent);
-
-        vec![frame.into_geometry()]
-    }
+/// Cached embedded 128×128 RGBA handle for Concept B — Waveform Cloud.
+pub fn brand_logo_handle() -> image::Handle {
+    static HANDLE: OnceLock<image::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| image::Handle::from_bytes(include_bytes!("../assets/logo.png").as_slice()))
+        .clone()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +23,7 @@ pub enum IconKind {
     Heart,
 }
 
-/// Lightweight vector icon canvas used exclusively on static chrome (player bar / mini-player).
+/// Lightweight vector icon canvas used exclusively on static chrome (player dock / mini-player).
 pub struct TransportIcon {
     pub kind: IconKind,
     pub color: Color,
@@ -81,17 +51,17 @@ impl<M> Program<M> for TransportIcon {
         match self.kind {
             IconKind::Play => {
                 let p = Path::new(|b| {
-                    b.move_to(Point::new(cx - s * 0.26, cy - s * 0.36));
-                    b.line_to(Point::new(cx + s * 0.36, cy));
-                    b.line_to(Point::new(cx - s * 0.26, cy + s * 0.36));
+                    b.move_to(Point::new(cx - s * 0.24, cy - s * 0.36));
+                    b.line_to(Point::new(cx + s * 0.38, cy));
+                    b.line_to(Point::new(cx - s * 0.24, cy + s * 0.36));
                     b.close();
                 });
                 frame.fill(&p, self.color);
             }
             IconKind::Pause => {
                 let bw = (s * 0.2).max(2.0);
-                let bh = (s * 0.68).max(6.0);
-                let gap = (s * 0.14).max(2.0);
+                let bh = (s * 0.66).max(6.0);
+                let gap = (s * 0.16).max(2.0);
                 frame.fill(
                     &Path::rectangle(Point::new(cx - gap * 0.5 - bw, cy - bh * 0.5), Size::new(bw, bh)),
                     self.color,
@@ -103,7 +73,7 @@ impl<M> Program<M> for TransportIcon {
             }
             IconKind::Prev => {
                 let bar_w = (s * 0.14).max(1.8);
-                let bh = s * 0.64;
+                let bh = s * 0.62;
                 frame.fill(
                     &Path::rectangle(Point::new(cx - s * 0.36, cy - bh * 0.5), Size::new(bar_w, bh)),
                     self.color,
@@ -118,7 +88,7 @@ impl<M> Program<M> for TransportIcon {
             }
             IconKind::Next => {
                 let bar_w = (s * 0.14).max(1.8);
-                let bh = s * 0.64;
+                let bh = s * 0.62;
                 frame.fill(
                     &Path::rectangle(Point::new(cx + s * 0.36 - bar_w, cy - bh * 0.5), Size::new(bar_w, bh)),
                     self.color,
@@ -150,7 +120,6 @@ impl<M> Program<M> for TransportIcon {
                 });
                 frame.stroke(&p1, stroke);
                 frame.stroke(&p2, stroke);
-                // Small arrowheads on the right.
                 frame.stroke(
                     &Path::line(Point::new(r - s * 0.15, t - s * 0.12), Point::new(r, t)),
                     stroke,
@@ -183,6 +152,638 @@ impl<M> Program<M> for TransportIcon {
                     );
                 });
                 frame.stroke(&p, stroke);
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavIconKind {
+    Likes,
+    Feed,
+    Studio,
+    Stats,
+    Settings,
+    Search,
+    Queue,
+    Mini,
+}
+
+/// Clean hairline stroke navigation icons for static chrome (never used in virtualized rows).
+pub struct NavIcon {
+    pub kind: NavIconKind,
+    pub color: Color,
+}
+
+impl<M> Program<M> for NavIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let s = bounds.width.min(bounds.height);
+        let stroke = Stroke::default().with_color(self.color).with_width(1.45);
+
+        match self.kind {
+            NavIconKind::Likes => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(cx, cy + s * 0.34));
+                    b.bezier_curve_to(
+                        Point::new(cx - s * 0.44, cy + s * 0.04),
+                        Point::new(cx - s * 0.40, cy - s * 0.36),
+                        Point::new(cx, cy - s * 0.14),
+                    );
+                    b.bezier_curve_to(
+                        Point::new(cx + s * 0.40, cy - s * 0.36),
+                        Point::new(cx + s * 0.44, cy + s * 0.04),
+                        Point::new(cx, cy + s * 0.34),
+                    );
+                });
+                frame.stroke(&p, stroke);
+            }
+            NavIconKind::Feed => {
+                let l = cx - s * 0.34;
+                let r = cx + s * 0.34;
+                frame.stroke(
+                    &Path::line(Point::new(l, cy - s * 0.24), Point::new(r, cy - s * 0.24)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy), Point::new(r, cy)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy + s * 0.24), Point::new(cx + s * 0.12, cy + s * 0.24)),
+                    stroke,
+                );
+            }
+            NavIconKind::Studio => {
+                let x1 = cx - s * 0.26;
+                let x2 = cx;
+                let x3 = cx + s * 0.26;
+                let top = cy - s * 0.32;
+                let bot = cy + s * 0.32;
+                frame.stroke(&Path::line(Point::new(x1, top), Point::new(x1, bot)), stroke);
+                frame.stroke(&Path::line(Point::new(x2, top), Point::new(x2, bot)), stroke);
+                frame.stroke(&Path::line(Point::new(x3, top), Point::new(x3, bot)), stroke);
+                frame.fill(&Path::circle(Point::new(x1, cy + s * 0.1), s * 0.1), self.color);
+                frame.fill(&Path::circle(Point::new(x2, cy - s * 0.12), s * 0.1), self.color);
+                frame.fill(&Path::circle(Point::new(x3, cy + s * 0.04), s * 0.1), self.color);
+            }
+            NavIconKind::Stats => {
+                let bot = cy + s * 0.32;
+                frame.stroke(
+                    &Path::line(Point::new(cx - s * 0.28, bot), Point::new(cx - s * 0.28, cy + s * 0.02)),
+                    Stroke::default().with_color(self.color).with_width(1.8),
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx, bot), Point::new(cx, cy - s * 0.30)),
+                    Stroke::default().with_color(self.color).with_width(1.8),
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx + s * 0.28, bot), Point::new(cx + s * 0.28, cy - s * 0.12)),
+                    Stroke::default().with_color(self.color).with_width(1.8),
+                );
+            }
+            NavIconKind::Settings => {
+                frame.stroke(&Path::circle(Point::new(cx, cy), s * 0.16), stroke);
+                for i in 0..6 {
+                    let a = i as f32 * std::f32::consts::TAU / 6.0;
+                    let r1 = s * 0.24;
+                    let r2 = s * 0.38;
+                    frame.stroke(
+                        &Path::line(
+                            Point::new(cx + a.cos() * r1, cy + a.sin() * r1),
+                            Point::new(cx + a.cos() * r2, cy + a.sin() * r2),
+                        ),
+                        stroke,
+                    );
+                }
+            }
+            NavIconKind::Search => {
+                let sc = Point::new(cx - s * 0.06, cy - s * 0.06);
+                frame.stroke(&Path::circle(sc, s * 0.24), stroke);
+                frame.stroke(
+                    &Path::line(
+                        Point::new(sc.x + s * 0.17, sc.y + s * 0.17),
+                        Point::new(cx + s * 0.34, cy + s * 0.34),
+                    ),
+                    stroke,
+                );
+            }
+            NavIconKind::Queue => {
+                let l = cx - s * 0.34;
+                let r = cx + s * 0.34;
+                frame.stroke(
+                    &Path::line(Point::new(l, cy - s * 0.24), Point::new(r, cy - s * 0.24)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy), Point::new(r, cy)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy + s * 0.24), Point::new(r, cy + s * 0.24)),
+                    stroke,
+                );
+            }
+            NavIconKind::Mini => {
+                frame.stroke(
+                    &Path::rectangle(
+                        Point::new(cx - s * 0.36, cy - s * 0.26),
+                        Size::new(s * 0.72, s * 0.52),
+                    ),
+                    stroke,
+                );
+                frame.fill(
+                    &Path::rectangle(
+                        Point::new(cx + s * 0.04, cy + s * 0.02),
+                        Size::new(s * 0.24, s * 0.18),
+                    ),
+                    self.color,
+                );
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiIconKind {
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
+    WinClose,
+    VolumeHigh,
+    VolumeLow,
+    VolumeMuted,
+    Plus,
+    Merge,
+    Refresh,
+    ExternalLink,
+    PlayNext,
+    Export,
+    User,
+    Lock,
+    SignOut,
+    ChevronUp,
+    ChevronDown,
+    CloseSmall,
+    Expand,
+    SidebarCollapse,
+    SidebarExpand,
+    Copy,
+}
+
+/// Crisp hairline UI and window-chrome vector icons.
+pub struct UiIcon {
+    pub kind: UiIconKind,
+    pub color: Color,
+}
+
+impl<M> Program<M> for UiIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let s = bounds.width.min(bounds.height);
+        let stroke = Stroke::default().with_color(self.color).with_width(1.45);
+        let thin_stroke = Stroke::default().with_color(self.color).with_width(1.3);
+
+        match self.kind {
+            UiIconKind::WinMinimize => {
+                let half = s * 0.31;
+                frame.stroke(
+                    &Path::line(Point::new(cx - half, cy), Point::new(cx + half, cy)),
+                    thin_stroke,
+                );
+            }
+            UiIconKind::WinMaximize => {
+                let side = s * 0.56;
+                frame.stroke(
+                    &Path::rectangle(
+                        Point::new(cx - side * 0.5, cy - side * 0.5),
+                        Size::new(side, side),
+                    ),
+                    thin_stroke,
+                );
+            }
+            UiIconKind::WinRestore => {
+                let side = s * 0.44;
+                let off = s * 0.12;
+                let front_x = cx - side * 0.5 - off * 0.45;
+                let front_y = cy - side * 0.5 + off * 0.45;
+                frame.stroke(
+                    &Path::rectangle(Point::new(front_x, front_y), Size::new(side, side)),
+                    thin_stroke,
+                );
+                let back = Path::new(|b| {
+                    b.move_to(Point::new(front_x + off, front_y));
+                    b.line_to(Point::new(front_x + off, front_y - off));
+                    b.line_to(Point::new(front_x + off + side, front_y - off));
+                    b.line_to(Point::new(front_x + off + side, front_y - off + side));
+                    b.line_to(Point::new(front_x + side, front_y - off + side));
+                });
+                frame.stroke(&back, thin_stroke);
+            }
+            UiIconKind::WinClose => {
+                let r = s * 0.26;
+                frame.stroke(
+                    &Path::line(Point::new(cx - r, cy - r), Point::new(cx + r, cy + r)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx + r, cy - r), Point::new(cx - r, cy + r)),
+                    stroke,
+                );
+            }
+            UiIconKind::VolumeHigh | UiIconKind::VolumeLow | UiIconKind::VolumeMuted => {
+                let speaker = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.36, cy - s * 0.14));
+                    b.line_to(Point::new(cx - s * 0.18, cy - s * 0.14));
+                    b.line_to(Point::new(cx + s * 0.02, cy - s * 0.30));
+                    b.line_to(Point::new(cx + s * 0.02, cy + s * 0.30));
+                    b.line_to(Point::new(cx - s * 0.18, cy + s * 0.14));
+                    b.line_to(Point::new(cx - s * 0.36, cy + s * 0.14));
+                    b.close();
+                });
+                frame.fill(&speaker, self.color);
+
+                match self.kind {
+                    UiIconKind::VolumeHigh => {
+                        let w1 = Path::new(|b| {
+                            b.move_to(Point::new(cx + s * 0.14, cy - s * 0.16));
+                            b.bezier_curve_to(
+                                Point::new(cx + s * 0.24, cy - s * 0.07),
+                                Point::new(cx + s * 0.24, cy + s * 0.07),
+                                Point::new(cx + s * 0.14, cy + s * 0.16),
+                            );
+                        });
+                        let w2 = Path::new(|b| {
+                            b.move_to(Point::new(cx + s * 0.24, cy - s * 0.28));
+                            b.bezier_curve_to(
+                                Point::new(cx + s * 0.42, cy - s * 0.12),
+                                Point::new(cx + s * 0.42, cy + s * 0.12),
+                                Point::new(cx + s * 0.24, cy + s * 0.28),
+                            );
+                        });
+                        frame.stroke(&w1, stroke);
+                        frame.stroke(&w2, stroke);
+                    }
+                    UiIconKind::VolumeLow => {
+                        let w1 = Path::new(|b| {
+                            b.move_to(Point::new(cx + s * 0.15, cy - s * 0.18));
+                            b.bezier_curve_to(
+                                Point::new(cx + s * 0.27, cy - s * 0.08),
+                                Point::new(cx + s * 0.27, cy + s * 0.08),
+                                Point::new(cx + s * 0.15, cy + s * 0.18),
+                            );
+                        });
+                        frame.stroke(&w1, stroke);
+                    }
+                    UiIconKind::VolumeMuted => {
+                        let xr = s * 0.13;
+                        let xcx = cx + s * 0.24;
+                        frame.stroke(
+                            &Path::line(Point::new(xcx - xr, cy - xr), Point::new(xcx + xr, cy + xr)),
+                            stroke,
+                        );
+                        frame.stroke(
+                            &Path::line(Point::new(xcx + xr, cy - xr), Point::new(xcx - xr, cy + xr)),
+                            stroke,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            UiIconKind::Plus => {
+                let r = s * 0.28;
+                frame.stroke(
+                    &Path::line(Point::new(cx - r, cy), Point::new(cx + r, cy)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx, cy - r), Point::new(cx, cy + r)),
+                    stroke,
+                );
+            }
+            UiIconKind::Merge => {
+                let l = cx - s * 0.34;
+                frame.stroke(
+                    &Path::line(Point::new(l, cy - s * 0.24), Point::new(cx + s * 0.24, cy - s * 0.24)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy), Point::new(cx + s * 0.08, cy)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy + s * 0.24), Point::new(cx - s * 0.02, cy + s * 0.24)),
+                    stroke,
+                );
+                let px = cx + s * 0.22;
+                let py = cy + s * 0.18;
+                let pr = s * 0.15;
+                frame.stroke(
+                    &Path::line(Point::new(px - pr, py), Point::new(px + pr, py)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(px, py - pr), Point::new(px, py + pr)),
+                    stroke,
+                );
+            }
+            UiIconKind::Refresh => {
+                let r = s * 0.30;
+                let start = -0.35_f32;
+                let end = 4.65_f32;
+                let steps = 16;
+                let arc = Path::new(|b| {
+                    for i in 0..=steps {
+                        let t = i as f32 / steps as f32;
+                        let a = start + (end - start) * t;
+                        let p = Point::new(cx + a.cos() * r, cy + a.sin() * r);
+                        if i == 0 {
+                            b.move_to(p);
+                        } else {
+                            b.line_to(p);
+                        }
+                    }
+                });
+                frame.stroke(&arc, stroke);
+                let tip = Point::new(cx + start.cos() * r, cy + start.sin() * r);
+                frame.stroke(
+                    &Path::line(tip, Point::new(tip.x - s * 0.16, tip.y - s * 0.02)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(tip, Point::new(tip.x - s * 0.02, tip.y - s * 0.17)),
+                    stroke,
+                );
+            }
+            UiIconKind::ExternalLink => {
+                let l = cx - s * 0.30;
+                let t = cy - s * 0.22;
+                let b_y = cy + s * 0.30;
+                let r = cx + s * 0.22;
+                let box_path = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.02, t));
+                    b.line_to(Point::new(l, t));
+                    b.line_to(Point::new(l, b_y));
+                    b.line_to(Point::new(r, b_y));
+                    b.line_to(Point::new(r, cy + s * 0.02));
+                });
+                frame.stroke(&box_path, stroke);
+                let tx = cx + s * 0.32;
+                let ty = cy - s * 0.32;
+                frame.stroke(
+                    &Path::line(Point::new(cx - s * 0.02, cy + s * 0.02), Point::new(tx, ty)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(tx - s * 0.20, ty), Point::new(tx, ty)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(tx, ty + s * 0.20), Point::new(tx, ty)),
+                    stroke,
+                );
+            }
+            UiIconKind::PlayNext => {
+                let l = cx - s * 0.34;
+                frame.stroke(
+                    &Path::line(Point::new(l, cy - s * 0.24), Point::new(cx + s * 0.26, cy - s * 0.24)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy - s * 0.02), Point::new(cx + s * 0.08, cy - s * 0.02)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l, cy + s * 0.20), Point::new(cx - s * 0.02, cy + s * 0.20)),
+                    stroke,
+                );
+                let px = cx + s * 0.22;
+                let py = cy + s * 0.18;
+                let pr = s * 0.14;
+                frame.stroke(
+                    &Path::line(Point::new(px - pr, py), Point::new(px + pr, py)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(px, py - pr), Point::new(px, py + pr)),
+                    stroke,
+                );
+            }
+            UiIconKind::Export => {
+                let l = cx - s * 0.30;
+                let r = cx + s * 0.30;
+                let b_y = cy + s * 0.30;
+                let tray = Path::new(|b| {
+                    b.move_to(Point::new(l, cy + s * 0.08));
+                    b.line_to(Point::new(l, b_y));
+                    b.line_to(Point::new(r, b_y));
+                    b.line_to(Point::new(r, cy + s * 0.08));
+                });
+                frame.stroke(&tray, stroke);
+                frame.stroke(
+                    &Path::line(Point::new(cx, cy - s * 0.30), Point::new(cx, cy + s * 0.12)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx - s * 0.16, cy - s * 0.03), Point::new(cx, cy + s * 0.13)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx + s * 0.16, cy - s * 0.03), Point::new(cx, cy + s * 0.13)),
+                    stroke,
+                );
+            }
+            UiIconKind::User => {
+                frame.stroke(&Path::circle(Point::new(cx, cy - s * 0.14), s * 0.16), stroke);
+                let shoulders = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.28, cy + s * 0.32));
+                    b.bezier_curve_to(
+                        Point::new(cx - s * 0.26, cy + s * 0.08),
+                        Point::new(cx + s * 0.26, cy + s * 0.08),
+                        Point::new(cx + s * 0.28, cy + s * 0.32),
+                    );
+                });
+                frame.stroke(&shoulders, stroke);
+            }
+            UiIconKind::Lock => {
+                let bw = s * 0.60;
+                let bh = s * 0.44;
+                frame.fill(
+                    &Path::rectangle(Point::new(cx - bw * 0.5, cy - s * 0.02), Size::new(bw, bh)),
+                    self.color,
+                );
+                let shackle = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.18, cy));
+                    b.line_to(Point::new(cx - s * 0.18, cy - s * 0.18));
+                    b.bezier_curve_to(
+                        Point::new(cx - s * 0.18, cy - s * 0.38),
+                        Point::new(cx + s * 0.18, cy - s * 0.38),
+                        Point::new(cx + s * 0.18, cy - s * 0.18),
+                    );
+                    b.line_to(Point::new(cx + s * 0.18, cy));
+                });
+                frame.stroke(&shackle, thin_stroke);
+            }
+            UiIconKind::SignOut => {
+                let bracket = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.04, cy - s * 0.28));
+                    b.line_to(Point::new(cx - s * 0.30, cy - s * 0.28));
+                    b.line_to(Point::new(cx - s * 0.30, cy + s * 0.28));
+                    b.line_to(Point::new(cx - s * 0.04, cy + s * 0.28));
+                });
+                frame.stroke(&bracket, stroke);
+                frame.stroke(
+                    &Path::line(Point::new(cx - s * 0.10, cy), Point::new(cx + s * 0.32, cy)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx + s * 0.16, cy - s * 0.16), Point::new(cx + s * 0.32, cy)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx + s * 0.16, cy + s * 0.16), Point::new(cx + s * 0.32, cy)),
+                    stroke,
+                );
+            }
+            UiIconKind::ChevronUp => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.26, cy + s * 0.12));
+                    b.line_to(Point::new(cx, cy - s * 0.14));
+                    b.line_to(Point::new(cx + s * 0.26, cy + s * 0.12));
+                });
+                frame.stroke(&p, stroke);
+            }
+            UiIconKind::ChevronDown => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.26, cy - s * 0.12));
+                    b.line_to(Point::new(cx, cy + s * 0.14));
+                    b.line_to(Point::new(cx + s * 0.26, cy - s * 0.12));
+                });
+                frame.stroke(&p, stroke);
+            }
+            UiIconKind::CloseSmall => {
+                let r = s * 0.24;
+                frame.stroke(
+                    &Path::line(Point::new(cx - r, cy - r), Point::new(cx + r, cy + r)),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx + r, cy - r), Point::new(cx - r, cy + r)),
+                    stroke,
+                );
+            }
+            UiIconKind::Expand => {
+                let tr = Point::new(cx + s * 0.30, cy - s * 0.30);
+                let bl = Point::new(cx - s * 0.30, cy + s * 0.30);
+                frame.stroke(
+                    &Path::line(Point::new(cx + s * 0.06, cy - s * 0.06), tr),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(tr.x - s * 0.20, tr.y), tr),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(tr.x, tr.y + s * 0.20), tr),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(cx - s * 0.06, cy + s * 0.06), bl),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(bl.x + s * 0.20, bl.y), bl),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(bl.x, bl.y - s * 0.20), bl),
+                    stroke,
+                );
+            }
+            UiIconKind::SidebarCollapse => {
+                let frame_rect = Path::rectangle(
+                    Point::new(cx - s * 0.36, cy - s * 0.28),
+                    Size::new(s * 0.72, s * 0.56),
+                );
+                frame.stroke(&frame_rect, thin_stroke);
+                let div_x = cx - s * 0.10;
+                frame.stroke(
+                    &Path::line(
+                        Point::new(div_x, cy - s * 0.28),
+                        Point::new(div_x, cy + s * 0.28),
+                    ),
+                    thin_stroke,
+                );
+                let chev = Path::new(|b| {
+                    b.move_to(Point::new(cx + s * 0.16, cy - s * 0.11));
+                    b.line_to(Point::new(cx + s * 0.05, cy));
+                    b.line_to(Point::new(cx + s * 0.16, cy + s * 0.11));
+                });
+                frame.stroke(&chev, thin_stroke);
+            }
+            UiIconKind::SidebarExpand => {
+                let frame_rect = Path::rectangle(
+                    Point::new(cx - s * 0.36, cy - s * 0.28),
+                    Size::new(s * 0.72, s * 0.56),
+                );
+                frame.stroke(&frame_rect, thin_stroke);
+                let div_x = cx - s * 0.10;
+                frame.stroke(
+                    &Path::line(
+                        Point::new(div_x, cy - s * 0.28),
+                        Point::new(div_x, cy + s * 0.28),
+                    ),
+                    thin_stroke,
+                );
+                let chev = Path::new(|b| {
+                    b.move_to(Point::new(cx + s * 0.06, cy - s * 0.11));
+                    b.line_to(Point::new(cx + s * 0.17, cy));
+                    b.line_to(Point::new(cx + s * 0.06, cy + s * 0.11));
+                });
+                frame.stroke(&chev, thin_stroke);
+            }
+            UiIconKind::Copy => {
+                let rw = s * 0.46;
+                let rh = s * 0.52;
+                let front = Path::rectangle(
+                    Point::new(cx - s * 0.12, cy - s * 0.14),
+                    Size::new(rw, rh),
+                );
+                frame.stroke(&front, thin_stroke);
+                let back = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.18, cy + s * 0.16));
+                    b.line_to(Point::new(cx - s * 0.34, cy + s * 0.16));
+                    b.line_to(Point::new(cx - s * 0.34, cy - s * 0.36));
+                    b.line_to(Point::new(cx + s * 0.12, cy - s * 0.36));
+                    b.line_to(Point::new(cx + s * 0.12, cy - s * 0.20));
+                });
+                frame.stroke(&back, thin_stroke);
             }
         }
 

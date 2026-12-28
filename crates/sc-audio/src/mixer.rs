@@ -26,7 +26,15 @@ pub enum MixerCommand {
         duration_secs: f32,
         curve: CrossfadeCurve,
     },
+    StartFadeOut {
+        duration_secs: f32,
+        curve: CrossfadeCurve,
+    },
     PreemptToStandby,
+    PreemptToStandbyWithFadeIn {
+        duration_secs: f32,
+        curve: CrossfadeCurve,
+    },
     Pause,
     Resume,
     BeginSeekFade,
@@ -113,6 +121,20 @@ impl DeckSlot {
     }
 }
 
+enum SoloFade {
+    None,
+    FadeOut {
+        curve: CrossfadeCurve,
+        cursor: u64,
+        total: u64,
+    },
+    FadeIn {
+        curve: CrossfadeCurve,
+        cursor: u64,
+        total: u64,
+    },
+}
+
 /// Real-time dual-deck mixer.
 /// Guarantees ZERO heap allocations and ZERO heap deallocations during `render_stereo_f32` / `fill_output_*`:
 /// retired `rtrb::Consumer<f32>` buffers are pushed to `garbage_tx` for dropping on the control thread.
@@ -133,6 +155,7 @@ pub struct DualDeckMixer {
     crossfade_curve: CrossfadeCurve,
     crossfade_cursor: u64,
     crossfade_total: u64,
+    solo_fade: SoloFade,
     preempt_pending: bool,
     preempt_fade: AntiClickRamp,
     cmd_rx: Consumer<MixerCommand>,
@@ -170,6 +193,7 @@ impl DualDeckMixer {
             crossfade_curve: CrossfadeCurve::Smooth,
             crossfade_cursor: 0,
             crossfade_total: 1,
+            solo_fade: SoloFade::None,
             preempt_pending: false,
             preempt_fade: AntiClickRamp::new(1.0),
             cmd_rx,
@@ -225,6 +249,7 @@ impl DualDeckMixer {
                     if make_active {
                         self.active_deck = deck;
                         self.crossfade_active = false;
+                        self.solo_fade = SoloFade::None;
                         self.preempt_pending = false;
                         self.preempt_fade.set_immediate(1.0);
                         let slot = self.slot_mut(deck);
@@ -277,6 +302,7 @@ impl DualDeckMixer {
                             ((duration_secs.max(0.05) * self.sample_rate as f32).round() as u64)
                                 .max(1);
                         self.crossfade_active = true;
+                        self.solo_fade = SoloFade::None;
                         self.preempt_pending = false;
                         self.telemetry
                             .crossfade_active
@@ -284,6 +310,26 @@ impl DualDeckMixer {
                         self.telemetry
                             .crossfade_progress_bits
                             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    }
+                }
+                MixerCommand::StartFadeOut {
+                    duration_secs,
+                    curve,
+                } => {
+                    if self.playing {
+                        self.crossfade_active = false;
+                        self.preempt_pending = false;
+                        self.telemetry
+                            .crossfade_active
+                            .store(false, Ordering::Relaxed);
+                        let total =
+                            ((duration_secs.max(0.05) * self.sample_rate as f32).round() as u64)
+                                .max(1);
+                        self.solo_fade = SoloFade::FadeOut {
+                            curve,
+                            cursor: 0,
+                            total,
+                        };
                     }
                 }
                 MixerCommand::PreemptToStandby => {
@@ -294,6 +340,7 @@ impl DualDeckMixer {
                     };
                     if standby_ready {
                         self.crossfade_active = false;
+                        self.solo_fade = SoloFade::None;
                         self.telemetry
                             .crossfade_active
                             .store(false, Ordering::Relaxed);
@@ -301,13 +348,56 @@ impl DualDeckMixer {
                         self.preempt_fade.ramp_to(0.0, self.micro_fade_frames);
                     }
                 }
+                MixerCommand::PreemptToStandbyWithFadeIn {
+                    duration_secs,
+                    curve,
+                } => {
+                    let old_active = self.active_deck;
+                    let new_active = Self::other(old_active);
+                    let standby_ready = match new_active {
+                        DeckId::A => self.deck_a.has_audio(),
+                        DeckId::B => self.deck_b.has_audio(),
+                    };
+                    if standby_ready {
+                        let old_cons = self.slot_mut(old_active).consumer.take();
+                        self.retire_consumer(old_cons);
+                        self.active_deck = new_active;
+                        self.slot_mut(new_active).env.set_immediate(1.0);
+                        self.playing = true;
+                        self.master_ramp.set_immediate(1.0);
+                        self.crossfade_active = false;
+                        self.preempt_pending = false;
+                        self.preempt_fade.set_immediate(1.0);
+                        let total =
+                            ((duration_secs.max(0.05) * self.sample_rate as f32).round() as u64)
+                                .max(1);
+                        self.solo_fade = SoloFade::FadeIn {
+                            curve,
+                            cursor: 0,
+                            total,
+                        };
+                        self.telemetry
+                            .active_deck
+                            .store(deck_code(new_active), Ordering::Relaxed);
+                        self.telemetry.playing.store(true, Ordering::Relaxed);
+                        self.telemetry
+                            .crossfade_active
+                            .store(false, Ordering::Relaxed);
+                        self.telemetry
+                            .active_frames_played
+                            .store(0, Ordering::Relaxed);
+                        self.telemetry.preempt_swaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 MixerCommand::Pause => {
                     self.playing = false;
+                    self.solo_fade = SoloFade::None;
                     self.master_ramp.ramp_to(0.0, self.micro_fade_frames);
                     self.telemetry.playing.store(false, Ordering::Relaxed);
                 }
                 MixerCommand::Resume => {
                     self.playing = true;
+                    self.solo_fade = SoloFade::None;
                     self.master_ramp.ramp_to(1.0, self.micro_fade_frames);
                     self.telemetry.playing.store(true, Ordering::Relaxed);
                 }
@@ -420,7 +510,47 @@ impl DualDeckMixer {
             };
             al *= env_g;
             ar *= env_g;
-            if self.preempt_pending {
+            let mut finished_fade_out = false;
+            match &mut self.solo_fade {
+                SoloFade::None => {}
+                SoloFade::FadeOut {
+                    curve,
+                    cursor,
+                    total,
+                } => {
+                    let t = (*cursor as f32 / (*total).max(1) as f32).min(1.0);
+                    let (g_out, _) = evaluate_crossfade_gains(curve, t);
+                    al *= g_out;
+                    ar *= g_out;
+                    *cursor += 1;
+                    if *cursor >= *total {
+                        finished_fade_out = true;
+                    }
+                }
+                SoloFade::FadeIn {
+                    curve,
+                    cursor,
+                    total,
+                } => {
+                    let t = (*cursor as f32 / (*total).max(1) as f32).min(1.0);
+                    let (_, g_in) = evaluate_crossfade_gains(curve, t);
+                    al *= g_in;
+                    ar *= g_in;
+                    *cursor += 1;
+                    if *cursor >= *total {
+                        self.solo_fade = SoloFade::None;
+                    }
+                }
+            }
+            if finished_fade_out {
+                self.solo_fade = SoloFade::None;
+                self.playing = false;
+                self.master_ramp.set_immediate(0.0);
+                self.telemetry.playing.store(false, Ordering::Relaxed);
+                let active = self.active_deck;
+                let old_cons = self.slot_mut(active).consumer.take();
+                self.retire_consumer(old_cons);
+            } else if self.preempt_pending {
                 let pf = self.preempt_fade.next_value();
                 al *= pf;
                 ar *= pf;

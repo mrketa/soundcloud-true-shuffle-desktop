@@ -121,6 +121,22 @@ impl Track {
             .unwrap_or("Unknown")
     }
 
+    /// Effective track cover URL: custom track artwork if present, falling back to the uploader's avatar URL
+    /// (matching SoundCloud's own web player behavior for tracks with `artwork_url: null`).
+    pub fn effective_artwork_url(&self) -> Option<&str> {
+        self.artwork_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.user
+                    .as_ref()
+                    .and_then(|u| u.avatar_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
     /// True only when SoundCloud explicitly flags the track as a 30s preview (`SNIP` / all transcodings `snipped`).
     /// Short legitimate uploads (3–35s without `snipped`) return `false`.
     pub fn is_preview(&self) -> bool {
@@ -404,5 +420,34 @@ mod tests {
             .replace('/', "~");
         let cf_url = format!("https://cf-hls-media.sndcdn.com/playlist.m3u8?Policy={encoded}");
         assert_eq!(parse_signed_stream_expiry_ms(&cf_url), Some(1_770_000_000_000));
+    }
+
+    #[test]
+    fn effective_artwork_url_falls_back_to_user_avatar() {
+        let mut t = Track {
+            id: 1,
+            artwork_url: Some("https://i1.sndcdn.com/artworks-a-large.jpg".to_string()),
+            user: Some(TrackUser {
+                avatar_url: Some("https://i1.sndcdn.com/avatars-b-large.jpg".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            t.effective_artwork_url(),
+            Some("https://i1.sndcdn.com/artworks-a-large.jpg")
+        );
+        t.artwork_url = Some("   ".to_string());
+        assert_eq!(
+            t.effective_artwork_url(),
+            Some("https://i1.sndcdn.com/avatars-b-large.jpg")
+        );
+        t.artwork_url = None;
+        assert_eq!(
+            t.effective_artwork_url(),
+            Some("https://i1.sndcdn.com/avatars-b-large.jpg")
+        );
+        t.user = None;
+        assert_eq!(t.effective_artwork_url(), None);
     }
 }

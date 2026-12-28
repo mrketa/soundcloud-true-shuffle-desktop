@@ -1,0 +1,3 @@
+Inter font family (v3.019) by Rasmus Andersson.
+Licensed under the SIL Open Font License, Version 1.1.
+Full license text: https://openfontlicense.org

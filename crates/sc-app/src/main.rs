@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anim;
 mod app;
 mod artwork;
 mod bezier_editor;
+mod drm_deck;
+mod eq_editor;
 mod icons;
 mod theme;
 mod updater;
@@ -55,6 +58,12 @@ fn main() -> iced::Result {
     }
 
     let result = iced::daemon(App::boot, App::update, App::view)
+        .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-Bold.ttf").as_slice())
+        .default_font(theme::FONT_REGULAR)
+        .antialiasing(true)
         .title(App::title)
         .theme(App::theme)
         .subscription(App::subscription)
