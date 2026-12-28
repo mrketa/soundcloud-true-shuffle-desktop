@@ -22,7 +22,33 @@ impl PlatformHandle {
     pub fn set_hotkeys_enabled(&self, _enabled: bool) {}
     pub fn set_discord_enabled(&self, _enabled: bool) {}
     pub fn set_tray_tooltip(&self, _tooltip: &str) {}
+    pub fn set_tray_labels(&self, _labels: crate::TrayMenuLabels) {}
     pub fn shutdown(&self) {}
+}
+
+#[cfg(not(windows))]
+pub fn detect_system_language_code() -> &'static str {
+    let raw = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default();
+    let primary = raw
+        .trim()
+        .split(['-', '_', '.', '@'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "de" => "de",
+        "es" => "es",
+        "fr" => "fr",
+        "pt" => "pt",
+        "it" => "it",
+        "pl" => "pl",
+        "ru" => "ru",
+        "tr" => "tr",
+        "ja" => "ja",
+        _ => "en",
+    }
 }
 
 #[cfg(not(windows))]

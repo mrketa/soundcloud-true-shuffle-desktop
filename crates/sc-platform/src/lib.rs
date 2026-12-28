@@ -5,16 +5,16 @@ pub mod icon;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    PlatformHandle, SingleInstanceGuard, acquire_single_instance, is_autostart_enabled,
-    open_external_url, set_autostart, start_platform,
+    PlatformHandle, SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
+    is_autostart_enabled, open_external_url, set_autostart, start_platform,
 };
 
 #[cfg(not(windows))]
 mod fallback;
 #[cfg(not(windows))]
 pub use fallback::{
-    PlatformHandle, SingleInstanceGuard, acquire_single_instance, is_autostart_enabled,
-    open_external_url, set_autostart, start_platform,
+    PlatformHandle, SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
+    is_autostart_enabled, open_external_url, set_autostart, start_platform,
 };
 
 pub use icon::generate_tray_rgba_icon;
@@ -43,6 +43,29 @@ pub enum PlatformEvent {
     ToggleMute,
     OpenLikeAction,
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuLabels {
+    pub show_player: String,
+    pub mini_player: String,
+    pub play_pause: String,
+    pub next_track: String,
+    pub prev_track: String,
+    pub quit: String,
+}
+
+impl Default for TrayMenuLabels {
+    fn default() -> Self {
+        Self {
+            show_player: "Show Player".to_string(),
+            mini_player: "Mini-Player".to_string(),
+            play_pause: "Play / Pause".to_string(),
+            next_track: "Next Track".to_string(),
+            prev_track: "Previous Track".to_string(),
+            quit: "Quit".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -7,6 +7,7 @@ mod bezier_editor;
 mod dj_voice_client;
 mod drm_deck;
 mod eq_editor;
+mod i18n;
 mod icons;
 mod theme;
 mod updater;

@@ -18,9 +18,9 @@ use sc_audio::{AudioEngine, AudioSource};
 use sc_auth::KeyringCredentialStore;
 use sc_auth::helper::{InteractiveAuthLauncher, WindowsWebViewHelperLauncher};
 use sc_model::{
-    AppSettings, AutoLevelStats, CrossfadeCurve, CrossfadePreset, DjArchetype, DjTalkFrequency,
-    DjVoiceId, DjVoiceModel, DrmPolicy, EqSettings, ListeningSummary, Playlist, ResolvedResource,
-    SavedEqPreset, StreamPreference, ThemeMode, TopTrackStat, Track, UserProfile,
+    AppLanguage, AppSettings, AutoLevelStats, CrossfadeCurve, CrossfadePreset, DjArchetype,
+    DjTalkFrequency, DjVoiceId, DjVoiceModel, DrmPolicy, EqSettings, ListeningSummary, Playlist,
+    ResolvedResource, SavedEqPreset, StreamPreference, ThemeMode, TopTrackStat, Track, UserProfile,
     builtin_crossfade_presets, builtin_eq_presets,
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
@@ -36,6 +36,7 @@ use crate::bezier_editor::{BezierEditor, handles_for_curve};
 use crate::dj_voice_client::{DjVoiceClient, DjVoiceStatus};
 use crate::drm_deck::{DrmDeck, DrmTelemetry};
 use crate::eq_editor::EqCurveEditor;
+use crate::i18n;
 use crate::icons::{
     IconKind, NavIcon, NavIconKind, PlayingBarsIcon, TransportIcon, UiIcon, UiIconKind,
     brand_logo_handle,
@@ -354,6 +355,7 @@ pub enum Message {
 
     // Settings & Platform Controls
     SelectTheme(ThemeMode),
+    SelectLanguage(AppLanguage),
     ToggleTrayOnClose,
     ToggleGlobalHotkeys,
     ToggleAutostart,
@@ -821,6 +823,10 @@ impl App {
             volume_anim: EasedValue::new(initial_vol, 140),
             toast_anim: EasedValue::new(0.0, 160),
         };
+
+        if let Some(platform) = &app.platform {
+            platform.set_tray_labels(i18n::tray_labels(app.tr()));
+        }
 
         let init_rt =
             Task::perform(async { tokio::runtime::Handle::current() }, Message::RuntimeReady);
@@ -2726,7 +2732,17 @@ impl App {
             }
             Message::SelectTheme(mode) => {
                 self.settings.theme = mode;
-                self.show_toast(format!("Theme: {}", mode.display_name()));
+                self.show_toast(format!("{}: {}", self.tr().lbl_theme, mode.display_name()));
+                self.persist_settings();
+                Task::none()
+            }
+            Message::SelectLanguage(lang) => {
+                self.settings.language = lang;
+                let t = self.tr();
+                if let Some(platform) = &self.platform {
+                    platform.set_tray_labels(i18n::tray_labels(t));
+                }
+                self.show_toast(format!("{}: {}", t.lbl_language, lang.display_name()));
                 self.persist_settings();
                 Task::none()
             }
@@ -3211,6 +3227,10 @@ impl App {
             self.dj_tracks_since_spoke = 0;
             self.trigger_dj_announcement(DjAnnounceReason::SetTransition, Some(incoming));
         }
+    }
+
+    fn tr(&self) -> &'static i18n::Strings {
+        i18n::strings(self.settings.language)
     }
 
     fn effective_volume_gain(&self) -> f32 {
@@ -4867,6 +4887,7 @@ impl App {
                 .into()
         };
 
+        let t = self.tr();
         match &cm.target {
             ContextMenuTarget::Track(track) => {
                 let url = safe_track_url(track);
@@ -4875,7 +4896,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Play, p.accent),
-                    "Play",
+                    t.ctx_play,
                     Some(Message::PlayFromActiveSource(Some(track.id), false)),
                     false,
                 ));
@@ -4883,7 +4904,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::PlayNext, p.text_muted),
-                    "Play Next",
+                    t.ctx_play_next,
                     Some(Message::PlayNextTrack(track.clone())),
                     false,
                 ));
@@ -4893,7 +4914,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Heart, p.text_muted),
-                    "Like on SoundCloud",
+                    t.ctx_like_sc,
                     Some(Message::OpenActionWindow(url.clone(), title.clone())),
                     false,
                 ));
@@ -4901,7 +4922,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::ExternalLink, p.text_muted),
-                    "Open on SoundCloud",
+                    t.ctx_open_sc,
                     Some(Message::OpenActionWindow(url.clone(), title)),
                     false,
                 ));
@@ -4909,7 +4930,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::Copy, p.text_muted),
-                    "Copy Link",
+                    t.ctx_copy_link,
                     Some(Message::CopyToClipboard(url)),
                     false,
                 ));
@@ -4929,7 +4950,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Play, p.accent),
-                    "Play Now",
+                    t.ctx_play_now,
                     Some(Message::PlayTrackInQueue(*index)),
                     false,
                 ));
@@ -4937,7 +4958,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::ChevronUp, p.text_muted),
-                    "Move Up",
+                    t.ctx_move_up,
                     can_up.then(|| Message::MoveQueueItem(*index, index - 1)),
                     false,
                 ));
@@ -4945,7 +4966,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::ChevronDown, p.text_muted),
-                    "Move Down",
+                    t.ctx_move_down,
                     can_down.then(|| Message::MoveQueueItem(*index, index + 1)),
                     false,
                 ));
@@ -4955,7 +4976,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Heart, p.text_muted),
-                    "Like on SoundCloud",
+                    t.ctx_like_sc,
                     Some(Message::OpenActionWindow(url.clone(), title)),
                     false,
                 ));
@@ -4963,7 +4984,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::Copy, p.text_muted),
-                    "Copy Link",
+                    t.ctx_copy_link,
                     Some(Message::CopyToClipboard(url)),
                     false,
                 ));
@@ -4973,7 +4994,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::CloseSmall, p.danger),
-                    "Remove from Queue",
+                    t.ctx_remove_queue,
                     Some(Message::RemoveQueueItem(*index)),
                     true,
                 ));
@@ -4986,7 +5007,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Play, p.accent),
-                    "Play Again",
+                    t.ctx_play_again,
                     Some(Message::PlayHistoryTrack(track.clone())),
                     false,
                 ));
@@ -4994,7 +5015,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::PlayNext, p.text_muted),
-                    "Play Next",
+                    t.ctx_play_next,
                     Some(Message::PlayNextTrack(track.clone())),
                     false,
                 ));
@@ -5004,7 +5025,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Heart, p.text_muted),
-                    "Like on SoundCloud",
+                    t.ctx_like_sc,
                     Some(Message::OpenActionWindow(url.clone(), title)),
                     false,
                 ));
@@ -5012,7 +5033,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::Copy, p.text_muted),
-                    "Copy Link",
+                    t.ctx_copy_link,
                     Some(Message::CopyToClipboard(url)),
                     false,
                 ));
@@ -5024,7 +5045,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Play, p.accent),
-                    "Play",
+                    t.ctx_play,
                     Some(Message::PlayPlaylistById(*id, false)),
                     false,
                 ));
@@ -5032,7 +5053,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Shuffle, p.text_muted),
-                    "True Shuffle",
+                    t.tip_shuffle,
                     Some(Message::PlayPlaylistById(*id, true)),
                     false,
                 ));
@@ -5040,7 +5061,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::Merge, p.text_muted),
-                    "Merge into Queue",
+                    t.ctx_merge_queue,
                     Some(Message::MergePlaylistPressed(*id)),
                     false,
                 ));
@@ -5050,7 +5071,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::ExternalLink, p.text_muted),
-                    "Open on SoundCloud",
+                    t.ctx_open_sc,
                     Some(Message::OpenActionWindow(url.clone(), win_title)),
                     false,
                 ));
@@ -5058,7 +5079,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::Copy, p.text_muted),
-                    "Copy Link",
+                    t.ctx_copy_link,
                     Some(Message::CopyToClipboard(url.clone())),
                     false,
                 ));
@@ -5073,7 +5094,7 @@ impl App {
                     p,
                     item_h,
                     t_icon(IconKind::Play, p.accent),
-                    "Play Now",
+                    t.ctx_play_now,
                     Some(Message::PlayStatTrack {
                         track_id: *track_id,
                         play_next: false,
@@ -5084,7 +5105,7 @@ impl App {
                     p,
                     item_h,
                     u_icon(UiIconKind::PlayNext, p.text_muted),
-                    "Play Next",
+                    t.ctx_play_next,
                     Some(Message::PlayStatTrack {
                         track_id: *track_id,
                         play_next: true,
@@ -5099,7 +5120,7 @@ impl App {
                         p,
                         item_h,
                         t_icon(IconKind::Heart, p.text_muted),
-                        "Like on SoundCloud",
+                        t.ctx_like_sc,
                         Some(Message::OpenActionWindow(u.clone(), win_title)),
                         false,
                     ));
@@ -5107,7 +5128,7 @@ impl App {
                         p,
                         item_h,
                         u_icon(UiIconKind::Copy, p.text_muted),
-                        "Copy Link",
+                        t.ctx_copy_link,
                         Some(Message::CopyToClipboard(u.clone())),
                         false,
                     ));
@@ -5150,22 +5171,23 @@ impl App {
 
     fn view_title_bar(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let m = self.layout_metrics();
         let accent = theme::accent_color(self.settings.theme);
         let crumb = match &self.active_nav {
-            ActiveNav::Likes => "Likes".to_string(),
-            ActiveNav::Feed => "Feed".to_string(),
+            ActiveNav::Likes => t.nav_likes.to_string(),
+            ActiveNav::Feed => t.nav_feed.to_string(),
             ActiveNav::Playlist(pid) => self
                 .loaded_playlists
                 .get(pid)
                 .or_else(|| self.playlists.iter().find(|p| p.id == *pid))
                 .map(|p| truncate_chars(&p.title, 28))
                 .unwrap_or_else(|| format!("Playlist #{pid}")),
-            ActiveNav::Search => "Search".to_string(),
-            ActiveNav::PasteUrl => "Resolved URL".to_string(),
-            ActiveNav::Studio => "Audio Studio".to_string(),
-            ActiveNav::Stats => "Stats".to_string(),
-            ActiveNav::Settings => "Settings".to_string(),
+            ActiveNav::Search => t.nav_search.to_string(),
+            ActiveNav::PasteUrl => t.nav_resolved_url.to_string(),
+            ActiveNav::Studio => t.nav_studio.to_string(),
+            ActiveNav::Stats => t.nav_stats.to_string(),
+            ActiveNav::Settings => t.nav_settings.to_string(),
         };
 
         let mut brand_row = row![
@@ -5218,7 +5240,7 @@ impl App {
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0)),
-                text_input("Search or paste URL... (Ctrl+K)", &self.omnibar_input)
+                text_input(t.search_placeholder, &self.omnibar_input)
                     .id(omnibar_id())
                     .on_input(Message::OmnibarChanged)
                     .on_submit(Message::OmnibarSubmitted)
@@ -5250,7 +5272,7 @@ impl App {
             .on_press(Message::ToggleQueuePanel)
             .style(theme::btn_icon_toggle)
             .padding([6, 7]),
-            "Queue & Now Playing",
+            t.tip_queue_panel,
             tooltip::Position::Bottom,
         );
 
@@ -5285,7 +5307,7 @@ impl App {
                 })
                 .into()
             };
-            let tip_label = format!("{} · Account & Settings", me.username);
+            let tip_label = format!("{} · {}", me.username, t.tip_account_settings);
             icon_tooltip(
                 button(
                     container(avatar_inner)
@@ -5321,7 +5343,7 @@ impl App {
                 .on_press(Message::SignInPressed)
                 .style(move |t, s| theme::btn_ghost(t, false, s))
                 .padding(0),
-                "Sign in to SoundCloud",
+                t.tip_sign_in,
                 tooltip::Position::Bottom,
             )
         };
@@ -5338,7 +5360,7 @@ impl App {
             .on_press(Message::SelectNav(ActiveNav::Settings))
             .style(theme::btn_icon_toggle)
             .padding([6, 7]),
-            "Settings",
+            t.nav_settings,
             tooltip::Position::Bottom,
         );
 
@@ -5364,7 +5386,7 @@ impl App {
             .width(Length::Fixed(36.0))
             .height(Length::Fixed(30.0))
             .padding(0),
-            "Minimize",
+            t.tip_minimize,
             tooltip::Position::Bottom,
         );
 
@@ -5393,9 +5415,9 @@ impl App {
             .height(Length::Fixed(30.0))
             .padding(0),
             if self.is_maximized {
-                "Restore"
+                t.tip_restore
             } else {
-                "Maximize"
+                t.tip_maximize
             },
             tooltip::Position::Bottom,
         );
@@ -5420,7 +5442,7 @@ impl App {
             .width(Length::Fixed(38.0))
             .height(Length::Fixed(30.0))
             .padding(0),
-            "Close",
+            t.tip_close,
             tooltip::Position::Bottom,
         );
 
@@ -5558,7 +5580,7 @@ impl App {
                 .on_press(Message::ShowMainFromMini)
                 .style(move |t, s| theme::btn_ghost(t, false, s))
                 .padding([5, 6]),
-                "Open Main Window",
+                self.tr().open_main_window,
                 tooltip::Position::Top,
             ),
             icon_tooltip(
@@ -5573,7 +5595,7 @@ impl App {
                 .on_press(Message::CloseMiniWindow)
                 .style(theme::btn_window_close)
                 .padding([5, 6]),
-                "Close mini player",
+                self.tr().close_mini_player,
                 tooltip::Position::Top,
             ),
         ]
@@ -5584,7 +5606,7 @@ impl App {
             .current_track
             .as_ref()
             .map(|t| truncate_for_width(&t.title, 220.0, 12.0))
-            .unwrap_or_else(|| "Nothing playing".to_string());
+            .unwrap_or_else(|| self.tr().nothing_playing.to_string());
         let mini_artist = self
             .current_track
             .as_ref()
@@ -5630,7 +5652,8 @@ impl App {
 
     fn view_settings(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
-        const SYSTEM_DEFAULT_DEVICE: &str = "System Default";
+        let t = self.tr();
+        let default_device_label = t.system_default_device.to_string();
         let accent = theme::accent_color(self.settings.theme);
 
         let section_header = |title: &'static str| {
@@ -5682,11 +5705,11 @@ impl App {
         // Header
         let header = row![
             column![
-                text("Settings")
+                text(t.settings_title)
                     .size(24)
                     .font(FONT_BOLD)
                     .color(p.text_primary),
-                text("Playback, audio, and desktop preferences")
+                text(t.settings_subtitle)
                     .size(12)
                     .color(p.text_muted),
             ]
@@ -5700,7 +5723,7 @@ impl App {
                     })
                     .width(Length::Fixed(13.0))
                     .height(Length::Fixed(13.0)),
-                    text("Quit").size(12).font(FONT_MEDIUM),
+                    text(t.btn_quit).size(12).font(FONT_MEDIUM),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -5752,7 +5775,7 @@ impl App {
                             .size(15)
                             .font(FONT_SEMIBOLD)
                             .color(p.text_primary),
-                        text("Connected SoundCloud account")
+                        text(t.account_connected)
                             .size(12)
                             .color(p.text_muted),
                     ]
@@ -5766,7 +5789,7 @@ impl App {
                             })
                             .width(Length::Fixed(13.0))
                             .height(Length::Fixed(13.0)),
-                            text("Sign Out").size(12).font(FONT_MEDIUM),
+                            text(t.btn_sign_out).size(12).font(FONT_MEDIUM),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -5799,17 +5822,17 @@ impl App {
                     .align_y(Alignment::Center)
                     .style(move |t| theme::avatar_ring(t, false)),
                     column![
-                        text("Sign in to SoundCloud")
+                        text(t.account_sign_in_title)
                             .size(15)
                             .font(FONT_SEMIBOLD)
                             .color(p.text_primary),
-                        text("Access your likes, playlists, and feed")
+                        text(t.account_sign_in_desc)
                             .size(12)
                             .color(p.text_muted),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(text("Sign In").size(12).font(FONT_SEMIBOLD))
+                    button(text(t.btn_sign_in).size(12).font(FONT_SEMIBOLD))
                         .on_press(Message::SignInPressed)
                         .style(theme::btn_pill_accent)
                         .padding([8, 18]),
@@ -5857,40 +5880,66 @@ impl App {
         .align_y(Alignment::Center);
 
         let appearance_group = container(
-            container(
-                row![
-                    column![
-                        text("Theme").size(13).font(FONT_MEDIUM).color(p.text_primary),
-                        text("Color palette across surfaces and canvases.")
-                            .size(11)
-                            .color(p.text_muted),
+            column![
+                container(
+                    row![
+                        column![
+                            text(t.lbl_theme).size(13).font(FONT_MEDIUM).color(p.text_primary),
+                            text(t.desc_theme).size(11).color(p.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        active_swatches,
+                        pick_list(
+                            ThemeMode::all(),
+                            Some(self.settings.theme),
+                            Message::SelectTheme,
+                        )
+                        .width(Length::Fixed(220.0))
+                        .padding([7, 12])
+                        .text_size(12)
+                        .style(theme::pick_list_style)
+                        .menu_style(theme::pick_list_menu_style),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    active_swatches,
-                    pick_list(
-                        ThemeMode::all(),
-                        Some(self.settings.theme),
-                        Message::SelectTheme,
-                    )
-                    .width(Length::Fixed(220.0))
-                    .padding([7, 12])
-                    .text_size(12)
-                    .style(theme::pick_list_style)
-                    .menu_style(theme::pick_list_menu_style),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .padding([14, 18])
-            .width(Length::Fill),
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([14, 18])
+                .width(Length::Fill),
+                row_divider(),
+                container(
+                    row![
+                        column![
+                            text(t.lbl_language).size(13).font(FONT_MEDIUM).color(p.text_primary),
+                            text(t.desc_language).size(11).color(p.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        pick_list(
+                            AppLanguage::all(),
+                            Some(self.settings.language),
+                            Message::SelectLanguage,
+                        )
+                        .width(Length::Fixed(220.0))
+                        .padding([7, 12])
+                        .text_size(12)
+                        .style(theme::pick_list_style)
+                        .menu_style(theme::pick_list_menu_style),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([14, 18])
+                .width(Length::Fill),
+            ]
+            .spacing(0),
         )
         .width(Length::Fill)
         .style(theme::settings_group);
 
         // Audio & Playback group
         let mut device_options = Vec::with_capacity(self.output_devices.len() + 1);
-        device_options.push(SYSTEM_DEFAULT_DEVICE.to_string());
+        device_options.push(default_device_label.clone());
         for d in &self.output_devices {
             device_options.push(d.clone());
         }
@@ -5898,23 +5947,24 @@ impl App {
             .settings
             .preferred_output_device
             .clone()
-            .unwrap_or_else(|| SYSTEM_DEFAULT_DEVICE.to_string());
+            .unwrap_or_else(|| default_device_label.clone());
+        let default_device_cmp = default_device_label.clone();
 
         let output_row = container(
             row![
                 column![
-                    text("Output device")
+                    text(t.lbl_output_device)
                         .size(13)
                         .font(FONT_MEDIUM)
                         .color(p.text_primary),
-                    text("Select audio playback hardware.")
+                    text(t.desc_output_device)
                         .size(11)
                         .color(p.text_muted),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                pick_list(device_options, Some(selected_device), |choice: String| {
-                    if choice == SYSTEM_DEFAULT_DEVICE {
+                pick_list(device_options, Some(selected_device), move |choice: String| {
+                    if choice == default_device_cmp {
                         Message::SelectOutputDevice(None)
                     } else {
                         Message::SelectOutputDevice(Some(choice))
@@ -5935,9 +5985,9 @@ impl App {
                         .height(Length::Fixed(14.0)),
                     )
                     .on_press(Message::RefreshOutputDevices)
-                    .style(move |t, s| theme::btn_ghost(t, false, s))
+                    .style(move |th, s| theme::btn_ghost(th, false, s))
                     .padding([7, 8]),
-                    "Refresh devices",
+                    t.tip_refresh_devices,
                     tooltip::Position::Left,
                 ),
             ]
@@ -5949,8 +5999,8 @@ impl App {
 
         let xfade_on = self.settings.crossfade_enabled;
         let mut xfade_col = column![switch_row(
-            "Crossfade",
-            "Blend smoothly between consecutive tracks.",
+            t.lbl_crossfade,
+            t.desc_crossfade,
             xfade_on,
             Message::ToggleCrossfade,
         )];
@@ -5974,9 +6024,9 @@ impl App {
                 CrossfadeCurve::CustomBezier { .. }
             ) {
                 seg_row = seg_row.push(
-                    button(text("Custom").size(11).font(FONT_MEDIUM))
+                    button(text(t.lbl_custom).size(11).font(FONT_MEDIUM))
                         .on_press(Message::SelectNav(ActiveNav::Studio))
-                        .style(move |t, s| theme::btn_segment(t, true, s))
+                        .style(move |th, s| theme::btn_segment(th, true, s))
                         .padding([5, 12]),
                 );
             }
@@ -5984,7 +6034,7 @@ impl App {
                 container(
                     column![
                         row![
-                            text("Curve")
+                            text(t.lbl_curve)
                                 .size(12)
                                 .color(p.text_muted)
                                 .width(Length::Fixed(72.0)),
@@ -5993,7 +6043,7 @@ impl App {
                         .spacing(12)
                         .align_y(Alignment::Center),
                         row![
-                            text("Duration")
+                            text(t.lbl_duration)
                                 .size(12)
                                 .color(p.text_muted)
                                 .width(Length::Fixed(72.0)),
@@ -6027,8 +6077,8 @@ impl App {
         }
 
         let mut drm_col = column![switch_row(
-            "In-app DRM playback",
-            "Play DRM-protected tracks via a stripped low-RAM WebView2 deck (0 MB when idle).",
+            t.lbl_drm_playback,
+            t.desc_drm_playback,
             self.settings.drm_webview_playback_enabled,
             Message::ToggleDrmWebViewPlayback,
         )];
@@ -6037,11 +6087,11 @@ impl App {
                 container(
                     row![
                         column![
-                            text("Keep DRM engine warm")
+                            text(t.lbl_drm_warm)
                                 .size(12)
                                 .font(FONT_MEDIUM)
                                 .color(p.text_primary),
-                            text("Keep the stripped DRM helper warm for faster switching (~45–59 MB working set, ~206 MB committed; off keeps 0 MB for gaming).")
+                            text(t.desc_drm_warm)
                                 .size(11)
                                 .color(p.text_muted),
                         ]
@@ -6068,11 +6118,11 @@ impl App {
                 container(
                     row![
                         column![
-                            text("Skip DRM tracks in shuffle")
+                            text(t.lbl_drm_skip)
                                 .size(12)
                                 .font(FONT_MEDIUM)
                                 .color(p.text_primary),
-                            text("Automatically skip DRM-protected tracks during shuffle.")
+                            text(t.desc_drm_skip)
                                 .size(11)
                                 .color(p.text_muted),
                         ]
@@ -6103,8 +6153,8 @@ impl App {
                 xfade_col,
                 row_divider(),
                 switch_row(
-                    "Volume normalization",
-                    "Keep loudness consistent across tracks (-14 LUFS).",
+                    t.lbl_vol_norm,
+                    t.desc_vol_norm,
                     self.settings.auto_level_enabled,
                     Message::ToggleAutoLevel,
                 ),
@@ -6114,17 +6164,17 @@ impl App {
                 container(
                     row![
                         column![
-                            text("Audio Studio")
+                            text(t.nav_studio)
                                 .size(13)
                                 .font(FONT_MEDIUM)
                                 .color(p.text_primary),
-                            text("5-band equalizer, custom Bézier curves, sleep timer & True DJ.")
+                            text(t.desc_studio_row)
                                 .size(11)
                                 .color(p.text_muted),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        button(text("Open Studio").size(12).font(FONT_MEDIUM))
+                        button(text(t.btn_open_studio).size(12).font(FONT_MEDIUM))
                             .on_press(Message::SelectNav(ActiveNav::Studio))
                             .style(theme::btn_subtle)
                             .padding([6, 12]),
@@ -6142,17 +6192,17 @@ impl App {
 
         // Desktop & Integrations group
         let mut hotkeys_section = column![switch_row(
-            "Global media shortcuts",
-            "Control playback while in fullscreen games or other apps.",
+            t.lbl_global_hotkeys,
+            t.desc_global_hotkeys,
             self.settings.global_hotkeys_enabled,
             Message::ToggleGlobalHotkeys,
         )];
         if self.settings.global_hotkeys_enabled {
             let mut keycaps = column![].spacing(6);
-            for spec in sc_platform::default_hotkey_specs() {
+            for (idx, spec) in sc_platform::default_hotkey_specs().into_iter().enumerate() {
                 keycaps = keycaps.push(
                     row![
-                        text(spec.label)
+                        text(i18n::hotkey_label(t, idx))
                             .size(12)
                             .color(p.text_muted)
                             .width(Length::Fill),
@@ -6179,29 +6229,29 @@ impl App {
         let desktop_group = container(
             column![
                 switch_row(
-                    "Minimize to tray on close",
-                    "Keep music playing in the background when closing the window.",
+                    t.lbl_tray_close,
+                    t.desc_tray_close,
                     self.settings.tray_on_close,
                     Message::ToggleTrayOnClose,
                 ),
                 row_divider(),
                 switch_row(
-                    "Launch on startup",
-                    "Start automatically when you sign in to Windows.",
+                    t.lbl_autostart,
+                    t.desc_autostart,
                     self.settings.autostart_enabled,
                     Message::ToggleAutostart,
                 ),
                 row_divider(),
                 switch_row(
-                    "Discord Rich Presence",
-                    "Display your current track on your Discord profile.",
+                    t.lbl_discord_rpc,
+                    t.desc_discord_rpc,
                     self.settings.discord_rpc_enabled,
                     Message::ToggleDiscordRpc,
                 ),
                 row_divider(),
                 switch_row(
-                    "Background library sync",
-                    "Refresh active likes, playlists, and feed every 5 minutes.",
+                    t.lbl_live_sync,
+                    t.desc_live_sync,
                     self.settings.live_sync_enabled,
                     Message::ToggleLiveSync,
                 ),
@@ -6238,15 +6288,19 @@ impl App {
             .style(move |t, s| theme::btn_ghost(t, false, s))
             .padding([6, 7]),
             if self.update_checking {
-                "Checking..."
+                t.tip_checking_updates
             } else {
-                "Check for updates"
+                t.tip_check_updates
             },
             tooltip::Position::Left,
         ));
         if let Some(info) = &self.update_info {
             update_actions = update_actions.push(
-                button(text(format!("Download {}", info.tag_name)).size(11).font(FONT_SEMIBOLD))
+                button(
+                    text(format!("{} {}", t.btn_download, info.tag_name))
+                        .size(11)
+                        .font(FONT_SEMIBOLD),
+                )
                     .on_press(Message::OpenExternalUrl(info.html_url.clone()))
                     .style(theme::btn_pill_accent)
                     .padding([6, 12]),
@@ -6264,12 +6318,12 @@ impl App {
                 container(
                     row![
                         column![
-                            text("Artwork cache")
+                            text(t.lbl_artwork_cache)
                                 .size(13)
                                 .font(FONT_MEDIUM)
                                 .color(p.text_primary),
                             text(format!(
-                                "{:.1} MB · {} cached covers",
+                                "{:.1} MB · {}",
                                 self.artwork_disk_mb, self.artwork_disk_entries
                             ))
                             .size(11)
@@ -6277,7 +6331,7 @@ impl App {
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        button(text("Clear").size(12).font(FONT_MEDIUM))
+                        button(text(t.btn_clear).size(12).font(FONT_MEDIUM))
                             .on_press(Message::ClearArtworkCache)
                             .style(theme::btn_subtle)
                             .padding([6, 14]),
@@ -6291,7 +6345,7 @@ impl App {
                 container(
                     row![
                         column![
-                            text("Automatic update checks")
+                            text(t.lbl_auto_updates)
                                 .size(13)
                                 .font(FONT_MEDIUM)
                                 .color(p.text_primary),
@@ -6326,13 +6380,13 @@ impl App {
                                 })
                                 .width(Length::Fixed(13.0))
                                 .height(Length::Fixed(13.0)),
-                                text("GitHub Releases").size(11).color(p.text_muted),
+                                text(t.btn_github_releases).size(11).color(p.text_muted),
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
                         )
                         .on_press(Message::OpenExternalUrl(RELEASES_PAGE_URL.to_string()))
-                        .style(move |t, s| theme::btn_ghost(t, false, s))
+                        .style(move |th, s| theme::btn_ghost(th, false, s))
                         .padding([6, 10]),
                     ]
                     .spacing(16)
@@ -6349,10 +6403,10 @@ impl App {
         let content = column![
             header,
             account_card,
-            column![section_header("APPEARANCE"), appearance_group].spacing(10),
-            column![section_header("AUDIO & PLAYBACK"), audio_group].spacing(10),
-            column![section_header("DESKTOP & INTEGRATIONS"), desktop_group].spacing(10),
-            column![section_header("STORAGE & ABOUT"), storage_group].spacing(10),
+            column![section_header(t.sec_appearance), appearance_group].spacing(10),
+            column![section_header(t.sec_audio_playback), audio_group].spacing(10),
+            column![section_header(t.sec_desktop), desktop_group].spacing(10),
+            column![section_header(t.sec_storage_about), storage_group].spacing(10),
         ]
         .spacing(24)
         .padding(iced::Padding {
@@ -6389,6 +6443,7 @@ impl App {
 
     fn view_sidebar(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let m = self.layout_metrics();
         let accent = theme::accent_color(self.settings.theme);
         let expanded = self.sidebar_anim.value() >= 0.55;
@@ -6508,17 +6563,17 @@ impl App {
                 .width(Length::Fixed(44.0))
                 .height(Length::Fixed(36.0))
                 .padding(0),
-                "Expand sidebar (Ctrl+B)",
+                t.tip_sidebar_expand,
                 tooltip::Position::Right,
             );
 
             let rail = column![
                 expand_btn,
                 column![
-                    collapsed_nav_item("Likes", NavIconKind::Likes, ActiveNav::Likes),
-                    collapsed_nav_item("Feed", NavIconKind::Feed, ActiveNav::Feed),
-                    collapsed_nav_item("Audio Studio", NavIconKind::Studio, ActiveNav::Studio),
-                    collapsed_nav_item("Stats", NavIconKind::Stats, ActiveNav::Stats),
+                    collapsed_nav_item(t.nav_likes, NavIconKind::Likes, ActiveNav::Likes),
+                    collapsed_nav_item(t.nav_feed, NavIconKind::Feed, ActiveNav::Feed),
+                    collapsed_nav_item(t.nav_studio, NavIconKind::Studio, ActiveNav::Studio),
+                    collapsed_nav_item(t.nav_stats, NavIconKind::Stats, ActiveNav::Stats),
                 ]
                 .spacing(4)
                 .align_x(Alignment::Center),
@@ -6730,7 +6785,7 @@ impl App {
             };
 
         let top_bar = row![
-            text("LIBRARY")
+            text(t.nav_library_hdr)
                 .size(10)
                 .font(FONT_SEMIBOLD)
                 .color(p.text_muted)
@@ -6748,7 +6803,7 @@ impl App {
                 .on_press(Message::ToggleSidebar)
                 .style(theme::btn_icon_muted)
                 .padding([4, 5]),
-                "Collapse sidebar (Ctrl+B)",
+                t.tip_sidebar_collapse,
                 tooltip::Position::Right,
             ),
         ]
@@ -6761,7 +6816,7 @@ impl App {
         });
 
         let pl_header = row![
-            text("PLAYLISTS")
+            text(t.nav_playlists_hdr)
                 .size(10)
                 .font(FONT_SEMIBOLD)
                 .color(p.text_muted),
@@ -6776,10 +6831,10 @@ impl App {
         let content = column![
             top_bar,
             column![
-                nav_item("Likes", NavIconKind::Likes, ActiveNav::Likes),
-                nav_item("Feed", NavIconKind::Feed, ActiveNav::Feed),
-                nav_item("Audio Studio", NavIconKind::Studio, ActiveNav::Studio),
-                nav_item("Stats", NavIconKind::Stats, ActiveNav::Stats),
+                nav_item(t.nav_likes, NavIconKind::Likes, ActiveNav::Likes),
+                nav_item(t.nav_feed, NavIconKind::Feed, ActiveNav::Feed),
+                nav_item(t.nav_studio, NavIconKind::Studio, ActiveNav::Studio),
+                nav_item(t.nav_stats, NavIconKind::Stats, ActiveNav::Stats),
             ]
             .spacing(3),
             container(Space::new().height(1).width(Length::Fill))
@@ -6805,6 +6860,7 @@ impl App {
 
     fn view_studio(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
         let xfade_on = self.settings.crossfade_enabled;
         let handles = handles_for_curve(&self.settings.crossfade_curve);
@@ -6871,7 +6927,7 @@ impl App {
                     })
                     .width(Length::Fixed(11.0))
                     .height(Length::Fixed(11.0)),
-                    text("Save preset").size(11).font(FONT_MEDIUM),
+                    text(t.btn_save_preset).size(11).font(FONT_MEDIUM),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -6891,11 +6947,11 @@ impl App {
 
         let linked_seg = container(
             row![
-                button(text("Linked").size(11).font(FONT_MEDIUM))
+                button(text(t.seg_linked).size(11).font(FONT_MEDIUM))
                     .on_press_maybe((!linked).then_some(Message::ToggleBezierLinked))
                     .style(move |t, s| theme::btn_segment(t, linked, s))
                     .padding([4, 10]),
-                button(text("Split").size(11).font(FONT_MEDIUM))
+                button(text(t.seg_split).size(11).font(FONT_MEDIUM))
                     .on_press_maybe(linked.then_some(Message::ToggleBezierLinked))
                     .style(move |t, s| theme::btn_segment(t, !linked, s))
                     .padding([4, 10]),
@@ -6908,11 +6964,11 @@ impl App {
         let mut xfade_col = column![
             row![
                 column![
-                    text("Crossfade & Bézier Curve")
+                    text(t.studio_xfade_title)
                         .size(14)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_primary),
-                    text("Shape outgoing and incoming deck gain envelopes.")
+                    text(t.studio_xfade_desc)
                         .size(11)
                         .color(p.text_muted),
                 ]
@@ -6927,7 +6983,7 @@ impl App {
             .spacing(12)
             .align_y(Alignment::Center),
             row![
-                text(format!("Duration · {:.1} s", self.settings.crossfade_duration_secs))
+                text(format!("{} · {:.1} s", t.lbl_duration, self.settings.crossfade_duration_secs))
                     .size(12)
                     .color(p.text_muted)
                     .width(Length::Fixed(104.0)),
@@ -6957,7 +7013,7 @@ impl App {
                         .padding([6, 10])
                         .size(12)
                         .width(Length::Fixed(220.0)),
-                    button(text("Save").size(11).font(FONT_MEDIUM))
+                    button(text(t.btn_save).size(11).font(FONT_MEDIUM))
                         .on_press(Message::SaveCrossfadePreset)
                         .style(theme::btn_accent)
                         .padding([6, 12]),
@@ -7036,7 +7092,7 @@ impl App {
                     })
                     .width(Length::Fixed(11.0))
                     .height(Length::Fixed(11.0)),
-                    text("Save preset").size(11).font(FONT_MEDIUM),
+                    text(t.btn_save_preset).size(11).font(FONT_MEDIUM),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -7062,7 +7118,7 @@ impl App {
 
         let mut eq_col = column![
             row![
-                text("5-Band Equalizer")
+                text(t.studio_eq_title)
                     .size(15)
                     .font(FONT_SEMIBOLD)
                     .color(p.text_primary),
@@ -7088,7 +7144,7 @@ impl App {
                         .padding([6, 10])
                         .size(12)
                         .width(Length::Fixed(220.0)),
-                    button(text("Save").size(11).font(FONT_MEDIUM))
+                    button(text(t.btn_save).size(11).font(FONT_MEDIUM))
                         .on_press(Message::SaveEqPreset)
                         .style(theme::btn_accent)
                         .padding([6, 12]),
@@ -7117,11 +7173,11 @@ impl App {
 
         eq_col = eq_col.push(eq_graph).push(
             row![
-                text("Drag points to fine-tune · Right-click to reset band")
+                text(t.studio_eq_hint)
                     .size(11)
                     .color(p.text_muted),
                 Space::new().width(Length::Fill),
-                button(text("Reset").size(11).font(FONT_MEDIUM))
+                button(text(t.btn_reset).size(11).font(FONT_MEDIUM))
                     .on_press(Message::ResetEqFlat)
                     .style(theme::btn_subtle)
                     .padding([5, 12]),
@@ -7137,20 +7193,20 @@ impl App {
         let al_on = self.settings.auto_level_enabled;
         let al_info = if let Some(s) = self.current_auto_level {
             format!(
-                "Current track: {:.1} LUFS · Peak {:.1} dBFS (cached)",
+                "{:.1} LUFS · Peak {:.1} dBFS",
                 s.integrated_lufs, s.peak_db
             )
         } else {
-            "Normalizes track loudness to -14 LUFS as tracks finish decoding.".to_string()
+            t.studio_autolevel_desc.to_string()
         };
 
         let sleep_choices = [
-            ("Off", SleepTimerChoice::Off),
+            (t.sleep_off, SleepTimerChoice::Off),
             ("15m", SleepTimerChoice::Minutes(15)),
             ("30m", SleepTimerChoice::Minutes(30)),
             ("45m", SleepTimerChoice::Minutes(45)),
             ("60m", SleepTimerChoice::Minutes(60)),
-            ("End of Track", SleepTimerChoice::EndOfTrack),
+            (t.sleep_end_of_track, SleepTimerChoice::EndOfTrack),
         ];
         let mut sleep_row = row![].spacing(2);
         for (lbl, ch) in sleep_choices {
@@ -7167,7 +7223,7 @@ impl App {
             column![
                 row![
                     column![
-                        text("Auto-Level Persistence")
+                        text(t.studio_autolevel_title)
                             .size(14)
                             .font(FONT_SEMIBOLD)
                             .color(p.text_primary),
@@ -7185,14 +7241,14 @@ impl App {
                 container(Space::new().height(1).width(Length::Fill))
                     .style(theme::hairline_divider),
                 row![
-                    text("Sleep Timer")
+                    text(t.studio_sleep_title)
                         .size(14)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_primary),
                     Space::new().width(Length::Fill),
                     text(
                         self.sleep_badge_text()
-                            .unwrap_or_else(|| "Inactive".to_string())
+                            .unwrap_or_else(|| t.studio_sleep_inactive.to_string())
                     )
                     .size(11)
                     .color(if self.sleep_timer_choice != SleepTimerChoice::Off {
@@ -7223,7 +7279,7 @@ impl App {
         for &arch in DjArchetype::all() {
             let active = self.settings.dj_archetype == arch;
             arch_row = arch_row.push(
-                button(text(arch.label()).size(11).font(FONT_MEDIUM))
+                button(text(i18n::dj_archetype_label(t, arch)).size(11).font(FONT_MEDIUM))
                     .on_press(Message::SelectDjArchetype(arch))
                     .style(move |t, s| theme::btn_segment(t, active, s))
                     .padding([5, 10]),
@@ -7237,7 +7293,7 @@ impl App {
                         .size(14)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_primary),
-                    text("Camelot key wheel, BPM flow, genre & artist-spacing optimizer using local metadata.")
+                    text(t.studio_dj_desc)
                         .size(11)
                         .color(p.text_muted),
                 ]
@@ -7260,15 +7316,15 @@ impl App {
             ))
             .style(theme::scrollable_style),
             row![
-                button(text("Optimize Queue Now").size(11).font(FONT_MEDIUM))
+                button(text(t.btn_dj_optimize).size(11).font(FONT_MEDIUM))
                     .on_press(Message::OptimizeQueueDjNow)
                     .style(theme::btn_accent)
                     .padding([6, 12]),
                 button(
                     text(if self.dj_expand_in_flight {
-                        "Expanding..."
+                        t.btn_dj_expanding
                     } else {
-                        "DJ Expand (+Related)"
+                        t.btn_dj_expand
                     })
                     .size(11)
                     .font(FONT_MEDIUM),
@@ -7286,11 +7342,11 @@ impl App {
                 .style(theme::hairline_divider),
             row![
                 column![
-                    text("AI DJ Voice")
+                    text(t.dj_voice_title)
                         .size(14)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_primary),
-                    text("Local neural host voice with music ducking · opt-in (0 MB RAM when off).")
+                    text(t.dj_voice_desc)
                         .size(11)
                         .color(p.text_muted),
                 ]
@@ -7321,7 +7377,7 @@ impl App {
             for &fq in DjTalkFrequency::all() {
                 let active = self.settings.dj_talk_frequency == fq;
                 freq_seg = freq_seg.push(
-                    button(text(fq.label()).size(11).font(FONT_MEDIUM))
+                    button(text(i18n::dj_freq_label(t, fq)).size(11).font(FONT_MEDIUM))
                         .on_press(Message::SelectDjTalkFrequency(fq))
                         .style(move |t, s| theme::btn_segment(t, active, s))
                         .padding([5, 10]),
@@ -7331,7 +7387,7 @@ impl App {
             dj_col = dj_col
                 .push(
                     row![
-                        text("Host Voice")
+                        text(t.lbl_host_voice)
                             .size(12)
                             .color(p.text_muted)
                             .width(Length::Fixed(110.0)),
@@ -7345,7 +7401,7 @@ impl App {
                         .text_size(12.0)
                         .padding([6, 10])
                         .width(Length::Fixed(240.0)),
-                        button(text("Test Voice").size(11).font(FONT_MEDIUM))
+                        button(text(t.btn_test_voice).size(11).font(FONT_MEDIUM))
                             .on_press(Message::PreviewDjVoice)
                             .style(theme::btn_subtle)
                             .padding([6, 12]),
@@ -7355,7 +7411,7 @@ impl App {
                 )
                 .push(
                     row![
-                        text("Voice Engine")
+                        text(t.lbl_voice_engine)
                             .size(12)
                             .color(p.text_muted)
                             .width(Length::Fixed(110.0)),
@@ -7374,7 +7430,7 @@ impl App {
                 )
                 .push(
                     row![
-                        text("Commentary")
+                        text(t.lbl_commentary)
                             .size(12)
                             .color(p.text_muted)
                             .width(Length::Fixed(110.0)),
@@ -7394,7 +7450,8 @@ impl App {
                 .push(
                     row![
                         text(format!(
-                            "Voice Volume · {}%",
+                            "{} · {}%",
+                            t.lbl_voice_volume,
                             (self.settings.dj_voice_volume * 100.0).round() as u32
                         ))
                         .size(12)
@@ -7414,11 +7471,11 @@ impl App {
                 );
 
             let status_el: Element<'_, Message> = match &self.dj_voice_status {
-                DjVoiceStatus::Off => text("Voice engine stopped.")
+                DjVoiceStatus::Off => text(t.voice_stopped)
                     .size(11)
                     .color(p.text_muted)
                     .into(),
-                DjVoiceStatus::Starting => text("Starting local voice sidecar...")
+                DjVoiceStatus::Starting => text(t.voice_starting)
                     .size(11)
                     .color(p.text_muted)
                     .into(),
@@ -7493,11 +7550,11 @@ impl App {
             .style(theme::settings_group);
 
         let studio_header = column![
-            text("Audio Studio")
+            text(t.studio_title)
                 .size(24)
                 .font(FONT_BOLD)
                 .color(p.text_primary),
-            text("Crossfade curves, 5-band equalizer, loudness & DJ flow")
+            text(t.studio_subtitle)
                 .size(12)
                 .color(p.text_muted),
         ]
@@ -7505,10 +7562,10 @@ impl App {
 
         let content = column![
             studio_header,
-            column![section_header("CROSSFADE"), xfade_card].spacing(10),
-            column![section_header("EQUALIZER"), eq_card].spacing(10),
-            column![section_header("LOUDNESS & TIMER"), al_sleep_card].spacing(10),
-            column![section_header("TRUE DJ"), dj_card].spacing(10),
+            column![section_header(t.sec_crossfade), xfade_card].spacing(10),
+            column![section_header(t.sec_equalizer), eq_card].spacing(10),
+            column![section_header(t.sec_loudness_timer), al_sleep_card].spacing(10),
+            column![section_header(t.sec_true_dj), dj_card].spacing(10),
         ]
         .spacing(22)
         .padding(iced::Padding {
@@ -7545,6 +7602,7 @@ impl App {
 
     fn view_stats(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let total_mins = self.stats_summary.total_played_ms / 60_000;
         let hours = total_mins / 60;
         let mins = total_mins % 60;
@@ -7571,10 +7629,10 @@ impl App {
         };
 
         let cards = row![
-            stat_card("LISTENING TIME", format!("{hours}h {mins}m")),
-            stat_card("TOTAL PLAYS", self.stats_summary.total_plays.to_string()),
-            stat_card("UNIQUE TRACKS", self.stats_summary.unique_tracks.to_string()),
-            stat_card("QUEUE ROUND", format!("R{}", self.queue.round())),
+            stat_card(t.stat_listening_time, format!("{hours}h {mins}m")),
+            stat_card(t.stat_total_plays, self.stats_summary.total_plays.to_string()),
+            stat_card(t.stat_unique_tracks, self.stats_summary.unique_tracks.to_string()),
+            stat_card(t.stat_queue_round, format!("R{}", self.queue.round())),
         ]
         .spacing(12);
 
@@ -7582,7 +7640,7 @@ impl App {
         if self.stats_top_tracks.is_empty() {
             list_col = list_col.push(
                 container(
-                    text("No listening stats recorded yet. Play tracks for at least 15s to build your history.")
+                    text(t.stats_empty)
                         .size(12)
                         .color(p.text_muted),
                 )
@@ -7656,7 +7714,7 @@ impl App {
                         )
                         .width(Length::Fill)
                         .clip(true),
-                        text(format!("{} plays · {}m", item.stats.play_count, t_mins))
+                        text(format!("{} {} · {}m", item.stats.play_count, t.plays_word, t_mins))
                             .size(11.5)
                             .color(p.text_muted)
                             .wrapping(text::Wrapping::None),
@@ -7692,11 +7750,11 @@ impl App {
         let content = column![
             row![
                 column![
-                    text("Listening Stats")
+                    text(t.stats_title)
                         .size(24)
                         .font(FONT_BOLD)
                         .color(p.text_primary),
-                    text("Local playback history & most-played tracks")
+                    text(t.stats_subtitle)
                         .size(12)
                         .color(p.text_muted),
                 ]
@@ -7714,7 +7772,7 @@ impl App {
                     .on_press(Message::RefreshStats)
                     .style(theme::btn_icon_muted)
                     .padding([7, 8]),
-                    "Refresh stats",
+                    t.tip_refresh_stats,
                     tooltip::Position::Left,
                 ),
             ]
@@ -7722,7 +7780,7 @@ impl App {
             cards,
             column![
                 container(
-                    text("TOP 25 TRACKS")
+                    text(t.stats_top_hdr)
                         .size(11)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_muted),
@@ -7767,13 +7825,14 @@ impl App {
 
     fn view_main(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let m = self.layout_metrics();
         let mode = self.settings.theme;
         let accent = theme::accent_color(mode);
         let header_title = match &self.active_nav {
-            ActiveNav::Feed => "Feed".to_string(),
+            ActiveNav::Feed => t.nav_feed.to_string(),
             ActiveNav::Likes | ActiveNav::Studio | ActiveNav::Stats | ActiveNav::Settings => {
-                "Liked Tracks".to_string()
+                t.liked_tracks_title.to_string()
             }
             ActiveNav::Playlist(pid) => self
                 .loaded_playlists
@@ -7781,7 +7840,7 @@ impl App {
                 .or_else(|| self.playlists.iter().find(|p| p.id == *pid))
                 .map(|p| p.title.clone())
                 .unwrap_or_else(|| format!("Playlist #{pid}")),
-            ActiveNav::Search => format!("Search: {}", self.search_query),
+            ActiveNav::Search => format!("{}: {}", t.nav_search, self.search_query),
             ActiveNav::PasteUrl => self.resolved_title.clone(),
         };
         let all_tracks = self.current_source_tracks();
@@ -7793,18 +7852,20 @@ impl App {
         let total_mins = total_ms / 60_000;
         let subtitle = if total_mins >= 60 {
             format!(
-                "{} tracks · {}h {}m{}",
+                "{} {} · {}h {}m{}",
                 all_count,
+                t.tracks_word,
                 total_mins / 60,
                 total_mins % 60,
-                if self.loading { " · Loading..." } else { "" }
+                if self.loading { format!(" · {}", t.loading_tracks) } else { String::new() }
             )
         } else {
             format!(
-                "{} tracks · {}m{}",
+                "{} {} · {}m{}",
                 all_count,
+                t.tracks_word,
                 total_mins,
-                if self.loading { " · Loading..." } else { "" }
+                if self.loading { format!(" · {}", t.loading_tracks) } else { String::new() }
             )
         };
 
@@ -7870,11 +7931,11 @@ impl App {
         };
 
         let hero_eyebrow = match &self.active_nav {
-            ActiveNav::Feed => "STREAM FEED",
-            ActiveNav::Playlist(_) => "PLAYLIST",
-            ActiveNav::Search => "SEARCH",
-            ActiveNav::PasteUrl => "SOUNDCLOUD URL",
-            _ => "LIKED TRACKS",
+            ActiveNav::Feed => t.eyebrow_feed,
+            ActiveNav::Playlist(_) => t.eyebrow_playlist,
+            ActiveNav::Search => t.eyebrow_search,
+            ActiveNav::PasteUrl => t.eyebrow_url,
+            _ => t.eyebrow_likes,
         };
         let hero_title_size: f32 = if m.hero_cover_sz < 108.0 { 28.0 } else { 36.0 };
         let hero_actions = row![
@@ -7917,7 +7978,7 @@ impl App {
                     .width(Length::Fixed(40.0))
                     .height(Length::Fixed(40.0))
                     .padding(0),
-                    if playing_this_source { "Pause" } else { "Play" },
+                    if playing_this_source { t.tip_pause } else { t.tip_play },
                     tooltip::Position::Bottom,
                 )
             },
@@ -7935,7 +7996,7 @@ impl App {
                     .on_press(Message::ToggleShuffle)
                     .style(theme::btn_icon_toggle)
                     .padding([8, 9]),
-                    "True Shuffle",
+                    t.tip_shuffle,
                     tooltip::Position::Bottom,
                 )
             },
@@ -7960,11 +8021,11 @@ impl App {
                 .on_right_press(Message::DockDjRightPressed),
                 if self.settings.true_dj_enabled {
                     format!(
-                        "True DJ · {} — click to switch vibe, right-click to turn off",
-                        self.settings.dj_archetype.label()
+                        "True DJ · {}",
+                        i18n::dj_archetype_label(t, self.settings.dj_archetype)
                     )
                 } else {
-                    "Enable True DJ".to_string()
+                    t.tip_enable_dj.to_string()
                 },
                 tooltip::Position::Bottom,
             ),
@@ -7984,7 +8045,7 @@ impl App {
                 .on_press(Message::ToggleListFilter)
                 .style(theme::btn_icon_toggle)
                 .padding([8, 9]),
-                "Filter list (Ctrl+F)",
+                t.tip_filter_list,
                 tooltip::Position::Bottom,
             ),
             icon_tooltip(
@@ -7999,7 +8060,7 @@ impl App {
                 .on_press(Message::MergeActiveSource)
                 .style(theme::btn_icon_toggle)
                 .padding([8, 9]),
-                "Merge into queue",
+                t.tip_merge_queue,
                 tooltip::Position::Bottom,
             ),
             icon_tooltip(
@@ -8014,7 +8075,7 @@ impl App {
                 .on_press(Message::RefreshActiveSource)
                 .style(theme::btn_icon_toggle)
                 .padding([8, 9]),
-                "Refresh",
+                t.tip_refresh,
                 tooltip::Position::Bottom,
             ),
             icon_tooltip(
@@ -8032,7 +8093,7 @@ impl App {
                 ))
                 .style(theme::btn_icon_toggle)
                 .padding([8, 9]),
-                "Open on SoundCloud",
+                t.tip_open_soundcloud,
                 tooltip::Position::Bottom,
             ),
         ]
@@ -8082,14 +8143,14 @@ impl App {
             TrackSort::DurationAsc | TrackSort::DurationDesc
         );
         let title_hdr = match self.track_sort {
-            TrackSort::TitleAsc => "TITLE ↑",
-            TrackSort::TitleDesc => "TITLE ↓",
-            _ => "TITLE",
+            TrackSort::TitleAsc => format!("{} ↑", t.col_title),
+            TrackSort::TitleDesc => format!("{} ↓", t.col_title),
+            _ => t.col_title.to_string(),
         };
         let dur_hdr = match self.track_sort {
-            TrackSort::DurationAsc => "TIME ↑",
-            TrackSort::DurationDesc => "TIME ↓",
-            _ => "TIME",
+            TrackSort::DurationAsc => format!("{} ↑", t.col_time),
+            TrackSort::DurationDesc => format!("{} ↓", t.col_time),
+            _ => t.col_time.to_string(),
         };
 
         let mut table_header_row = row![
@@ -8109,7 +8170,7 @@ impl App {
         .align_y(Alignment::Center);
         if show_genre {
             table_header_row = table_header_row.push(
-                text("GENRE")
+                text(t.col_genre)
                     .size(10)
                     .font(FONT_SEMIBOLD)
                     .color(p.text_muted)
@@ -8140,14 +8201,14 @@ impl App {
         if self.list_filter_open || !self.list_filter.is_empty() {
             top_section = top_section.push(
                 row![
-                    text_input("Filter tracks in this view...", &self.list_filter)
+                    text_input(t.filter_placeholder, &self.list_filter)
                         .id(list_filter_id())
                         .on_input(Message::ListFilterChanged)
                         .style(theme::queue_search_input)
                         .size(12)
                         .padding([7, 12])
                         .width(Length::Fill),
-                    text(format!("{}/{} tracks", tracks.len(), all_count))
+                    text(format!("{}/{} {}", tracks.len(), all_count, t.tracks_word))
                         .size(11)
                         .color(p.text_muted)
                         .wrapping(text::Wrapping::None),
@@ -8163,7 +8224,7 @@ impl App {
                         .on_press(Message::ToggleListFilter)
                         .style(theme::btn_icon_muted)
                         .padding([6, 7]),
-                        "Clear filter (Esc)",
+                        t.tip_clear_filter,
                         tooltip::Position::Left,
                     ),
                 ]
@@ -8324,9 +8385,9 @@ impl App {
         let list_view: Element<'_, Message> = if tracks.is_empty() {
             container(
                 text(if self.loading {
-                    "Loading tracks..."
+                    t.loading_tracks
                 } else {
-                    "No tracks yet. Sign in or use the search bar above."
+                    t.empty_tracks
                 })
                 .size(13)
                 .color(p.text_muted),
@@ -8364,6 +8425,7 @@ impl App {
                 .style(theme::queue_rail_surface)
                 .into();
         }
+        let t = self.tr();
         let m = self.layout_metrics();
         let accent = theme::accent_color(self.settings.theme);
 
@@ -8413,9 +8475,9 @@ impl App {
         let header = row![
             container(
                 row![
-                    seg_btn("Queue", QueueTab::Queue, "Up Next queue"),
-                    seg_btn("History", QueueTab::History, "Recently played"),
-                    seg_btn("Now", QueueTab::NowPlaying, "Now Playing showcase"),
+                    seg_btn(t.tab_queue, QueueTab::Queue, t.tab_queue),
+                    seg_btn(t.tab_history, QueueTab::History, t.tab_history),
+                    seg_btn(t.tab_now, QueueTab::NowPlaying, t.tip_open_now_playing),
                 ]
                 .spacing(2)
                 .align_y(Alignment::Center),
@@ -8435,7 +8497,7 @@ impl App {
                 .on_press(Message::ToggleQueuePanel)
                 .style(theme::btn_icon_muted)
                 .padding([6, 6]),
-                "Close panel",
+                t.tip_close_panel,
                 tooltip::Position::Bottom,
             ),
         ]
@@ -8500,7 +8562,7 @@ impl App {
                                 ))
                                 .style(theme::btn_icon_muted)
                                 .padding([6, 6]),
-                                "Like on SoundCloud",
+                                t.tip_like_sc,
                                 tooltip::Position::Left,
                             ),
                         ]
@@ -8513,7 +8575,7 @@ impl App {
 
                     col_top = col_top
                         .push(
-                            text("NOW PLAYING")
+                            text(t.hdr_now_playing)
                                 .size(10)
                                 .font(FONT_SEMIBOLD)
                                 .color(p.text_muted),
@@ -8546,9 +8608,9 @@ impl App {
 
                 let visible = self.visible_queue_indices();
                 let section_label = if self.queue_search.trim().is_empty() {
-                    format!("NEXT UP · {}", visible.len())
+                    format!("{} · {}", t.hdr_next_up, visible.len())
                 } else {
-                    format!("RESULTS · {}", visible.len())
+                    format!("{} · {}", t.hdr_results, visible.len())
                 };
                 let toolbar = row![
                     text(section_label)
@@ -8573,7 +8635,7 @@ impl App {
                         .on_press(Message::SyncQueueNow)
                         .style(theme::btn_icon_muted)
                         .padding([4, 5]),
-                        "Sync active sources",
+                        t.tip_sync_sources,
                         tooltip::Position::Bottom,
                     ),
                     icon_tooltip(
@@ -8597,11 +8659,11 @@ impl App {
                         .on_right_press(Message::DockDjRightPressed),
                         if self.settings.true_dj_enabled {
                             format!(
-                                "True DJ · {} — click to switch vibe, right-click to turn off",
-                                self.settings.dj_archetype.label()
+                                "True DJ · {}",
+                                i18n::dj_archetype_label(t, self.settings.dj_archetype)
                             )
                         } else {
-                            "Enable True DJ".to_string()
+                            t.tip_enable_dj.to_string()
                         },
                         tooltip::Position::Bottom,
                     ),
@@ -8617,7 +8679,7 @@ impl App {
                         .on_press(Message::ReshuffleQueue)
                         .style(theme::btn_icon_muted)
                         .padding([4, 5]),
-                        "Reshuffle queue",
+                        t.tip_reshuffle,
                         tooltip::Position::Bottom,
                     ),
                     icon_tooltip(
@@ -8632,7 +8694,7 @@ impl App {
                         .on_press(Message::ExportQueuePermalinks)
                         .style(theme::btn_icon_muted)
                         .padding([4, 5]),
-                        "Export queue permalinks",
+                        t.tip_export_links,
                         tooltip::Position::Bottom,
                     ),
                     icon_tooltip(
@@ -8650,7 +8712,7 @@ impl App {
                         ))
                         .style(theme::btn_icon_muted)
                         .padding([4, 5]),
-                        "Open playlists on SoundCloud",
+                        t.tip_open_playlists,
                         tooltip::Position::Bottom,
                     ),
                 ]
@@ -8658,7 +8720,7 @@ impl App {
                 .align_y(Alignment::Center);
 
                 col_top = col_top.push(toolbar).push(
-                    text_input("Filter queue...", &self.queue_search)
+                    text_input(t.filter_queue_placeholder, &self.queue_search)
                         .on_input(Message::QueueSearchChanged)
                         .style(theme::queue_search_input)
                         .size(11)
@@ -8667,11 +8729,11 @@ impl App {
 
                 let queue_list: Element<'_, Message> = if visible.is_empty() {
                     let msg = if self.queue.is_empty() {
-                        "Your queue is empty. Play a playlist or track to start."
+                        t.queue_empty
                     } else if !self.queue_search.trim().is_empty() {
-                        "No tracks match this filter."
+                        t.queue_no_match
                     } else {
-                        "End of queue. Add tracks or reshuffle."
+                        t.queue_end
                     };
                     container(text(msg).size(12).color(p.text_muted))
                         .padding([20, 8])
@@ -8850,7 +8912,7 @@ impl App {
                     }
                 }
                 let list_view: Element<'_, Message> = if count == 0 {
-                    container(text("No recently played tracks yet.").size(12).color(p.text_muted))
+                    container(text(t.select_track).size(12).color(p.text_muted))
                         .padding([24, 8])
                         .width(Length::Fill)
                         .align_x(Alignment::Center)
@@ -8862,7 +8924,7 @@ impl App {
                         .into()
                 };
                 column![
-                    text(format!("RECENTLY PLAYED · {}", hist.len()))
+                    text(format!("{} · {}", t.tab_history.to_uppercase(), hist.len()))
                         .size(10)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_muted),
@@ -8945,7 +9007,7 @@ impl App {
                                 ))
                                 .style(theme::btn_icon_muted)
                                 .padding([6, 6]),
-                                "Like on SoundCloud",
+                                t.tip_like_sc,
                                 tooltip::Position::Left,
                             ),
                         ]
@@ -8970,7 +9032,7 @@ impl App {
                                     .style(theme::hairline_divider),
                             )
                             .push(
-                                text("NEXT UP")
+                                text(t.hdr_next_up)
                                     .size(10)
                                     .font(FONT_SEMIBOLD)
                                     .color(p.text_muted),
@@ -9025,7 +9087,7 @@ impl App {
                         .into()
                 } else {
                     container(
-                        text("Select a track to start listening")
+                        text(t.select_track)
                             .size(12)
                             .color(p.text_muted),
                     )
@@ -9051,6 +9113,7 @@ impl App {
 
     fn view_player_bar(&self, dock_height: f32) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let m = self.layout_metrics();
         let playing = self.is_playing();
         let pos_secs = self.active_position_secs();
@@ -9096,12 +9159,12 @@ impl App {
             .current_track
             .as_ref()
             .map(|t| truncate_for_width(&t.title, m.dock_text_px, 13.0))
-            .unwrap_or_else(|| "Nothing playing".to_string());
+            .unwrap_or_else(|| t.nothing_playing.to_string());
         let bar_artist = self
             .current_track
             .as_ref()
             .map(|t| truncate_for_width(t.artist_name(), m.dock_text_px, 11.0))
-            .unwrap_or_else(|| "Select a track".to_string());
+            .unwrap_or_else(|| t.select_track.to_string());
 
         let left = row![
             icon_tooltip(
@@ -9133,7 +9196,7 @@ impl App {
                 .style(move |t, s| theme::btn_track_row(t, false, s))
                 .padding([4, 6])
                 .width(Length::Fill),
-                "Open Now Playing",
+                t.tip_open_now_playing,
                 tooltip::Position::Top,
             ),
             icon_tooltip(
@@ -9154,7 +9217,7 @@ impl App {
                 ))
                 .style(move |t, s| theme::btn_ghost(t, false, s))
                 .padding([6, 6]),
-                "Like on SoundCloud",
+                t.tip_like_sc,
                 tooltip::Position::Top,
             ),
         ]
@@ -9181,7 +9244,7 @@ impl App {
                 .on_press(Message::ToggleShuffle)
                 .style(theme::btn_icon_toggle)
                 .padding([6, 7]),
-                "True Shuffle",
+                t.tip_shuffle,
                 tooltip::Position::Top,
             ),
             icon_tooltip(
@@ -9196,7 +9259,7 @@ impl App {
                 .on_press(Message::PrevPressed)
                 .style(theme::btn_icon_toggle)
                 .padding([6, 8]),
-                "Previous",
+                t.tip_previous,
                 tooltip::Position::Top,
             ),
             icon_tooltip(
@@ -9223,7 +9286,7 @@ impl App {
                 .padding(0)
                 .width(Length::Fixed(34.0))
                 .height(Length::Fixed(34.0)),
-                if playing { "Pause" } else { "Play" },
+                if playing { t.tip_pause } else { t.tip_play },
                 tooltip::Position::Top,
             ),
             icon_tooltip(
@@ -9238,7 +9301,7 @@ impl App {
                 .on_press(Message::NextPressed)
                 .style(theme::btn_icon_toggle)
                 .padding([6, 8]),
-                "Next",
+                t.tip_next,
                 tooltip::Position::Top,
             ),
             text(format_duration_secs(dur_secs))
@@ -9304,11 +9367,11 @@ impl App {
                 .on_right_press(Message::DockDjRightPressed),
                 if self.settings.true_dj_enabled {
                     format!(
-                        "True DJ · {} — click to switch vibe, right-click to turn off",
-                        self.settings.dj_archetype.label()
+                        "True DJ · {}",
+                        i18n::dj_archetype_label(t, self.settings.dj_archetype)
                     )
                 } else {
-                    "Enable True DJ".to_string()
+                    t.tip_enable_dj.to_string()
                 },
                 tooltip::Position::Top,
             ))
@@ -9324,7 +9387,7 @@ impl App {
                 .on_press(Message::SelectNav(ActiveNav::Studio))
                 .style(theme::btn_icon_toggle)
                 .padding([5, 6]),
-                "Audio Studio",
+                t.nav_studio,
                 tooltip::Position::Top,
             ))
             .push(icon_tooltip(
@@ -9340,9 +9403,9 @@ impl App {
                 .style(theme::btn_icon_toggle)
                 .padding([5, 6]),
                 if self.muted {
-                    "Unmute".to_string()
+                    t.tip_unmute.to_string()
                 } else {
-                    format!("Mute ({}%)", (displayed_vol * 100.0).round() as u32)
+                    format!("{} ({}%)", t.tip_mute, (displayed_vol * 100.0).round() as u32)
                 },
                 tooltip::Position::Top,
             ))
@@ -9364,7 +9427,7 @@ impl App {
                 .on_press(Message::ToggleMiniPlayer)
                 .style(theme::btn_icon_toggle)
                 .padding([5, 6]),
-                "Mini Player",
+                t.tip_mini_player,
                 tooltip::Position::Top,
             ))
             .push(icon_tooltip(
@@ -9379,7 +9442,7 @@ impl App {
                 .on_press(Message::ToggleQueuePanel)
                 .style(theme::btn_icon_toggle)
                 .padding([5, 6]),
-                "Queue & Now Playing",
+                t.tip_queue_panel,
                 tooltip::Position::Top,
             ));
 
@@ -9403,6 +9466,7 @@ impl App {
 
     fn view_playback_notice(&self) -> Option<Element<'_, Message>> {
         let p = theme::palette(self.settings.theme);
+        let t = self.tr();
         let notice = self.playback_notice.as_ref()?;
         let body: Element<'_, Message> = match notice {
             PlaybackNotice::DrmProtected(track) => {
@@ -9415,7 +9479,7 @@ impl App {
                             })
                             .width(Length::Fixed(12.0))
                             .height(Length::Fixed(12.0)),
-                            text("Open on SoundCloud").size(11).font(FONT_MEDIUM),
+                            text(t.tip_open_soundcloud).size(11).font(FONT_MEDIUM),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -9432,7 +9496,7 @@ impl App {
 
                 if !self.queue.is_empty() {
                     actions = actions.push(
-                        button(text("Next").size(11).font(FONT_MEDIUM))
+                        button(text(t.tip_next).size(11).font(FONT_MEDIUM))
                             .on_press(Message::NextPressed)
                             .style(move |t, s| theme::btn_ghost(t, false, s))
                             .padding([5, 8]),
@@ -9462,8 +9526,9 @@ impl App {
                     .height(Length::Fixed(14.0)),
                     container(
                         text(format!(
-                            "'{}' is DRM-protected on SoundCloud and can't play natively.",
-                            truncate_for_width(&track.title, 340.0, 12.0)
+                            "'{}' {}",
+                            truncate_for_width(&track.title, 340.0, 12.0),
+                            t.notice_drm_suffix
                         ))
                         .size(12)
                         .font(FONT_MEDIUM)
@@ -9482,7 +9547,8 @@ impl App {
                 row![
                     container(
                         text(format!(
-                            "Could not play '{}' — {}",
+                            "{} '{}' — {}",
+                            t.notice_error_prefix,
                             truncate_for_width(&track.title, 220.0, 12.0),
                             truncate_for_width(message, 220.0, 11.0)
                         ))
@@ -9492,7 +9558,7 @@ impl App {
                     )
                     .width(Length::Fill)
                     .clip(true),
-                    button(text("Retry").size(11).font(FONT_MEDIUM))
+                    button(text(t.notice_retry).size(11).font(FONT_MEDIUM))
                         .on_press(Message::RetryTrack(track.clone()))
                         .style(theme::btn_subtle)
                         .padding([5, 10]),

@@ -5,6 +5,105 @@ use crate::audio::{
     EqSettings, SavedEqPreset,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppLanguage {
+    En,
+    De,
+    Es,
+    Fr,
+    Pt,
+    It,
+    Pl,
+    Ru,
+    Tr,
+    Ja,
+    #[serde(other)]
+    Auto,
+}
+
+impl AppLanguage {
+    pub const fn all() -> &'static [AppLanguage] {
+        &[
+            AppLanguage::Auto,
+            AppLanguage::En,
+            AppLanguage::De,
+            AppLanguage::Es,
+            AppLanguage::Fr,
+            AppLanguage::Pt,
+            AppLanguage::It,
+            AppLanguage::Pl,
+            AppLanguage::Ru,
+            AppLanguage::Tr,
+            AppLanguage::Ja,
+        ]
+    }
+
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            AppLanguage::Auto => "Auto (System)",
+            AppLanguage::En => "English",
+            AppLanguage::De => "Deutsch",
+            AppLanguage::Es => "Español",
+            AppLanguage::Fr => "Français",
+            AppLanguage::Pt => "Português",
+            AppLanguage::It => "Italiano",
+            AppLanguage::Pl => "Polski",
+            AppLanguage::Ru => "Русский",
+            AppLanguage::Tr => "Türkçe",
+            AppLanguage::Ja => "日本語",
+        }
+    }
+
+    pub const fn code(&self) -> &'static str {
+        match self {
+            AppLanguage::Auto => "auto",
+            AppLanguage::En => "en",
+            AppLanguage::De => "de",
+            AppLanguage::Es => "es",
+            AppLanguage::Fr => "fr",
+            AppLanguage::Pt => "pt",
+            AppLanguage::It => "it",
+            AppLanguage::Pl => "pl",
+            AppLanguage::Ru => "ru",
+            AppLanguage::Tr => "tr",
+            AppLanguage::Ja => "ja",
+        }
+    }
+
+    pub fn from_lang_tag(tag: &str) -> Self {
+        let primary = tag
+            .trim()
+            .split(['-', '_', '.', '@', ':'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "de" => AppLanguage::De,
+            "es" => AppLanguage::Es,
+            "fr" => AppLanguage::Fr,
+            "pt" => AppLanguage::Pt,
+            "it" => AppLanguage::It,
+            "pl" => AppLanguage::Pl,
+            "ru" => AppLanguage::Ru,
+            "tr" => AppLanguage::Tr,
+            "ja" => AppLanguage::Ja,
+            _ => AppLanguage::En,
+        }
+    }
+}
+
+impl std::fmt::Display for AppLanguage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+impl Default for AppLanguage {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     TrueShuffleDark,
@@ -137,6 +236,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub theme: ThemeMode,
     #[serde(default)]
+    pub language: AppLanguage,
+    #[serde(default)]
     pub drm_policy: DrmPolicy,
     #[serde(default = "default_volume")]
     pub volume: f32,
@@ -244,6 +345,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::TrueShuffleDark,
+            language: AppLanguage::Auto,
             drm_policy: DrmPolicy::SkipInShuffle,
             volume: 0.55,
             crossfade_enabled: true,
@@ -376,6 +478,27 @@ mod tests {
         assert!(ThemeMode::CatppuccinLatte.is_light());
         assert!(ThemeMode::CatppuccinLatte.to_string().contains("Light"));
         assert!(!ThemeMode::TrueShuffleDark.is_light());
+    }
+
+    #[test]
+    fn all_app_languages_serde_roundtrip_and_parse_tags() {
+        assert_eq!(AppLanguage::all().len(), 11);
+        for &lang in AppLanguage::all() {
+            let json = serde_json::to_string(&lang).unwrap();
+            let decoded: AppLanguage = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, lang);
+            assert!(!lang.display_name().is_empty());
+            assert!(!lang.code().is_empty());
+            assert!(!lang.to_string().is_empty());
+        }
+        assert_eq!(serde_json::from_str::<AppLanguage>("\"xx\"").unwrap(), AppLanguage::Auto);
+        assert_eq!(AppLanguage::from_lang_tag("de-DE"), AppLanguage::De);
+        assert_eq!(AppLanguage::from_lang_tag("pt_BR.UTF-8"), AppLanguage::Pt);
+        assert_eq!(AppLanguage::from_lang_tag("ja-JP"), AppLanguage::Ja);
+        assert_eq!(AppLanguage::from_lang_tag("ru_RU"), AppLanguage::Ru);
+        assert_eq!(AppLanguage::from_lang_tag("tr"), AppLanguage::Tr);
+        assert_eq!(AppLanguage::from_lang_tag("ko-KR"), AppLanguage::En);
+        assert_eq!(AppLanguage::from_lang_tag(""), AppLanguage::En);
     }
 
     #[test]

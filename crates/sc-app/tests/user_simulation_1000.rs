@@ -16,9 +16,9 @@ use sc_auth::{
     parse_set_cookie_pairs,
 };
 use sc_model::{
-    AppSettings, AutoLevelStats, CrossfadeCurve, DeckId, DjArchetype, DjVoiceId, DrmPolicy,
-    ResolvedStream, StreamPreference, ThemeMode, Track, TrackMedia, TrackUser, Transcoding,
-    TranscodingFormat, builtin_crossfade_presets, extract_secret_token,
+    AppLanguage, AppSettings, AutoLevelStats, CrossfadeCurve, DeckId, DjArchetype, DjVoiceId,
+    DrmPolicy, ResolvedStream, StreamPreference, ThemeMode, Track, TrackMedia, TrackUser,
+    Transcoding, TranscodingFormat, builtin_crossfade_presets, extract_secret_token,
     extract_system_playlist_urn, parse_signed_stream_expiry_ms,
 };
 use sc_platform::{default_hotkey_specs, validate_external_https_url};
@@ -581,6 +581,11 @@ fn simulates_1000_diverse_users_end_to_end() {
         let json = serde_json::to_string(&theme).unwrap_or_default();
         if serde_json::from_str::<ThemeMode>(&json).ok() != Some(theme) {
             failures.push(format!("U{user_id}[C6]: ThemeMode serde roundtrip failed for {theme:?}"));
+        }
+        let lang = AppLanguage::all()[user_id % AppLanguage::all().len()];
+        let ljson = serde_json::to_string(&lang).unwrap_or_default();
+        if serde_json::from_str::<AppLanguage>(&ljson).ok() != Some(lang) {
+            failures.push(format!("U{user_id}[C6]: AppLanguage serde roundtrip failed for {lang:?}"));
         }
         let _ = storage.db.record_track_play(user_id as u64, 30_000, user_id as u64);
     }

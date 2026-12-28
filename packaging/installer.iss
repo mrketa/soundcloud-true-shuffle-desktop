@@ -1,4 +1,4 @@
-#ifndef MyAppVersion
+﻿#ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
 
@@ -42,14 +42,52 @@ UninstallDisplayIcon={app}\sc-desktop-player.exe
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
+Name: "portuguese"; MessagesFile: "compiler:Languages\Portuguese.isl"
+Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
+Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [CustomMessages]
 english.TaskAutostart=Start automatically with Windows
 german.TaskAutostart=Automatisch mit Windows starten
+spanish.TaskAutostart=Iniciar automáticamente con Windows
+french.TaskAutostart=Démarrer automatiquement avec Windows
+brazilianportuguese.TaskAutostart=Iniciar automaticamente com o Windows
+portuguese.TaskAutostart=Iniciar automaticamente com o Windows
+italian.TaskAutostart=Avvia automaticamente con Windows
+polish.TaskAutostart=Uruchamiaj automatycznie z systemem Windows
+russian.TaskAutostart=Запускать автоматически вместе с Windows
+turkish.TaskAutostart=Windows ile otomatik olarak başlat
+japanese.TaskAutostart=Windows 起動時に自動で開始
+
 english.RemoveUserDataPrompt=Do you also want to remove your local settings, listening stats, artwork cache, and downloaded AI DJ Voice models?%n%nYour SoundCloud account and playlists are unaffected.
 german.RemoveUserDataPrompt=Möchtest du auch deine lokalen Einstellungen, Hörstatistiken, den Artwork-Cache und heruntergeladene AI-DJ-Voice-Modelle entfernen?%n%nDein SoundCloud-Account und deine Playlists bleiben unberührt.
+spanish.RemoveUserDataPrompt=¿También deseas eliminar tu configuración local, estadísticas, caché de portadas y modelos de AI DJ Voice descargados?%n%nTu cuenta y playlists de SoundCloud no se verán afectadas.
+french.RemoveUserDataPrompt=Voulez-vous également supprimer vos paramètres locaux, statistiques d'écoute, cache de pochettes et modèles AI DJ Voice téléchargés ?%n%nVotre compte et vos playlists SoundCloud restent intacts.
+brazilianportuguese.RemoveUserDataPrompt=Deseja também remover suas configurações locais, estatísticas, cache de capas e modelos de AI DJ Voice baixados?%n%nSua conta e playlists do SoundCloud não serão afetadas.
+portuguese.RemoveUserDataPrompt=Pretende também remover as suas definições locais, estatísticas, cache de capas e modelos de AI DJ Voice transferidos?%n%nA sua conta e playlists do SoundCloud não serão afetadas.
+italian.RemoveUserDataPrompt=Vuoi rimuovere anche le impostazioni locali, le statistiche di ascolto, la cache delle copertine e i modelli AI DJ Voice scaricati?%n%nIl tuo account e le tue playlist SoundCloud non verranno toccati.
+polish.RemoveUserDataPrompt=Czy chcesz również usunąć lokalne ustawienia, statystyki słuchania, pamięć podręczną okładek oraz pobrane modele AI DJ Voice?%n%nTwoje konto i playlisty SoundCloud pozostaną nienaruszone.
+russian.RemoveUserDataPrompt=Удалить также локальные настройки, статистику прослушиваний, кэш обложек и загруженные модели AI DJ Voice?%n%nВаш аккаунт и плейлисты SoundCloud не пострадают.
+turkish.RemoveUserDataPrompt=Yerel ayarlarınız, dinleme istatistikleriniz, kapak önbelleğiniz ve indirilen AI DJ Voice modelleri de silinsin mi?%n%nSoundCloud hesabınız ve çalma listeleriniz etkilenmez.
+japanese.RemoveUserDataPrompt=ローカル設定、再生統計、アートワークキャッシュ、ダウンロード済みの AI DJ Voice モデルも削除しますか？%n%nSoundCloud アカウントとプレイリストには影響しません。
+
 english.WebView2Missing=Microsoft Edge WebView2 Runtime was not detected on this system. Native audio playback works without it, but SoundCloud sign-in and DRM playback require WebView2 Runtime (available from Microsoft).%n%nContinue installation?
 german.WebView2Missing=Microsoft Edge WebView2 Runtime wurde auf diesem System nicht gefunden. Natives Audio funktioniert auch ohne, aber SoundCloud-Login und DRM-Wiedergabe benötigen die WebView2 Runtime (kostenlos von Microsoft).%n%nInstallation fortsetzen?
+spanish.WebView2Missing=No se detectó Microsoft Edge WebView2 Runtime en este sistema. La reproducción nativa funciona sin él, pero el inicio de sesión de SoundCloud y DRM requieren WebView2 Runtime (disponible en Microsoft).%n%n¿Continuar con la instalación?
+french.WebView2Missing=Microsoft Edge WebView2 Runtime n'a pas été détecté sur ce système. La lecture native fonctionne sans, mais la connexion SoundCloud et la lecture DRM nécessitent WebView2 Runtime (disponible chez Microsoft).%n%nPoursuivre l'installation ?
+brazilianportuguese.WebView2Missing=O Microsoft Edge WebView2 Runtime não foi detectado neste sistema. A reprodução nativa funciona sem ele, mas o login do SoundCloud e a reprodução DRM exigem o WebView2 Runtime (disponível na Microsoft).%n%nContinuar a instalação?
+portuguese.WebView2Missing=O Microsoft Edge WebView2 Runtime não foi detetado neste sistema. A reprodução nativa funciona sem ele, mas o início de sessão no SoundCloud e a reprodução DRM requerem o WebView2 Runtime (disponível na Microsoft).%n%nContinuar a instalação?
+italian.WebView2Missing=Microsoft Edge WebView2 Runtime non è stato rilevato su questo sistema. L'audio nativo funziona anche senza, ma l'accesso a SoundCloud e la riproduzione DRM richiedono WebView2 Runtime (disponibile da Microsoft).%n%nContinuare l'installazione?
+polish.WebView2Missing=Nie wykryto środowiska Microsoft Edge WebView2 Runtime. Natywne odtwarzanie działa bez niego, ale logowanie do SoundCloud i odtwarzanie DRM wymagają WebView2 Runtime (dostępnego w Microsoft).%n%nKontynuować instalację?
+russian.WebView2Missing=Среда выполнения Microsoft Edge WebView2 Runtime не найдена. Нативное аудио работает и без неё, но вход в SoundCloud и воспроизведение DRM требуют WebView2 Runtime (доступно у Microsoft).%n%nПродолжить установку?
+turkish.WebView2Missing=Bu sistemde Microsoft Edge WebView2 Runtime algılanamadı. Yerel ses oynatma onsuz çalışır, ancak SoundCloud oturum açma ve DRM oynatma için WebView2 Runtime (Microsoft üzerinden ücretsiz) gerekir.%n%nKuruluma devam edilsin mi?
+japanese.WebView2Missing=Microsoft Edge WebView2 Runtime が検出されませんでした。ネイティブ音声再生はそのまま利用できますが、SoundCloud ログインと DRM 再生には WebView2 Runtime (Microsoft 製) が必要です。%n%nインストールを続行しますか？
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

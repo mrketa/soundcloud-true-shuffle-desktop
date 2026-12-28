@@ -14,7 +14,7 @@ pub use playlist::{
     extract_system_playlist_urn,
 };
 pub use settings::{
-    AppSettings, DrmPolicy, ListeningSummary, QueueSnapshot, ThemeMode, TopTrackStat,
+    AppLanguage, AppSettings, DrmPolicy, ListeningSummary, QueueSnapshot, ThemeMode, TopTrackStat,
     TrackPlayStats,
 };
 pub use track::{

@@ -42,6 +42,7 @@ unsafe extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> *mut c_void;
+    fn GetUserDefaultUILanguage() -> u16;
 }
 
 #[link(name = "advapi32")]
@@ -117,7 +118,25 @@ pub(crate) fn format_tray_tooltip(artist: &str, title: &str) -> String {
 
 use crate::discord::DiscordPresenceClient;
 use crate::icon::generate_tray_rgba_icon;
-use crate::{MediaNowPlaying, PlatformError, PlatformEvent, SingleInstanceOutcome};
+use crate::{
+    MediaNowPlaying, PlatformError, PlatformEvent, SingleInstanceOutcome, TrayMenuLabels,
+};
+
+pub fn detect_system_language_code() -> &'static str {
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    match lang_id & 0x03FF {
+        0x07 => "de",
+        0x0A => "es",
+        0x0C => "fr",
+        0x16 => "pt",
+        0x10 => "it",
+        0x15 => "pl",
+        0x19 => "ru",
+        0x1F => "tr",
+        0x11 => "ja",
+        _ => "en",
+    }
+}
 
 const DEFAULT_MUTEX_NAME: &str = "Local\\SoundCloudTrueShuffleDesktop_SingleInstance";
 const DEFAULT_WAKE_EVENT_NAME: &str = "Local\\SoundCloudTrueShuffleDesktop_WakeEvent";
@@ -194,6 +213,7 @@ enum PlatformCommand {
     SetHotkeysEnabled(bool),
     SetDiscordEnabled(bool),
     SetTrayTooltip(String),
+    SetTrayLabels(TrayMenuLabels),
     Shutdown,
 }
 
@@ -228,6 +248,10 @@ impl PlatformHandle {
 
     pub fn set_tray_tooltip(&self, tooltip: &str) {
         self.send(PlatformCommand::SetTrayTooltip(tooltip.to_string()));
+    }
+
+    pub fn set_tray_labels(&self, labels: TrayMenuLabels) {
+        self.send(PlatformCommand::SetTrayLabels(labels));
     }
 
     pub fn shutdown(&self) {
@@ -562,6 +586,14 @@ pub fn start_platform(
                                     MAX_TRAY_TOOLTIP_UTF16_UNITS,
                                 )));
                             }
+                        }
+                        PlatformCommand::SetTrayLabels(labels) => {
+                            item_show.set_text(&labels.show_player);
+                            item_mini.set_text(&labels.mini_player);
+                            item_play.set_text(&labels.play_pause);
+                            item_next.set_text(&labels.next_track);
+                            item_prev.set_text(&labels.prev_track);
+                            item_quit.set_text(&labels.quit);
                         }
                         PlatformCommand::Shutdown => {
                             running = false;
