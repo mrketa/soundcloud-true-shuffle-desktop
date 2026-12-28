@@ -1,0 +1,265 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use url::Url;
+
+use crate::{AuthError, AuthSession, CredentialStore};
+
+#[derive(Debug, Clone)]
+pub struct HelperRunResult {
+    pub session: AuthSession,
+    pub peak_webview2_procs: usize,
+    pub residual_webview2_procs: usize,
+    pub profile_cleaned: bool,
+    pub summary_json: String,
+}
+
+pub trait InteractiveAuthLauncher: Send + Sync {
+    fn sign_in(&self, timeout_secs: u64) -> Result<HelperRunResult, AuthError>;
+    fn open_user_action(
+        &self,
+        soundcloud_url: &str,
+        title: &str,
+        timeout_secs: u64,
+    ) -> Result<HelperRunResult, AuthError>;
+}
+
+pub fn validate_soundcloud_action_url(raw: &str) -> Result<Url, AuthError> {
+    let parsed = Url::parse(raw.trim()).map_err(|e| AuthError::InvalidActionUrl(e.to_string()))?;
+    if parsed.scheme() != "https" {
+        return Err(AuthError::InvalidActionUrl(
+            "URL must use https:// scheme".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AuthError::InvalidActionUrl(
+            "URL must not contain embedded credentials".to_string(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !host.eq_ignore_ascii_case("soundcloud.com")
+        && !host.eq_ignore_ascii_case("www.soundcloud.com")
+    {
+        return Err(AuthError::InvalidActionUrl(format!(
+            "host must be soundcloud.com or www.soundcloud.com (got '{host}')"
+        )));
+    }
+    Ok(parsed)
+}
+
+pub struct WindowsWebViewHelperLauncher<S: CredentialStore> {
+    store: S,
+    helper_exe: Option<PathBuf>,
+}
+
+impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            helper_exe: None,
+        }
+    }
+
+    pub fn with_helper_exe(store: S, helper_exe: PathBuf) -> Self {
+        Self {
+            store,
+            helper_exe: Some(helper_exe),
+        }
+    }
+
+    fn resolve_helper_exe(&self) -> Result<PathBuf, AuthError> {
+        if let Some(path) = &self.helper_exe {
+            if path.exists() {
+                return Ok(path.clone());
+            }
+            return Err(AuthError::Helper(format!(
+                "configured helper not found: {}",
+                path.display()
+            )));
+        }
+        let current = std::env::current_exe()
+            .map_err(|e| AuthError::Helper(format!("failed to get current exe: {e}")))?;
+        let sibling = current
+            .parent()
+            .ok_or_else(|| AuthError::Helper("current exe has no parent directory".to_string()))?
+            .join("sc-login-helper.exe");
+        if sibling.exists() {
+            Ok(sibling)
+        } else {
+            Err(AuthError::Helper(format!(
+                "sibling sc-login-helper.exe not found at {}",
+                sibling.display()
+            )))
+        }
+    }
+
+    fn run_helper(
+        &self,
+        action_url: Option<&str>,
+        title: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<HelperRunResult, AuthError> {
+        let helper_exe = self.resolve_helper_exe()?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!("sc-desktop-wv2-{stamp}"));
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| AuthError::Helper(format!("failed to create temp profile: {e}")))?;
+
+        let baseline = list_webview2_pids();
+        let mut cmd = Command::new(&helper_exe);
+        cmd.arg("--user-data-dir")
+            .arg(&temp_dir)
+            .arg("--timeout-secs")
+            .arg(timeout_secs.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if let Some(url) = action_url {
+            cmd.arg("--action-url").arg(url);
+        }
+        if let Some(t) = title {
+            cmd.arg("--window-title").arg(t);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AuthError::Helper(format!("failed to spawn helper: {e}")))?;
+
+        let mut peak_new = 0usize;
+        let status = loop {
+            let current = list_webview2_pids();
+            let spawned = current.difference(&baseline).count();
+            if spawned > peak_new {
+                peak_new = spawned;
+            }
+            if let Some(exit) = child
+                .try_wait()
+                .map_err(|e| AuthError::Helper(format!("wait failed: {e}")))?
+            {
+                break exit;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| AuthError::Helper(format!("failed to read helper stdout: {e}")))?;
+        let summary_json = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut residual;
+        loop {
+            let after = list_webview2_pids();
+            residual = after.difference(&baseline).count();
+            if residual == 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        let profile_cleaned = remove_dir_with_retries(&temp_dir);
+        if !status.success() {
+            return Err(AuthError::Helper(format!(
+                "sc-login-helper exited with status {status}"
+            )));
+        }
+
+        let session = self.store.load()?;
+        Ok(HelperRunResult {
+            session,
+            peak_webview2_procs: peak_new,
+            residual_webview2_procs: residual,
+            profile_cleaned,
+            summary_json,
+        })
+    }
+}
+
+impl<S: CredentialStore> InteractiveAuthLauncher for WindowsWebViewHelperLauncher<S> {
+    fn sign_in(&self, timeout_secs: u64) -> Result<HelperRunResult, AuthError> {
+        self.run_helper(None, None, timeout_secs)
+    }
+
+    fn open_user_action(
+        &self,
+        soundcloud_url: &str,
+        title: &str,
+        timeout_secs: u64,
+    ) -> Result<HelperRunResult, AuthError> {
+        let validated = validate_soundcloud_action_url(soundcloud_url)?;
+        self.run_helper(Some(validated.as_str()), Some(title), timeout_secs)
+    }
+}
+
+fn remove_dir_with_retries(path: &PathBuf) -> bool {
+    for attempt in 0..10 {
+        if !path.exists() {
+            return true;
+        }
+        if std::fs::remove_dir_all(path).is_ok() {
+            return true;
+        }
+        if attempt < 9 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    !path.exists()
+}
+
+pub fn list_webview2_pids() -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return pids;
+            };
+            let mut entry = PROCESSENTRY32W::default();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                        pids.insert(entry.th32ProcessID);
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+    }
+    pids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_soundcloud_action_urls_strictly() {
+        assert!(validate_soundcloud_action_url("https://soundcloud.com/example-user/likes").is_ok());
+        assert!(validate_soundcloud_action_url("https://www.soundcloud.com/discover").is_ok());
+
+        assert!(validate_soundcloud_action_url("http://soundcloud.com/example-user").is_err());
+        assert!(validate_soundcloud_action_url("https://evil.example/soundcloud.com").is_err());
+        assert!(validate_soundcloud_action_url("https://user:pass@soundcloud.com/").is_err());
+        assert!(validate_soundcloud_action_url("file:///C:/Windows/System32").is_err());
+    }
+}

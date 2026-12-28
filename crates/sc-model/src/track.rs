@@ -1,0 +1,408 @@
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamEncryption {
+    Progressive,
+    HlsPlain,
+    HlsAes128,
+    WidevineDrm,
+    UnsupportedDrm,
+}
+
+impl StreamEncryption {
+    pub fn is_native_playable(self) -> bool {
+        matches!(
+            self,
+            StreamEncryption::Progressive
+                | StreamEncryption::HlsPlain
+                | StreamEncryption::HlsAes128
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamPreference {
+    Auto,
+    Progressive,
+    HlsAac,
+    HlsMp3,
+    EncryptedHls,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TranscodingFormat {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Transcoding {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub snipped: bool,
+    #[serde(default)]
+    pub format: Option<TranscodingFormat>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackMedia {
+    #[serde(default)]
+    pub transcodings: Vec<Transcoding>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrackUser {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub permalink_url: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Track {
+    pub id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub duration: u64,
+    #[serde(default)]
+    pub permalink_url: String,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default)]
+    pub waveform_url: Option<String>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub track_authorization: String,
+    #[serde(default)]
+    pub user: Option<TrackUser>,
+    #[serde(default)]
+    pub media: Option<TrackMedia>,
+    #[serde(default)]
+    pub hls_aac_160_url: Option<String>,
+    #[serde(default)]
+    pub hls_aac_96_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscodingSummary {
+    pub progressive: usize,
+    pub hls_plain: usize,
+    pub hls_aes128: usize,
+    pub widevine_drm: usize,
+    pub unsupported_drm: usize,
+    pub has_native_playable: bool,
+}
+
+impl Track {
+    pub fn artist_name(&self) -> &str {
+        self.user
+            .as_ref()
+            .map(|u| u.username.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown")
+    }
+
+    /// True only when SoundCloud explicitly flags the track as a 30s preview (`SNIP` / all transcodings `snipped`).
+    /// Short legitimate uploads (3–35s without `snipped`) return `false`.
+    pub fn is_preview(&self) -> bool {
+        self.policy.eq_ignore_ascii_case("SNIP")
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|m| !m.transcodings.is_empty() && m.transcodings.iter().all(|t| t.snipped))
+    }
+
+    /// True for unhydrated playlist stub objects returned by SoundCloud (`{ id: 123 }` without title/media).
+    pub fn is_stub(&self) -> bool {
+        self.title.is_empty() && self.media.is_none()
+    }
+
+    pub fn transcoding_summary(&self) -> TranscodingSummary {
+        let mut summary = TranscodingSummary::default();
+        if self.hls_aac_160_url.is_some() || self.hls_aac_96_url.is_some() {
+            summary.hls_plain += usize::from(self.hls_aac_160_url.is_some())
+                + usize::from(self.hls_aac_96_url.is_some());
+            summary.has_native_playable = true;
+        }
+        if let Some(media) = &self.media {
+            for tr in &media.transcodings {
+                let proto = tr.format.as_ref().map(|f| f.protocol.as_str()).unwrap_or("");
+                match classify_transcoding(proto, &tr.url) {
+                    StreamEncryption::Progressive => {
+                        summary.progressive += 1;
+                        summary.has_native_playable = true;
+                    }
+                    StreamEncryption::HlsPlain => {
+                        summary.hls_plain += 1;
+                        summary.has_native_playable = true;
+                    }
+                    StreamEncryption::HlsAes128 => {
+                        summary.hls_aes128 += 1;
+                        summary.has_native_playable = true;
+                    }
+                    StreamEncryption::WidevineDrm => summary.widevine_drm += 1,
+                    StreamEncryption::UnsupportedDrm => summary.unsupported_drm += 1,
+                }
+            }
+        }
+        summary
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub encryption: StreamEncryption,
+    pub protocol: String,
+    pub mime_type: String,
+    pub preset: String,
+    pub expires_at_ms: Option<i64>,
+    pub priority: u8,
+}
+
+pub fn classify_transcoding(protocol: &str, url: &str) -> StreamEncryption {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let desc = format!("{proto} {}", url.to_ascii_lowercase());
+    if desc.contains("cbc-encrypted") || desc.contains("fairplay") {
+        return StreamEncryption::UnsupportedDrm;
+    }
+    if proto == "ctr-encrypted-hls" || (proto.is_empty() && desc.contains("ctr-encrypted-hls")) {
+        return StreamEncryption::WidevineDrm;
+    }
+    // SoundCloud's legacy encrypted-hls uses standard HLS AES-128-CBC (not EME/DRM).
+    if proto == "encrypted-hls" {
+        return StreamEncryption::HlsAes128;
+    }
+    if desc.contains("encrypted")
+        || desc.contains("widevine")
+        || desc.contains("playready")
+        || desc.contains("cenc")
+        || desc.contains("cbcs")
+    {
+        return StreamEncryption::UnsupportedDrm;
+    }
+    if proto == "progressive" {
+        return StreamEncryption::Progressive;
+    }
+    if proto == "hls" || proto.is_empty() {
+        return StreamEncryption::HlsPlain;
+    }
+    StreamEncryption::UnsupportedDrm
+}
+
+/// Priority ranking ported from SC Trueshuffle.js:
+/// aac_160 (0) > aac_96 (1) > other aac/mp4 (2) > mp3 (3) > other / abr_sq (4) > ogg/opus/vorbis (5).
+pub fn codec_priority(mime_type: &str, preset: &str, quality: &str, url: &str) -> u8 {
+    let hint = format!("{mime_type} {preset} {quality} {url}").to_ascii_lowercase();
+    if hint.contains("aac_160") || hint.contains("aac-160") || hint.contains("160k") {
+        0
+    } else if hint.contains("aac_96") || hint.contains("aac-96") || hint.contains("96k") {
+        1
+    } else if hint.contains("audio/mp4") || hint.contains("mp4a") || hint.contains("aac") {
+        2
+    } else if hint.contains("audio/mpegurl") || hint.contains("abr_sq") {
+        4
+    } else if hint.contains("audio/mpeg") || hint.contains("mp3") {
+        3
+    } else if hint.contains("ogg") || hint.contains("opus") || hint.contains("vorbis") {
+        5
+    } else {
+        4
+    }
+}
+
+/// Port of `parseSignedStreamExpiryMs` from SC Trueshuffle.js.
+pub fn parse_signed_stream_expiry_ms(stream_url: &str) -> Option<i64> {
+    let parsed = Url::parse(stream_url).ok()?;
+    let to_valid_ms = |raw: &str| -> Option<i64> {
+        let num = raw.parse::<f64>().ok()?;
+        if !num.is_finite() || num <= 0.0 {
+            return None;
+        }
+        if (1_500_000_000.0..=9_999_999_999.0).contains(&num) {
+            Some((num * 1000.0).round() as i64)
+        } else if (1_500_000_000_000.0..=9_999_999_999_999.0).contains(&num) {
+            Some(num.round() as i64)
+        } else {
+            None
+        }
+    };
+
+    let mut amz_date: Option<String> = None;
+    let mut amz_expires: Option<String> = None;
+    let mut cf_policy: Option<String> = None;
+
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "Expires" | "expires" | "exp" | "e" => {
+                if let Some(ms) = to_valid_ms(&v) {
+                    return Some(ms);
+                }
+            }
+            "X-Amz-Date" | "x-amz-date" => amz_date = Some(v.into_owned()),
+            "X-Amz-Expires" | "x-amz-expires" => amz_expires = Some(v.into_owned()),
+            "Policy" | "policy" => cf_policy = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if let (Some(date), Some(exp)) = (amz_date, amz_expires)
+        && let Ok(ttl_sec) = exp.parse::<i64>()
+        && (1..=604_800).contains(&ttl_sec)
+        && let Some(base_ms) = parse_iso8601_compact_utc_ms(&date)
+    {
+        return Some(base_ms + ttl_sec * 1000);
+    }
+
+    if let Some(policy) = cf_policy
+        && policy.len() <= 4096
+    {
+        let std_b64 = policy
+            .replace('-', "+")
+            .replace('_', "=")
+            .replace('~', "/");
+        let decoded = STANDARD
+            .decode(&std_b64)
+            .or_else(|_| STANDARD_NO_PAD.decode(&std_b64))
+            .or_else(|_| URL_SAFE.decode(&policy))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(&policy))
+            .ok()?;
+        let text = String::from_utf8(decoded).ok()?;
+        let re = Regex::new(r#""AWS:EpochTime"\s*:\s*(\d{10,13})"#).ok()?;
+        if let Some(cap) = re.captures(&text)
+            && let Some(m) = cap.get(1)
+        {
+            return to_valid_ms(m.as_str());
+        }
+    }
+
+    None
+}
+
+fn parse_iso8601_compact_utc_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[4..6].parse().ok()?;
+    let day: u32 = s[6..8].parse().ok()?;
+    let hour: i64 = s[9..11].parse().ok()?;
+    let min: i64 = s[11..13].parse().ok()?;
+    let sec: i64 = s[13..15].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let total_sec = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some(total_sec * 1000)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_transcodings_and_codec_priority_including_mpegurl() {
+        assert_eq!(classify_transcoding("progressive", "https://api-v2.soundcloud.com/x"), StreamEncryption::Progressive);
+        assert_eq!(classify_transcoding("hls", "https://api-v2.soundcloud.com/x"), StreamEncryption::HlsPlain);
+        assert_eq!(classify_transcoding("encrypted-hls", "https://api-v2.soundcloud.com/x"), StreamEncryption::HlsAes128);
+        assert_eq!(classify_transcoding("ctr-encrypted-hls", "https://api-v2.soundcloud.com/x"), StreamEncryption::WidevineDrm);
+        assert_eq!(classify_transcoding("cbc-encrypted-hls", "https://api-v2.soundcloud.com/x"), StreamEncryption::UnsupportedDrm);
+
+        assert_eq!(codec_priority("audio/mp4", "aac_160k", "sq", ""), 0);
+        assert_eq!(codec_priority("audio/mp4", "aac_96k", "sq", ""), 1);
+        assert_eq!(codec_priority("audio/mp4", "", "sq", ""), 2);
+        assert_eq!(codec_priority("audio/mpeg", "mp3_1_0", "sq", ""), 3);
+        assert_eq!(codec_priority("audio/mpegurl", "abr_sq", "sq", ""), 4);
+        assert_eq!(codec_priority("audio/ogg; codecs=\"opus\"", "opus_0_0", "sq", ""), 5);
+    }
+
+    #[test]
+    fn distinguishes_preview_from_short_upload_and_detects_stub() {
+        let short_real = Track {
+            id: 1,
+            title: "Bumper".to_string(),
+            duration: 6_000,
+            policy: "ALLOW".to_string(),
+            media: Some(TrackMedia {
+                transcodings: vec![Transcoding {
+                    url: "https://api-v2.soundcloud.com/t".to_string(),
+                    snipped: false,
+                    format: Some(TranscodingFormat {
+                        protocol: "hls".to_string(),
+                        mime_type: "audio/mp4".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        assert!(!short_real.is_preview());
+        assert!(!short_real.is_stub());
+
+        let preview = Track {
+            policy: "SNIP".to_string(),
+            ..short_real.clone()
+        };
+        assert!(preview.is_preview());
+
+        let stub = Track {
+            id: 99,
+            ..Default::default()
+        };
+        assert!(stub.is_stub());
+    }
+
+    #[test]
+    fn parses_signed_stream_expiry_formats() {
+        assert_eq!(
+            parse_signed_stream_expiry_ms("https://cf.sndcdn.com/a.m3u8?Expires=1767225600"),
+            Some(1_767_225_600_000)
+        );
+        let amz_ms = parse_signed_stream_expiry_ms(
+            "https://s3.amazonaws.com/x.m3u8?X-Amz-Date=20261228T090000Z&X-Amz-Expires=3600",
+        )
+        .unwrap();
+        assert_eq!(amz_ms, days_from_civil(2026, 12, 28) * 86_400_000 + 10 * 3_600_000);
+
+        let policy = r#"{"Statement":[{"Condition":{"DateLessThan":{"AWS:EpochTime":1770000000}}}]}"#;
+        let encoded = STANDARD
+            .encode(policy)
+            .replace('+', "-")
+            .replace('=', "_")
+            .replace('/', "~");
+        let cf_url = format!("https://cf-hls-media.sndcdn.com/playlist.m3u8?Policy={encoded}");
+        assert_eq!(parse_signed_stream_expiry_ms(&cf_url), Some(1_770_000_000_000));
+    }
+}

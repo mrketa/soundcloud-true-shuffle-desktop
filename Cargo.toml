@@ -1,0 +1,79 @@
+[workspace]
+members = [
+    "crates/sc-model",
+    "crates/sc-auth",
+    "crates/sc-api",
+    "crates/sc-storage",
+    "crates/sc-login-helper",
+    "crates/sc-spike",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace.dependencies]
+aes = "0.8"
+anyhow = "1.0"
+base64 = "0.23"
+bytes = "1.10"
+cbc = { version = "0.1", features = ["block-padding"] }
+clap = { version = "4.6", features = ["derive"] }
+cpal = "0.18"
+dirs = "7.0"
+hex = "0.4"
+keyring = { version = "3.6", features = ["windows-native"] }
+m3u8-rs = "6.0"
+regex = "1.11"
+reqwest = { version = "0.13", default-features = false, features = [
+    "native-tls",
+    "charset",
+    "http2",
+    "system-proxy",
+    "json",
+    "cookies",
+    "gzip",
+    "brotli",
+    "deflate",
+    "query",
+    "stream",
+] }
+rtrb = "0.4"
+rubato = "0.16"
+rusqlite = { version = "0.44", features = ["bundled"] }
+sc-api = { path = "crates/sc-api" }
+sc-auth = { path = "crates/sc-auth" }
+sc-model = { path = "crates/sc-model" }
+sc-storage = { path = "crates/sc-storage" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = [
+    "aac",
+    "mp3",
+    "isomp4",
+    "ogg",
+    "vorbis",
+    "pcm",
+    "wav",
+    "opt-simd",
+] }
+tao = { version = "0.38", features = ["rwh_06"] }
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync"] }
+url = "2.5"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+wry = "0.58"

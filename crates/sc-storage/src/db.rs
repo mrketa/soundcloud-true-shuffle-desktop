@@ -1,0 +1,319 @@
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use sc_model::{AppSettings, AutoLevelStats, QueueSnapshot, TrackPlayStats};
+use serde::{Deserialize, Serialize};
+
+use crate::StorageError;
+
+const KV_SETTINGS: &str = "app_settings";
+const KV_QUEUE: &str = "saved_queue";
+const KV_CLIENT_ID: &str = "cached_client_id";
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS kv_store (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS track_stats (
+    track_id INTEGER PRIMARY KEY,
+    play_count INTEGER NOT NULL DEFAULT 0,
+    total_played_ms INTEGER NOT NULL DEFAULT 0,
+    last_played_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS auto_level_cache (
+    track_id INTEGER PRIMARY KEY,
+    integrated_lufs REAL NOT NULL,
+    rms_db REAL NOT NULL,
+    peak_db REAL NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artwork_cache (
+    url_hash TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    last_accessed_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artwork_lru ON artwork_cache (last_accessed_at ASC);
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedClientMeta {
+    pub client_id: String,
+    pub app_version: Option<String>,
+    pub saved_at_unix: u64,
+}
+
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        let mut db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let mut db = Self { conn };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn user_version(&self) -> Result<u32, StorageError> {
+        let v: u32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(v)
+    }
+
+    fn migrate(&mut self) -> Result<(), StorageError> {
+        let current = self.user_version()?;
+        if current < 1 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.pragma_update(None, "user_version", 1u32)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    fn get_kv(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM kv_store WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    fn set_kv(&self, key: &str, value: &str, now_unix: u64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO kv_store (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_unix as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        match self.get_kv(KV_SETTINGS)? {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(
+        &self,
+        settings: &AppSettings,
+        now_unix: u64,
+    ) -> Result<(), StorageError> {
+        let json = serde_json::to_string(settings)?;
+        self.set_kv(KV_SETTINGS, &json, now_unix)
+    }
+
+    pub fn load_queue(&self) -> Result<QueueSnapshot, StorageError> {
+        match self.get_kv(KV_QUEUE)? {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(QueueSnapshot::default()),
+        }
+    }
+
+    pub fn save_queue(&self, queue: &QueueSnapshot) -> Result<(), StorageError> {
+        let json = serde_json::to_string(queue)?;
+        self.set_kv(KV_QUEUE, &json, queue.updated_at_unix)
+    }
+
+    pub fn load_cached_client_id(&self) -> Result<Option<CachedClientMeta>, StorageError> {
+        match self.get_kv(KV_CLIENT_ID)? {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_cached_client_id(
+        &self,
+        client_id: &str,
+        app_version: Option<&str>,
+        now_unix: u64,
+    ) -> Result<(), StorageError> {
+        let meta = CachedClientMeta {
+            client_id: client_id.to_string(),
+            app_version: app_version.map(str::to_string),
+            saved_at_unix: now_unix,
+        };
+        let json = serde_json::to_string(&meta)?;
+        self.set_kv(KV_CLIENT_ID, &json, now_unix)
+    }
+
+    pub fn record_track_play(
+        &self,
+        track_id: u64,
+        played_ms: u64,
+        now_unix: u64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO track_stats (track_id, play_count, total_played_ms, last_played_at)
+             VALUES (?1, 1, ?2, ?3)
+             ON CONFLICT(track_id) DO UPDATE SET
+               play_count = play_count + 1,
+               total_played_ms = total_played_ms + excluded.total_played_ms,
+               last_played_at = excluded.last_played_at",
+            params![track_id as i64, played_ms as i64, now_unix as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_track_stats(&self, track_id: u64) -> Result<Option<TrackPlayStats>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT track_id, play_count, total_played_ms, last_played_at
+                 FROM track_stats WHERE track_id = ?1",
+                params![track_id as i64],
+                |r| {
+                    Ok(TrackPlayStats {
+                        track_id: r.get::<_, i64>(0)? as u64,
+                        play_count: r.get::<_, i64>(1)? as u64,
+                        total_played_ms: r.get::<_, i64>(2)? as u64,
+                        last_played_at: r.get::<_, i64>(3)? as u64,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn top_played_tracks(&self, limit: usize) -> Result<Vec<TrackPlayStats>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_id, play_count, total_played_ms, last_played_at
+             FROM track_stats ORDER BY play_count DESC, total_played_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(TrackPlayStats {
+                track_id: r.get::<_, i64>(0)? as u64,
+                play_count: r.get::<_, i64>(1)? as u64,
+                total_played_ms: r.get::<_, i64>(2)? as u64,
+                last_played_at: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_auto_level(&self, stats: &AutoLevelStats) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_id) DO UPDATE SET
+               integrated_lufs = excluded.integrated_lufs,
+               rms_db = excluded.rms_db,
+               peak_db = excluded.peak_db,
+               updated_at = excluded.updated_at",
+            params![
+                stats.track_id as i64,
+                stats.integrated_lufs as f64,
+                stats.rms_db as f64,
+                stats.peak_db as f64,
+                stats.updated_at_unix as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_auto_level(&self, track_id: u64) -> Result<Option<AutoLevelStats>, StorageError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT track_id, integrated_lufs, rms_db, peak_db, updated_at
+                 FROM auto_level_cache WHERE track_id = ?1",
+                params![track_id as i64],
+                |r| {
+                    Ok(AutoLevelStats {
+                        track_id: r.get::<_, i64>(0)? as u64,
+                        integrated_lufs: r.get::<_, f64>(1)? as f32,
+                        rms_db: r.get::<_, f64>(2)? as f32,
+                        peak_db: r.get::<_, f64>(3)? as f32,
+                        updated_at_unix: r.get::<_, i64>(4)? as u64,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_model::ThemeMode;
+
+    #[test]
+    fn migration_is_idempotent_and_crud_roundtrips() {
+        let mut db = Database::open_in_memory().unwrap();
+        assert_eq!(db.user_version().unwrap(), 1);
+        db.migrate().unwrap();
+        assert_eq!(db.user_version().unwrap(), 1);
+
+        let mut settings = AppSettings::default();
+        settings.theme = ThemeMode::SoundCloudOrange;
+        settings.volume = 0.42;
+        db.save_settings(&settings, 1000).unwrap();
+        assert_eq!(db.load_settings().unwrap(), settings);
+
+        let q = QueueSnapshot {
+            track_ids: vec![10, 20, 30],
+            current_index: 1,
+            shuffle_enabled: true,
+            history_ids: vec![10],
+            updated_at_unix: 1005,
+        };
+        db.save_queue(&q).unwrap();
+        assert_eq!(db.load_queue().unwrap(), q);
+
+        db.record_track_play(42, 120_000, 1010).unwrap();
+        db.record_track_play(42, 60_000, 1020).unwrap();
+        db.record_track_play(99, 30_000, 1030).unwrap();
+        let st = db.get_track_stats(42).unwrap().unwrap();
+        assert_eq!(st.play_count, 2);
+        assert_eq!(st.total_played_ms, 180_000);
+        assert_eq!(db.top_played_tracks(2).unwrap()[0].track_id, 42);
+
+        let al = AutoLevelStats {
+            track_id: 42,
+            integrated_lufs: -11.4,
+            rms_db: -13.2,
+            peak_db: -0.3,
+            updated_at_unix: 1050,
+        };
+        db.save_auto_level(&al).unwrap();
+        assert_eq!(db.load_auto_level(42).unwrap(), Some(al));
+
+        db.save_cached_client_id("cid_abc", Some("1797597402"), 2000)
+            .unwrap();
+        let cached = db.load_cached_client_id().unwrap().unwrap();
+        assert_eq!(cached.client_id, "cid_abc");
+        assert_eq!(cached.app_version.as_deref(), Some("1797597402"));
+    }
+}

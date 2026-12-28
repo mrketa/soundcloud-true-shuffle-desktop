@@ -1,0 +1,9 @@
+/target
+*.pdb
+*.log
+.env
+.env.*
+temp/
+tmp/
+.DS_Store
+Thumbs.db

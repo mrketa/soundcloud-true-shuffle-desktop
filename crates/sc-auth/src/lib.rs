@@ -1,0 +1,437 @@
+pub mod helper;
+pub mod refresh;
+
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const KEYRING_SERVICE: &str = "sc-desktop-player";
+pub const KEY_OAUTH_TOKEN: &str = "oauth_token";
+pub const KEY_DATADOME_COOKIE: &str = "datadome_cookie";
+pub const KEY_SESSION_META: &str = "session_meta";
+pub const KEY_REFRESH_COOKIES: &str = "refresh_cookies";
+pub const MAX_SECRET_BLOB_BYTES: usize = 2000;
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("keyring error for '{key}': {message}")]
+    Keyring { key: String, message: String },
+    #[error("secret '{key}' exceeds safe Credential Manager limit ({len} > {max} bytes)")]
+    SecretTooLarge {
+        key: String,
+        len: usize,
+        max: usize,
+    },
+    #[error("invalid SoundCloud action URL: {0}")]
+    InvalidActionUrl(String),
+    #[error("login/action helper error: {0}")]
+    Helper(String),
+    #[error("DataDome challenge required during token refresh (HTTP {status})")]
+    ChallengeRequired {
+        status: u16,
+        x_dd_b: Option<String>,
+        challenge_url: Option<String>,
+    },
+    #[error("HTTP error during auth request: {0}")]
+    Http(String),
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub client_id: Option<String>,
+    pub app_version: Option<String>,
+    #[serde(default = "default_locale")]
+    pub app_locale: String,
+    pub user_agent: Option<String>,
+    pub x_datadome_clientid: Option<String>,
+    #[serde(default)]
+    pub captured_at_unix: u64,
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            app_version: None,
+            app_locale: default_locale(),
+            user_agent: None,
+            x_datadome_clientid: None,
+            captured_at_unix: 0,
+        }
+    }
+}
+
+fn default_locale() -> String {
+    "en".to_string()
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AuthSession {
+    pub oauth_token: Option<String>,
+    pub datadome_cookie: Option<String>,
+    pub refresh_cookies: Option<String>,
+    pub meta: SessionMeta,
+}
+
+impl AuthSession {
+    pub fn is_logged_in(&self) -> bool {
+        self.oauth_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    }
+
+    pub fn effective_client_id(&self) -> Option<String> {
+        if let Some(cid) = self.meta.client_id.as_deref()
+            && is_valid_client_id(cid)
+        {
+            return Some(cid.to_string());
+        }
+        self.oauth_token
+            .as_deref()
+            .and_then(extract_jwt_client_id)
+    }
+
+    pub fn assembled_cookie_header(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(tok) = self.oauth_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("oauth_token={}", tok.trim()));
+        }
+        if let Some(dd) = self
+            .datadome_cookie
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            parts.push(format!("datadome={}", dd.trim()));
+        }
+        if let Some(extra) = self
+            .refresh_cookies
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            for pair in extra.split(';') {
+                let trimmed = pair.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("oauth_token=")
+                    && !trimmed.starts_with("datadome=")
+                {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        }
+    }
+}
+
+pub trait CredentialStore: Send + Sync {
+    fn load(&self) -> Result<AuthSession, AuthError>;
+    fn save(&self, session: &AuthSession) -> Result<(), AuthError>;
+    fn clear(&self) -> Result<(), AuthError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyringCredentialStore {
+    service: String,
+}
+
+impl Default for KeyringCredentialStore {
+    fn default() -> Self {
+        Self::new(KEYRING_SERVICE)
+    }
+}
+
+impl KeyringCredentialStore {
+    pub fn new(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+        }
+    }
+
+    fn read_optional(&self, key: &str) -> Result<Option<String>, AuthError> {
+        let entry = keyring::Entry::new(&self.service, key).map_err(|e| AuthError::Keyring {
+            key: key.to_string(),
+            message: e.to_string(),
+        })?;
+        match entry.get_password() {
+            Ok(val) if !val.trim().is_empty() => Ok(Some(val)),
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(AuthError::Keyring {
+                key: key.to_string(),
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn write_optional(&self, key: &str, value: Option<&str>) -> Result<(), AuthError> {
+        let entry = keyring::Entry::new(&self.service, key).map_err(|e| AuthError::Keyring {
+            key: key.to_string(),
+            message: e.to_string(),
+        })?;
+        match value.filter(|v| !v.trim().is_empty()) {
+            Some(val) => {
+                validate_blob_size(key, val)?;
+                entry.set_password(val).map_err(|e| AuthError::Keyring {
+                    key: key.to_string(),
+                    message: e.to_string(),
+                })
+            }
+            None => {
+                let _ = entry.delete_credential();
+                Ok(())
+            }
+        }
+    }
+}
+
+impl CredentialStore for KeyringCredentialStore {
+    fn load(&self) -> Result<AuthSession, AuthError> {
+        let oauth_token = self.read_optional(KEY_OAUTH_TOKEN)?;
+        let datadome_cookie = self.read_optional(KEY_DATADOME_COOKIE)?;
+        let refresh_cookies = self.read_optional(KEY_REFRESH_COOKIES)?;
+        let meta = match self.read_optional(KEY_SESSION_META)? {
+            Some(json) => serde_json::from_str::<SessionMeta>(&json).unwrap_or_default(),
+            None => SessionMeta::default(),
+        };
+        Ok(AuthSession {
+            oauth_token,
+            datadome_cookie,
+            refresh_cookies,
+            meta,
+        })
+    }
+
+    fn save(&self, session: &AuthSession) -> Result<(), AuthError> {
+        let meta_json = serde_json::to_string(&session.meta)?;
+        self.write_optional(KEY_OAUTH_TOKEN, session.oauth_token.as_deref())?;
+        self.write_optional(KEY_DATADOME_COOKIE, session.datadome_cookie.as_deref())?;
+        self.write_optional(KEY_SESSION_META, Some(&meta_json))?;
+        self.write_optional(KEY_REFRESH_COOKIES, session.refresh_cookies.as_deref())?;
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), AuthError> {
+        for key in [
+            KEY_OAUTH_TOKEN,
+            KEY_DATADOME_COOKIE,
+            KEY_SESSION_META,
+            KEY_REFRESH_COOKIES,
+        ] {
+            self.write_optional(key, None)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct MemoryCredentialStore {
+    inner: Arc<Mutex<AuthSession>>,
+}
+
+impl MemoryCredentialStore {
+    pub fn with_session(session: AuthSession) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(session)),
+        }
+    }
+}
+
+impl CredentialStore for MemoryCredentialStore {
+    fn load(&self) -> Result<AuthSession, AuthError> {
+        let guard = self.inner.lock().map_err(|_| AuthError::Keyring {
+            key: "memory".to_string(),
+            message: "mutex poisoned".to_string(),
+        })?;
+        Ok(guard.clone())
+    }
+
+    fn save(&self, session: &AuthSession) -> Result<(), AuthError> {
+        if let Some(tok) = session.oauth_token.as_deref() {
+            validate_blob_size(KEY_OAUTH_TOKEN, tok)?;
+        }
+        if let Some(dd) = session.datadome_cookie.as_deref() {
+            validate_blob_size(KEY_DATADOME_COOKIE, dd)?;
+        }
+        if let Some(rc) = session.refresh_cookies.as_deref() {
+            validate_blob_size(KEY_REFRESH_COOKIES, rc)?;
+        }
+        let meta_json = serde_json::to_string(&session.meta)?;
+        validate_blob_size(KEY_SESSION_META, &meta_json)?;
+
+        let mut guard = self.inner.lock().map_err(|_| AuthError::Keyring {
+            key: "memory".to_string(),
+            message: "mutex poisoned".to_string(),
+        })?;
+        *guard = session.clone();
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), AuthError> {
+        let mut guard = self.inner.lock().map_err(|_| AuthError::Keyring {
+            key: "memory".to_string(),
+            message: "mutex poisoned".to_string(),
+        })?;
+        *guard = AuthSession::default();
+        Ok(())
+    }
+}
+
+pub fn validate_blob_size(key: &str, value: &str) -> Result<(), AuthError> {
+    if value.len() > MAX_SECRET_BLOB_BYTES {
+        return Err(AuthError::SecretTooLarge {
+            key: key.to_string(),
+            len: value.len(),
+            max: MAX_SECRET_BLOB_BYTES,
+        });
+    }
+    Ok(())
+}
+
+pub fn is_valid_client_id(s: &str) -> bool {
+    (8..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn mask_secret(secret: &str) -> String {
+    if secret.is_empty() {
+        return "<empty>".to_string();
+    }
+    let visible = secret.chars().take(6).collect::<String>();
+    format!("{visible}...({} bytes)", secret.len())
+}
+
+pub fn extract_jwt_client_id(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() || payload_b64.is_empty() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| URL_SAFE.decode(payload_b64))
+        .or_else(|_| STANDARD_NO_PAD.decode(payload_b64))
+        .or_else(|_| STANDARD.decode(payload_b64))
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let cid = value
+        .get("client_id")
+        .or_else(|| value.get("clientId"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if is_valid_client_id(cid) {
+        Some(cid.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_set_cookie_pairs(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for value in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let first = raw.split(';').next().unwrap_or("").trim();
+        let Some((name, val)) = first.split_once('=') else {
+            continue;
+        };
+        let clean_name = name.trim();
+        let mut clean_val = val.trim();
+        if clean_val.len() >= 2 && clean_val.starts_with('"') && clean_val.ends_with('"') {
+            clean_val = clean_val[1..clean_val.len() - 1].trim();
+        }
+        if !clean_name.is_empty() && !clean_val.is_empty() {
+            out.push((clean_name.to_string(), clean_val.to_string()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+
+    fn fake_jwt(payload: &str) -> String {
+        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let p = URL_SAFE_NO_PAD.encode(payload);
+        format!("{h}.{p}.sig")
+    }
+
+    #[test]
+    fn memory_store_roundtrip_and_size_cap() {
+        let store = MemoryCredentialStore::default();
+        let session = AuthSession {
+            oauth_token: Some("tok_123456".to_string()),
+            datadome_cookie: Some("dd_abc".to_string()),
+            refresh_cookies: Some("oauth_refresh_token=r1; sc_session=s1".to_string()),
+            meta: SessionMeta {
+                client_id: Some("testClientId_0123456789abcdef".to_string()),
+                app_version: Some("1797597402".to_string()),
+                app_locale: "en".to_string(),
+                user_agent: None,
+                x_datadome_clientid: Some("ddcid".to_string()),
+                captured_at_unix: 100,
+            },
+        };
+        store.save(&session).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.oauth_token.as_deref(), Some("tok_123456"));
+        assert_eq!(loaded.effective_client_id().as_deref(), Some("testClientId_0123456789abcdef"));
+
+        let huge = AuthSession {
+            refresh_cookies: Some("a".repeat(MAX_SECRET_BLOB_BYTES + 1)),
+            ..session
+        };
+        assert!(matches!(
+            store.save(&huge),
+            Err(AuthError::SecretTooLarge { .. })
+        ));
+
+        store.clear().unwrap();
+        assert!(!store.load().unwrap().is_logged_in());
+    }
+
+    #[test]
+    fn extracts_jwt_client_id_and_rejects_malformed() {
+        let t1 = fake_jwt(r#"{"client_id":"testClientId_0123456789abcdef"}"#);
+        assert_eq!(
+            extract_jwt_client_id(&t1).as_deref(),
+            Some("testClientId_0123456789abcdef")
+        );
+        let t2 = fake_jwt(r#"{"clientId":"camelCaseClient999"}"#);
+        assert_eq!(extract_jwt_client_id(&t2).as_deref(), Some("camelCaseClient999"));
+        assert_eq!(extract_jwt_client_id("bad.token"), None);
+    }
+
+    #[test]
+    fn parses_set_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("oauth_token=\"new_tok_1\"; Path=/; Secure; HttpOnly"),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("oauth_refresh_token=ref_2; Domain=.soundcloud.com; Secure"),
+        );
+        let pairs = parse_set_cookie_pairs(&headers);
+        assert_eq!(
+            pairs,
+            vec![
+                ("oauth_token".to_string(), "new_tok_1".to_string()),
+                ("oauth_refresh_token".to_string(), "ref_2".to_string()),
+            ]
+        );
+    }
+}

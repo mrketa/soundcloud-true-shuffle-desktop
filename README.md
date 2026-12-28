@@ -1,0 +1,37 @@
+# SoundCloud True Shuffle Desktop
+
+Native Pure-Rust SoundCloud Desktop Player (**Windows-first**, Gaming / Low-RAM, logged-in features, subtle True-Shuffle branding).
+
+## Workspace Crates (Phase 0 + Phase 1)
+
+- `sc-model` — Pure data types, transcoding classification, codec priority, signed URL expiry parser, secret-token / system-playlist URN helpers.
+- `sc-auth` — `CredentialStore` (`KeyringCredentialStore` split entries `<= 2,000` B + `MemoryCredentialStore`), JWT `client_id` extraction, `/n/api/refresh-token`, `InteractiveAuthLauncher` (ephemeral Sign-In + Option B visible action window).
+- `sc-api` — `api-v2` client (`reqwest 0.13` / Windows SChannel `native-tls`), bundle `client_id` discovery & `ClientIdPool`, strict DataDome `403` guard, bounded 4-attempt `401` recovery, `SignedStreamCache`, playlist stub hydration.
+- `sc-storage` — Bundled SQLite (`rusqlite 0.44`, WAL, versioned migrations) + SHA-256 disk `ArtworkCache` with LRU eviction (default 150 MB).
+- `sc-login-helper` — Ephemeral WebView2 subprocess for Google/Apple/email sign-in and Option B `--action-url` user-controlled SoundCloud actions (`0 MB` residual RAM after close).
+- `sc-spike` — CLI verification harness for audio, auth, API, and storage checks.
+
+## Common Commands
+
+```powershell
+# Run tests and build release binaries
+cargo test --workspace
+cargo build --release --workspace
+
+# Unauthenticated client_id & __sc_version discovery
+.\target\release\sc-spike.exe status --discover
+
+# Interactive ephemeral WebView2 sign-in
+.\target\release\sc-spike.exe login
+
+# Phase-1 read-only smoke test (sc-api + sc-storage)
+.\target\release\sc-spike.exe phase1-smoke
+
+# Option B: visible user-controlled SoundCloud action window (seeded with session cookies)
+.\target\release\sc-spike.exe open-action https://soundcloud.com/you/likes
+
+# Dual-deck WASAPI crossfade from your liked tracks
+.\target\release\sc-spike.exe crossfade --from-likes --track-a-secs 10 --crossfade-secs 4 --track-b-secs 8
+```
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for locked-in design decisions and verified Phase-0 metrics.

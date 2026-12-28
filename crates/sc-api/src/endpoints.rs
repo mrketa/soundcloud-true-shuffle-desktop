@@ -1,0 +1,584 @@
+use std::collections::{HashMap, HashSet};
+
+use reqwest::Method;
+use sc_auth::CredentialStore;
+use sc_model::{
+    CollectionPage, Playlist, ResolvedResource, ResolvedStream, StreamEncryption,
+    StreamPreference, Track, UserProfile, classify_transcoding, codec_priority,
+    extract_secret_token, extract_system_playlist_urn, parse_signed_stream_expiry_ms,
+};
+use serde_json::Value;
+use url::Url;
+
+use crate::{ApiError, ScClient};
+
+const TRACKS_BATCH_SIZE: usize = 50;
+
+impl<S: CredentialStore> ScClient<S> {
+    pub async fn get_me(&mut self) -> Result<UserProfile, ApiError> {
+        let raw = self
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await?;
+        serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))
+    }
+
+    pub async fn fetch_likes_page(
+        &mut self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<CollectionPage<Track>, ApiError> {
+        let path_owned = format!("/users/{user_id}/track_likes");
+        let target = next_href.unwrap_or(&path_owned);
+        let query = if next_href.is_some() {
+            vec![]
+        } else {
+            vec![
+                ("limit", limit.clamp(1, 200).to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ]
+        };
+        let raw = self
+            .request_json(Method::GET, target, &query, self.session.is_logged_in(), true)
+            .await?;
+        parse_track_collection_page(&raw.body_text)
+    }
+
+    pub async fn fetch_all_likes(
+        &mut self,
+        user_id: u64,
+        max_pages: usize,
+    ) -> Result<Vec<Track>, ApiError> {
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next: Option<String> = None;
+        for _ in 0..max_pages.max(1) {
+            let page = self
+                .fetch_likes_page(user_id, next.as_deref(), 200)
+                .await?;
+            for track in page.items {
+                if seen.insert(track.id) {
+                    all.push(track);
+                }
+            }
+            match page.next_href {
+                Some(n) if !n.is_empty() => next = Some(n),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn fetch_user_playlists_page(
+        &mut self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<CollectionPage<Playlist>, ApiError> {
+        let path_owned = format!("/users/{user_id}/playlists_without_albums");
+        let target = next_href.unwrap_or(&path_owned);
+        let query = if next_href.is_some() {
+            vec![]
+        } else {
+            vec![
+                ("limit", limit.clamp(1, 200).to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ]
+        };
+        let raw = self
+            .request_json(Method::GET, target, &query, self.session.is_logged_in(), true)
+            .await?;
+        parse_playlist_collection_page(&raw.body_text)
+    }
+
+    pub async fn fetch_playlist_full(
+        &mut self,
+        playlist_id: u64,
+        secret_token: Option<&str>,
+    ) -> Result<Playlist, ApiError> {
+        let mut query = vec![("representation", "full".to_string())];
+        if let Some(tok) = secret_token.filter(|s| !s.trim().is_empty()) {
+            query.push(("secret_token", tok.trim().to_string()));
+        }
+        let raw = self
+            .request_json(
+                Method::GET,
+                &format!("/playlists/{playlist_id}"),
+                &query,
+                self.session.is_logged_in(),
+                true,
+            )
+            .await?;
+        let mut playlist: Playlist =
+            serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+        self.hydrate_playlist_stubs(&mut playlist).await?;
+        Ok(playlist)
+    }
+
+    pub async fn fetch_system_playlist(&mut self, urn_or_url: &str) -> Result<Playlist, ApiError> {
+        let urn = extract_system_playlist_urn(urn_or_url)
+            .ok_or_else(|| ApiError::InvalidUrl(format!("not a system playlist: {urn_or_url}")))?;
+        let raw = self
+            .request_json(
+                Method::GET,
+                &format!("/system-playlists/{urn}"),
+                &[("representation", "full".to_string())],
+                self.session.is_logged_in(),
+                true,
+            )
+            .await?;
+        let mut playlist: Playlist =
+            serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+        self.hydrate_playlist_stubs(&mut playlist).await?;
+        Ok(playlist)
+    }
+
+    pub async fn fetch_tracks_batch(&mut self, ids: &[u64]) -> Result<Vec<Track>, ApiError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in ids.chunks(TRACKS_BATCH_SIZE) {
+            let csv = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let raw = self
+                .request_json(
+                    Method::GET,
+                    "/tracks",
+                    &[("ids", csv)],
+                    self.session.is_logged_in(),
+                    false,
+                )
+                .await?;
+            let batch: Vec<Track> =
+                serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+            out.extend(batch);
+        }
+        Ok(out)
+    }
+
+    async fn hydrate_playlist_stubs(&mut self, playlist: &mut Playlist) -> Result<(), ApiError> {
+        let stub_ids: Vec<u64> = playlist
+            .tracks
+            .iter()
+            .filter(|t| t.is_stub() && t.id > 0)
+            .map(|t| t.id)
+            .collect();
+        if stub_ids.is_empty() {
+            return Ok(());
+        }
+        let hydrated = self.fetch_tracks_batch(&stub_ids).await.unwrap_or_default();
+        apply_hydrated_tracks(&mut playlist.tracks, hydrated);
+        Ok(())
+    }
+
+    pub async fn fetch_feed_page(
+        &mut self,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<CollectionPage<Track>, ApiError> {
+        let target = next_href.unwrap_or("/stream");
+        let query = if next_href.is_some() {
+            vec![]
+        } else {
+            vec![
+                ("limit", limit.clamp(1, 250).to_string()),
+                ("linked_partitioning", "1".to_string()),
+                ("promoted_playlist", "true".to_string()),
+            ]
+        };
+        let raw = self
+            .request_json(Method::GET, target, &query, true, true)
+            .await?;
+        parse_track_collection_page(&raw.body_text)
+    }
+
+    pub async fn fetch_user_tracks_page(
+        &mut self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<CollectionPage<Track>, ApiError> {
+        let path_owned = format!("/users/{user_id}/tracks");
+        let target = next_href.unwrap_or(&path_owned);
+        let query = if next_href.is_some() {
+            vec![]
+        } else {
+            vec![
+                ("representation", String::new()),
+                ("limit", limit.clamp(1, 200).to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ]
+        };
+        let raw = self
+            .request_json(Method::GET, target, &query, self.session.is_logged_in(), true)
+            .await?;
+        parse_track_collection_page(&raw.body_text)
+    }
+
+    pub async fn fetch_user_reposts_page(
+        &mut self,
+        user_id: u64,
+        next_href: Option<&str>,
+        limit: usize,
+    ) -> Result<CollectionPage<Track>, ApiError> {
+        let path_owned = format!("/stream/users/{user_id}/reposts");
+        let target = next_href.unwrap_or(&path_owned);
+        let query = if next_href.is_some() {
+            vec![]
+        } else {
+            vec![
+                ("limit", limit.clamp(1, 200).to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ]
+        };
+        let raw = self
+            .request_json(Method::GET, target, &query, self.session.is_logged_in(), true)
+            .await?;
+        parse_track_collection_page(&raw.body_text)
+    }
+
+    pub async fn search_tracks(
+        &mut self,
+        query: &str,
+        limit: usize,
+    ) -> Result<CollectionPage<Track>, ApiError> {
+        let raw = self
+            .request_json(
+                Method::GET,
+                "/search/tracks",
+                &[
+                    ("q", query.trim().to_string()),
+                    ("limit", limit.clamp(1, 200).to_string()),
+                    ("linked_partitioning", "1".to_string()),
+                ],
+                self.session.is_logged_in(),
+                false,
+            )
+            .await?;
+        parse_track_collection_page(&raw.body_text)
+    }
+
+    pub async fn search_playlists(
+        &mut self,
+        query: &str,
+        limit: usize,
+    ) -> Result<CollectionPage<Playlist>, ApiError> {
+        let raw = self
+            .request_json(
+                Method::GET,
+                "/search/playlists",
+                &[
+                    ("q", query.trim().to_string()),
+                    ("limit", limit.clamp(1, 200).to_string()),
+                    ("linked_partitioning", "1".to_string()),
+                ],
+                self.session.is_logged_in(),
+                false,
+            )
+            .await?;
+        parse_playlist_collection_page(&raw.body_text)
+    }
+
+    pub async fn fetch_related_tracks(
+        &mut self,
+        seed_id: u64,
+        limit: usize,
+    ) -> Result<Vec<Track>, ApiError> {
+        let raw = self
+            .request_json(
+                Method::GET,
+                &format!("/tracks/{seed_id}/related"),
+                &[("limit", limit.clamp(1, 50).to_string())],
+                self.session.is_logged_in(),
+                false,
+            )
+            .await?;
+        Ok(parse_track_collection_page(&raw.body_text)?.items)
+    }
+
+    pub async fn resolve_url(&mut self, raw_url: &str) -> Result<ResolvedResource, ApiError> {
+        let trimmed = raw_url.trim();
+        if let Some(urn) = extract_system_playlist_urn(trimmed) {
+            let pl = self.fetch_system_playlist(&urn).await?;
+            return Ok(ResolvedResource::SystemPlaylist(pl));
+        }
+
+        let secret = extract_secret_token(trimmed);
+        let raw = self
+            .request_json(
+                Method::GET,
+                "/resolve",
+                &[("url", trimmed.to_string())],
+                self.session.is_logged_in(),
+                false,
+            )
+            .await?;
+        let val: Value =
+            serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let kind = val.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        match kind {
+            "track" => {
+                let track: Track =
+                    serde_json::from_value(val).map_err(|e| ApiError::Parse(e.to_string()))?;
+                Ok(ResolvedResource::Track(track))
+            }
+            "playlist" => {
+                let mut pl: Playlist =
+                    serde_json::from_value(val).map_err(|e| ApiError::Parse(e.to_string()))?;
+                if pl.secret_token.is_none() {
+                    pl.secret_token = secret;
+                }
+                self.hydrate_playlist_stubs(&mut pl).await?;
+                Ok(ResolvedResource::Playlist(pl))
+            }
+            "system-playlist" => {
+                let mut pl: Playlist =
+                    serde_json::from_value(val).map_err(|e| ApiError::Parse(e.to_string()))?;
+                self.hydrate_playlist_stubs(&mut pl).await?;
+                Ok(ResolvedResource::SystemPlaylist(pl))
+            }
+            "user" => {
+                let user: UserProfile =
+                    serde_json::from_value(val).map_err(|e| ApiError::Parse(e.to_string()))?;
+                Ok(ResolvedResource::User(user))
+            }
+            other => Err(ApiError::Parse(format!("unsupported resolved kind: '{other}'"))),
+        }
+    }
+
+    pub async fn resolve_playable_streams(
+        &mut self,
+        track: &Track,
+        pref: StreamPreference,
+    ) -> Result<Vec<ResolvedStream>, ApiError> {
+        if let Some(cached) = self.stream_cache.get_fresh(track.id, pref) {
+            return Ok(cached);
+        }
+
+        let cid = self.ensure_client_id().await?;
+        let mut resolved = Vec::new();
+
+        for direct in [track.hls_aac_160_url.as_deref(), track.hls_aac_96_url.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if is_http_url(direct) {
+                resolved.push(ResolvedStream {
+                    url: direct.to_string(),
+                    encryption: StreamEncryption::HlsPlain,
+                    protocol: "hls".to_string(),
+                    mime_type: "audio/mp4".to_string(),
+                    preset: "direct_aac".to_string(),
+                    expires_at_ms: parse_signed_stream_expiry_ms(direct),
+                    priority: 0,
+                });
+            }
+        }
+
+        let transcodings = track
+            .media
+            .as_ref()
+            .map(|m| m.transcodings.as_slice())
+            .unwrap_or(&[]);
+
+        let mut candidates = Vec::new();
+        for t in transcodings {
+            if t.url.is_empty() {
+                continue;
+            }
+            let proto = t.format.as_ref().map(|f| f.protocol.as_str()).unwrap_or("");
+            let mime = t.format.as_ref().map(|f| f.mime_type.as_str()).unwrap_or("");
+            let enc = classify_transcoding(proto, &t.url);
+            if !enc.is_native_playable() {
+                continue;
+            }
+            if !preference_matches(pref, enc, mime, &t.preset, &t.url) {
+                continue;
+            }
+            let prio = codec_priority(mime, &t.preset, &t.quality, &t.url);
+            candidates.push((t, enc, prio));
+        }
+
+        candidates.sort_by_key(|(t, enc, prio)| {
+            let enc_rank = match (pref, *enc) {
+                (StreamPreference::EncryptedHls, StreamEncryption::HlsAes128) => 0,
+                (StreamPreference::Progressive, StreamEncryption::Progressive) => 0,
+                (_, StreamEncryption::HlsPlain) => 0,
+                (_, StreamEncryption::Progressive) => 1,
+                (_, StreamEncryption::HlsAes128) => 2,
+                _ => 3,
+            };
+            (u8::from(t.snipped), enc_rank, *prio)
+        });
+
+        for (t, enc, prio) in candidates {
+            let Ok(mut ep) = Url::parse(&t.url) else {
+                continue;
+            };
+            {
+                let mut pairs = ep.query_pairs_mut();
+                pairs.append_pair("client_id", &cid);
+                if !track.track_authorization.is_empty() {
+                    pairs.append_pair("track_authorization", &track.track_authorization);
+                }
+            }
+            let raw = match self
+                .request_json(
+                    Method::GET,
+                    ep.as_str(),
+                    &[],
+                    self.session.is_logged_in(),
+                    false,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(ApiError::ChallengeRequired {
+                    status,
+                    x_dd_b,
+                    challenge_url,
+                }) => {
+                    return Err(ApiError::ChallengeRequired {
+                        status,
+                        x_dd_b,
+                        challenge_url,
+                    });
+                }
+                Err(_) => continue,
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw.body_text) else {
+                continue;
+            };
+            if let Some(stream_url) = val.get("url").and_then(|u| u.as_str())
+                && is_http_url(stream_url)
+                && !resolved.iter().any(|r| r.url == stream_url)
+            {
+                resolved.push(ResolvedStream {
+                    url: stream_url.to_string(),
+                    encryption: enc,
+                    protocol: t.format.as_ref().map(|f| f.protocol.clone()).unwrap_or_default(),
+                    mime_type: t.format.as_ref().map(|f| f.mime_type.clone()).unwrap_or_default(),
+                    preset: t.preset.clone(),
+                    expires_at_ms: parse_signed_stream_expiry_ms(stream_url),
+                    priority: prio,
+                });
+            }
+        }
+
+        if !resolved.is_empty() {
+            self.stream_cache.insert(track.id, pref, resolved.clone());
+        }
+        Ok(resolved)
+    }
+}
+
+pub fn apply_hydrated_tracks(tracks: &mut [Track], hydrated: Vec<Track>) {
+    let map: HashMap<u64, Track> = hydrated.into_iter().map(|t| (t.id, t)).collect();
+    for slot in tracks.iter_mut() {
+        if slot.is_stub()
+            && let Some(full) = map.get(&slot.id)
+        {
+            *slot = full.clone();
+        }
+    }
+}
+
+fn parse_track_collection_page(body_text: &str) -> Result<CollectionPage<Track>, ApiError> {
+    let val: Value = serde_json::from_str(body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let next_href = val
+        .get("next_href")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let candidate = entry.get("track").unwrap_or(entry);
+            if candidate.get("kind").and_then(|k| k.as_str()) == Some("playlist") {
+                continue;
+            }
+            if let Ok(track) = serde_json::from_value::<Track>(candidate.clone())
+                && track.id > 0
+                && !track.title.is_empty()
+            {
+                items.push(track);
+            }
+        }
+    }
+    Ok(CollectionPage { items, next_href })
+}
+
+fn parse_playlist_collection_page(body_text: &str) -> Result<CollectionPage<Playlist>, ApiError> {
+    let val: Value = serde_json::from_str(body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let next_href = val
+        .get("next_href")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let candidate = entry.get("playlist").unwrap_or(entry);
+            if let Ok(pl) = serde_json::from_value::<Playlist>(candidate.clone())
+                && pl.id > 0
+            {
+                items.push(pl);
+            }
+        }
+    }
+    Ok(CollectionPage { items, next_href })
+}
+
+fn preference_matches(
+    pref: StreamPreference,
+    enc: StreamEncryption,
+    mime: &str,
+    preset: &str,
+    url: &str,
+) -> bool {
+    let hint = format!("{mime} {preset} {url}").to_ascii_lowercase();
+    match pref {
+        StreamPreference::Auto => true,
+        StreamPreference::Progressive => enc == StreamEncryption::Progressive,
+        StreamPreference::HlsAac => {
+            enc == StreamEncryption::HlsPlain
+                && (hint.contains("aac") || hint.contains("mp4a") || hint.contains("audio/mp4"))
+        }
+        StreamPreference::HlsMp3 => {
+            enc == StreamEncryption::HlsPlain
+                && !hint.contains("mpegurl")
+                && (hint.contains("mp3") || hint.contains("audio/mpeg"))
+        }
+        StreamPreference::EncryptedHls => enc == StreamEncryption::HlsAes128,
+    }
+}
+
+fn is_http_url(s: &str) -> bool {
+    Url::parse(s).is_ok_and(|u| u.scheme() == "https" || u.scheme() == "http")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrates_stubs_in_order_and_tolerates_missing_entries() {
+        let mut list = vec![
+            Track { id: 1, title: "Full 1".to_string(), ..Default::default() },
+            Track { id: 2, ..Default::default() }, // stub -> hydrated
+            Track { id: 3, ..Default::default() }, // stub -> missing private track
+        ];
+        let hydrated = vec![Track {
+            id: 2,
+            title: "Hydrated 2".to_string(),
+            ..Default::default()
+        }];
+        apply_hydrated_tracks(&mut list, hydrated);
+        assert_eq!(list[0].title, "Full 1");
+        assert_eq!(list[1].title, "Hydrated 2");
+        assert_eq!(list[2].id, 3);
+        assert!(list[2].is_stub());
+    }
+}
