@@ -1,4 +1,8 @@
+pub mod dj;
+
 use std::collections::{HashMap, HashSet};
+
+pub use dj::{CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm, parse_camelot_key};
 
 use rand::seq::SliceRandom;
 use sc_model::{DrmPolicy, QueueSnapshot, Track};

@@ -4,12 +4,18 @@ pub mod settings;
 pub mod track;
 pub mod user;
 
-pub use audio::{AutoLevelStats, CrossfadeCurve, DeckId, EqSettings};
+pub use audio::{
+    AutoLevelStats, CrossfadeCurve, CrossfadePreset, DeckId, DjArchetype, EqSettings,
+    SavedEqPreset, builtin_crossfade_presets, builtin_eq_presets,
+};
 pub use playlist::{
     CollectionPage, Playlist, PlaylistSharing, SourceKind, extract_secret_token,
     extract_system_playlist_urn,
 };
-pub use settings::{AppSettings, DrmPolicy, QueueSnapshot, ThemeMode, TrackPlayStats};
+pub use settings::{
+    AppSettings, DrmPolicy, ListeningSummary, QueueSnapshot, ThemeMode, TopTrackStat,
+    TrackPlayStats,
+};
 pub use track::{
     ResolvedStream, StreamEncryption, StreamPreference, Track, TrackMedia, TrackUser, Transcoding,
     TranscodingFormat, TranscodingSummary, classify_transcoding, codec_priority,

@@ -6,7 +6,7 @@ pub mod mpeg_ts;
 pub mod output;
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use reqwest::Client;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -62,6 +62,8 @@ pub struct AudioEngine {
     output: OutputSupervisor,
     cmd_tx: Arc<Mutex<Producer<MixerCommand>>>,
     garbage_rx: Consumer<Consumer<f32>>,
+    auto_level_tx: mpsc::Sender<AutoLevelStats>,
+    auto_level_rx: mpsc::Receiver<AutoLevelStats>,
     telemetry: Arc<MixerSharedTelemetry>,
     deck_a: Option<DecoderHandle>,
     deck_b: Option<DecoderHandle>,
@@ -78,6 +80,7 @@ impl AudioEngine {
     ) -> Result<Self, AudioError> {
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
         let telemetry = MixerSharedTelemetry::new();
 
         let mixer = DualDeckMixer::new(
@@ -96,11 +99,21 @@ impl AudioEngine {
             output,
             cmd_tx: Arc::new(Mutex::new(cmd_tx)),
             garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
             telemetry,
             deck_a: None,
             deck_b: None,
             standby_deck: None,
         })
+    }
+
+    pub fn drain_auto_level_reports(&self) -> Vec<AutoLevelStats> {
+        let mut out = Vec::new();
+        while let Ok(stats) = self.auto_level_rx.try_recv() {
+            out.push(stats);
+        }
+        out
     }
 
     pub fn device_name(&self) -> &str {
@@ -170,6 +183,7 @@ impl AudioEngine {
         let (prod, cons) = RingBuffer::<f32>::new(cap);
 
         let cmd_tx_seek = Arc::clone(&self.cmd_tx);
+        let al_tx = self.auto_level_tx.clone();
         let handle = spawn_decoder_worker(
             self.rt_handle.clone(),
             self.http.clone(),
@@ -186,7 +200,9 @@ impl AudioEngine {
                     });
                 }
             }),
-            None,
+            Some(Box::new(move |stats| {
+                let _ = al_tx.send(stats);
+            })),
         );
 
         self.replace_decoder(target_deck, handle);
@@ -213,6 +229,7 @@ impl AudioEngine {
         let (prod, cons) = RingBuffer::<f32>::new(cap);
 
         let cmd_tx_seek = Arc::clone(&self.cmd_tx);
+        let al_tx = self.auto_level_tx.clone();
         let handle = spawn_decoder_worker(
             self.rt_handle.clone(),
             self.http.clone(),
@@ -229,7 +246,9 @@ impl AudioEngine {
                     });
                 }
             }),
-            None,
+            Some(Box::new(move |stats| {
+                let _ = al_tx.send(stats);
+            })),
         );
 
         self.replace_decoder(target_deck, handle);

@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::futures::stream;
 use iced::widget::scrollable::Viewport;
@@ -12,14 +12,16 @@ use sc_audio::{AudioEngine, AudioSource};
 use sc_auth::KeyringCredentialStore;
 use sc_auth::helper::{InteractiveAuthLauncher, WindowsWebViewHelperLauncher};
 use sc_model::{
-    AppSettings, CrossfadeCurve, DrmPolicy, EqSettings, Playlist, ResolvedResource,
-    StreamPreference, ThemeMode, Track, UserProfile,
+    AppSettings, AutoLevelStats, CrossfadeCurve, CrossfadePreset, DjArchetype, DrmPolicy,
+    EqSettings, ListeningSummary, Playlist, ResolvedResource, SavedEqPreset, StreamPreference,
+    ThemeMode, TopTrackStat, Track, UserProfile, builtin_crossfade_presets, builtin_eq_presets,
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
 use sc_shuffle::{SourceId, TrueShuffleQueue};
 use sc_storage::AppStorage;
 
 use crate::artwork::{ArtworkMemoryCache, thumbnail_url};
+use crate::bezier_editor::{BezierEditor, handles_for_curve};
 use crate::theme::{
     self, ACCENT_SC_ORANGE, ACCENT_TRUE_SHUFFLE, BORDER_SUBTLE, COLOR_DANGER, COLOR_SUCCESS,
     COLOR_WARNING, TEXT_MUTED, TEXT_PRIMARY,
@@ -32,6 +34,9 @@ const TRACK_ROW_HEIGHT: f32 = 54.0;
 const QUEUE_ROW_HEIGHT: f32 = 46.0;
 const OVERSCAN_ROWS: usize = 6;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 620.0;
+const MAX_CUSTOM_PRESETS: usize = 20;
+const LIVE_SYNC_INTERVAL_SECS: u64 = 300;
+const EQ_BAND_LABELS: [&str; 5] = ["80 Hz", "250 Hz", "1 kHz", "4 kHz", "12 kHz"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveNav {
@@ -40,7 +45,16 @@ pub enum ActiveNav {
     Playlist(u64),
     Search,
     PasteUrl,
+    Studio,
+    Stats,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepTimerChoice {
+    Off,
+    Minutes(u64),
+    EndOfTrack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +130,51 @@ pub enum Message {
     ToggleCrossfade,
     CycleCrossfadeCurve,
     CycleEqPreset,
+
+    // Audio Studio (Phase 5)
+    CrossfadeDurationChanged(f32),
+    SelectCrossfadeCurve(CrossfadeCurve),
+    ToggleBezierLinked,
+    BezierHandleDragged {
+        handle_idx: usize,
+        x: f32,
+        y: f32,
+    },
+    CrossfadePresetNameChanged(String),
+    SaveCrossfadePreset,
+    DeleteCrossfadePreset(String),
+    ToggleEqEnabled,
+    EqBandChanged(usize, f32),
+    ApplyEqPreset(SavedEqPreset),
+    EqPresetNameChanged(String),
+    SaveEqPreset,
+    DeleteEqPreset(String),
+    ToggleAutoLevel,
+    SetSleepTimer(SleepTimerChoice),
+
+    // Silent True DJ & Live-Sync (Phase 5)
+    ToggleTrueDj,
+    SelectDjArchetype(DjArchetype),
+    OptimizeQueueDjNow,
+    DjExpandRelated,
+    DjExpandFinished(Result<Vec<Track>, String>),
+    ToggleLiveSync,
+    SyncQueueNow,
+    LiveSyncFinished {
+        source: SourceId,
+        result: Result<Vec<Track>, String>,
+    },
+
+    // Listening Stats (Phase 5)
+    RefreshStats,
+    PlayStatTrack {
+        track_id: u64,
+        play_next: bool,
+    },
+    StatTrackResolved {
+        track: Track,
+        play_next: bool,
+    },
 
     // Queue Panel
     ToggleQueuePanel,
@@ -274,16 +333,25 @@ pub struct App {
     muted: bool,
     last_persisted_secs: u64,
     last_smtc_push: Option<(Option<u64>, bool, u64)>,
-    eq_preset_idx: usize,
     artwork_cache: ArtworkMemoryCache,
+
+    // Phase 5 Power-Features
+    xfade_preset_name: String,
+    eq_preset_name: String,
+    sleep_timer_choice: SleepTimerChoice,
+    sleep_deadline: Option<Instant>,
+    last_live_sync: Instant,
+    live_sync_pending: usize,
+    dj_expand_in_flight: bool,
+    stats_summary: ListeningSummary,
+    stats_top_tracks: Vec<TopTrackStat>,
+    current_auto_level: Option<AutoLevelStats>,
+    last_dj_status: Option<String>,
 }
 
-const EQ_PRESETS: [(&str, bool, [f32; 5]); 4] = [
-    ("Flat", false, [0.0, 0.0, 0.0, 0.0, 0.0]),
-    ("Bass Boost", true, [5.5, 2.5, 0.0, 0.5, 1.0]),
-    ("Vocal", true, [-1.5, 0.5, 3.0, 3.5, 1.5]),
-    ("Late Night", true, [2.5, 1.0, -0.5, -1.5, -2.5]),
-];
+fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
+    Message::BezierHandleDragged { handle_idx, x, y }
+}
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
@@ -363,8 +431,18 @@ impl App {
             muted: false,
             last_persisted_secs: 0,
             last_smtc_push: None,
-            eq_preset_idx: 0,
             artwork_cache: ArtworkMemoryCache::default(),
+            xfade_preset_name: String::new(),
+            eq_preset_name: String::new(),
+            sleep_timer_choice: SleepTimerChoice::Off,
+            sleep_deadline: None,
+            last_live_sync: Instant::now(),
+            live_sync_pending: 0,
+            dj_expand_in_flight: false,
+            stats_summary: ListeningSummary::default(),
+            stats_top_tracks: Vec::new(),
+            current_auto_level: None,
+            last_dj_status: None,
         };
 
         let init_rt =
@@ -579,6 +657,14 @@ impl App {
                 self.main_scroll_y = 0.0;
                 if nav == ActiveNav::Settings {
                     self.refresh_storage_stats();
+                    return Task::none();
+                }
+                if nav == ActiveNav::Stats {
+                    self.refresh_listening_stats();
+                    return Task::none();
+                }
+                if nav == ActiveNav::Studio {
+                    self.refresh_current_auto_level();
                     return Task::none();
                 }
                 if let ActiveNav::Playlist(pid) = nav
@@ -803,6 +889,17 @@ impl App {
                 }
                 self.queue
                     .replace_source(source_id, label, tracks, start_id);
+                if self.settings.true_dj_enabled {
+                    let moved = self
+                        .queue
+                        .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                    if moved > 0 {
+                        self.last_dj_status = Some(format!(
+                            "Auto-optimized {moved} slots ({})",
+                            self.settings.dj_archetype.label()
+                        ));
+                    }
+                }
                 self.persist_queue();
                 if let Some(track) = self.queue.current_track().cloned() {
                     return self.start_playing_track(track);
@@ -815,6 +912,11 @@ impl App {
                     return Task::none();
                 }
                 let added = self.queue.merge_source(source_id, label.clone(), tracks);
+                if self.settings.true_dj_enabled {
+                    let _ = self
+                        .queue
+                        .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                }
                 self.status_line = format!("Merged '{label}' (+{added} tracks)");
                 self.persist_queue();
                 self.maybe_preload_standby()
@@ -901,10 +1003,13 @@ impl App {
                     if generation != self.playback_generation {
                         return Task::none();
                     }
+                    let al_stats = self.load_auto_level_for(track.id);
                     if let Some(engine) = self.engine.as_mut() {
-                        if let Err(err) =
-                            engine.preload_standby(track.id, AudioSource::Resolved(stream), None)
-                        {
+                        if let Err(err) = engine.preload_standby(
+                            track.id,
+                            AudioSource::Resolved(stream),
+                            al_stats.as_ref(),
+                        ) {
                             self.status_line = format!("Standby error: {err}");
                         } else {
                             self.standby_track_id = Some(track.id);
@@ -916,10 +1021,14 @@ impl App {
                 if generation != self.playback_generation {
                     return Task::none();
                 }
+                let al_stats = self.load_auto_level_for(track.id);
+                self.current_auto_level = al_stats;
                 if let Some(engine) = self.engine.as_mut() {
-                    if let Err(err) =
-                        engine.load_active(track.id, AudioSource::Resolved(stream), None)
-                    {
+                    if let Err(err) = engine.load_active(
+                        track.id,
+                        AudioSource::Resolved(stream),
+                        al_stats.as_ref(),
+                    ) {
                         self.status_line = format!("Playback error: {err}");
                     } else {
                         self.status_line =
@@ -973,18 +1082,414 @@ impl App {
                 Task::none()
             }
             Message::CycleEqPreset => {
-                self.eq_preset_idx = (self.eq_preset_idx + 1) % EQ_PRESETS.len();
-                let (name, enabled, bands) = EQ_PRESETS[self.eq_preset_idx];
+                let presets = builtin_eq_presets();
+                let cur_idx = presets
+                    .iter()
+                    .position(|p| p.name == self.settings.eq.preset_name)
+                    .unwrap_or(0);
+                let next = &presets[(cur_idx + 1) % presets.len()];
                 self.settings.eq = EqSettings {
-                    enabled,
-                    bands_db: bands,
-                    preset_name: name.to_string(),
+                    enabled: next.name != "Flat",
+                    bands_db: next.bands_db,
+                    preset_name: next.name.clone(),
                 };
                 if let Some(engine) = &self.engine {
                     let _ = engine.set_eq(&self.settings.eq);
                 }
                 self.persist_settings();
                 Task::none()
+            }
+            Message::CrossfadeDurationChanged(secs) => {
+                self.settings.crossfade_duration_secs = secs.clamp(1.0, 15.0);
+                self.persist_settings();
+                Task::none()
+            }
+            Message::SelectCrossfadeCurve(curve) => {
+                self.settings.crossfade_curve = curve;
+                self.persist_settings();
+                Task::none()
+            }
+            Message::ToggleBezierLinked => {
+                let mut h = handles_for_curve(&self.settings.crossfade_curve);
+                h.linked = !h.linked;
+                self.settings.crossfade_curve = CrossfadeCurve::CustomBezier {
+                    linked: h.linked,
+                    out_p1: h.out_p1,
+                    out_p2: h.out_p2,
+                    in_p1: h.in_p1,
+                    in_p2: h.in_p2,
+                };
+                self.persist_settings();
+                Task::none()
+            }
+            Message::BezierHandleDragged { handle_idx, x, y } => {
+                let mut h = handles_for_curve(&self.settings.crossfade_curve);
+                let pt = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                match handle_idx {
+                    0 => {
+                        h.in_p1 = pt;
+                        if h.linked {
+                            h.out_p1 = pt;
+                        }
+                    }
+                    1 => {
+                        h.in_p2 = pt;
+                        if h.linked {
+                            h.out_p2 = pt;
+                        }
+                    }
+                    2 => h.out_p1 = pt,
+                    3 => h.out_p2 = pt,
+                    _ => {}
+                }
+                self.settings.crossfade_curve = CrossfadeCurve::CustomBezier {
+                    linked: h.linked,
+                    out_p1: h.out_p1,
+                    out_p2: h.out_p2,
+                    in_p1: h.in_p1,
+                    in_p2: h.in_p2,
+                };
+                self.persist_settings();
+                Task::none()
+            }
+            Message::CrossfadePresetNameChanged(val) => {
+                self.xfade_preset_name = val;
+                Task::none()
+            }
+            Message::SaveCrossfadePreset => {
+                let name = self.xfade_preset_name.trim().to_string();
+                if name.is_empty() {
+                    self.status_line = "Enter a crossfade preset name first".to_string();
+                    return Task::none();
+                }
+                if let Some(existing) = self
+                    .settings
+                    .custom_crossfade_presets
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                {
+                    existing.curve = self.settings.crossfade_curve.clone();
+                } else if self.settings.custom_crossfade_presets.len() >= MAX_CUSTOM_PRESETS {
+                    self.status_line =
+                        format!("Crossfade preset limit reached ({MAX_CUSTOM_PRESETS} max)");
+                    return Task::none();
+                } else {
+                    self.settings.custom_crossfade_presets.push(CrossfadePreset {
+                        name: name.clone(),
+                        curve: self.settings.crossfade_curve.clone(),
+                    });
+                }
+                self.xfade_preset_name.clear();
+                self.status_line = format!("Saved crossfade preset '{name}'");
+                self.persist_settings();
+                Task::none()
+            }
+            Message::DeleteCrossfadePreset(name) => {
+                self.settings
+                    .custom_crossfade_presets
+                    .retain(|p| p.name != name);
+                self.status_line = format!("Deleted crossfade preset '{name}'");
+                self.persist_settings();
+                Task::none()
+            }
+            Message::ToggleEqEnabled => {
+                self.settings.eq.enabled = !self.settings.eq.enabled;
+                if let Some(engine) = &self.engine {
+                    let _ = engine.set_eq(&self.settings.eq);
+                }
+                self.persist_settings();
+                Task::none()
+            }
+            Message::EqBandChanged(band_idx, db) => {
+                if band_idx < 5 {
+                    self.settings.eq.bands_db[band_idx] = db.clamp(-12.0, 12.0);
+                    self.settings.eq.enabled = true;
+                    self.settings.eq.preset_name = "Custom".to_string();
+                    if let Some(engine) = &self.engine {
+                        let _ = engine.set_eq(&self.settings.eq);
+                    }
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+            Message::ApplyEqPreset(preset) => {
+                self.settings.eq = EqSettings {
+                    enabled: preset.name != "Flat",
+                    bands_db: preset.bands_db,
+                    preset_name: preset.name.clone(),
+                };
+                if let Some(engine) = &self.engine {
+                    let _ = engine.set_eq(&self.settings.eq);
+                }
+                self.status_line = format!("EQ preset: {}", preset.name);
+                self.persist_settings();
+                Task::none()
+            }
+            Message::EqPresetNameChanged(val) => {
+                self.eq_preset_name = val;
+                Task::none()
+            }
+            Message::SaveEqPreset => {
+                let name = self.eq_preset_name.trim().to_string();
+                if name.is_empty() {
+                    self.status_line = "Enter an EQ preset name first".to_string();
+                    return Task::none();
+                }
+                if let Some(existing) = self
+                    .settings
+                    .custom_eq_presets
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&name))
+                {
+                    existing.bands_db = self.settings.eq.bands_db;
+                } else if self.settings.custom_eq_presets.len() >= MAX_CUSTOM_PRESETS {
+                    self.status_line =
+                        format!("EQ preset limit reached ({MAX_CUSTOM_PRESETS} max)");
+                    return Task::none();
+                } else {
+                    self.settings.custom_eq_presets.push(SavedEqPreset {
+                        name: name.clone(),
+                        bands_db: self.settings.eq.bands_db,
+                    });
+                }
+                self.settings.eq.preset_name = name.clone();
+                self.eq_preset_name.clear();
+                self.status_line = format!("Saved EQ preset '{name}'");
+                self.persist_settings();
+                Task::none()
+            }
+            Message::DeleteEqPreset(name) => {
+                self.settings.custom_eq_presets.retain(|p| p.name != name);
+                self.status_line = format!("Deleted EQ preset '{name}'");
+                self.persist_settings();
+                Task::none()
+            }
+            Message::ToggleAutoLevel => {
+                self.settings.auto_level_enabled = !self.settings.auto_level_enabled;
+                self.status_line = if self.settings.auto_level_enabled {
+                    "Auto-Level enabled (applies to next/preloaded tracks)".to_string()
+                } else {
+                    "Auto-Level disabled".to_string()
+                };
+                self.persist_settings();
+                Task::none()
+            }
+            Message::SetSleepTimer(choice) => {
+                self.sleep_timer_choice = choice;
+                self.sleep_deadline = match choice {
+                    SleepTimerChoice::Off | SleepTimerChoice::EndOfTrack => None,
+                    SleepTimerChoice::Minutes(mins) => {
+                        Some(Instant::now() + Duration::from_secs(mins * 60))
+                    }
+                };
+                self.status_line = match choice {
+                    SleepTimerChoice::Off => "Sleep timer off".to_string(),
+                    SleepTimerChoice::Minutes(m) => format!("Sleep timer set for {m}m"),
+                    SleepTimerChoice::EndOfTrack => {
+                        "Sleep timer: pause at end of track".to_string()
+                    }
+                };
+                Task::none()
+            }
+            Message::ToggleTrueDj => {
+                self.settings.true_dj_enabled = !self.settings.true_dj_enabled;
+                self.persist_settings();
+                if self.settings.true_dj_enabled {
+                    let moved = self
+                        .queue
+                        .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                    self.standby_track_id = None;
+                    let msg = format!(
+                        "True DJ ON ({}, reordered {moved} slots)",
+                        self.settings.dj_archetype.label()
+                    );
+                    self.last_dj_status = Some(msg.clone());
+                    self.status_line = msg;
+                    self.persist_queue();
+                    return self.maybe_preload_standby();
+                }
+                self.last_dj_status = Some("True DJ OFF".to_string());
+                self.status_line = "Silent True DJ disabled".to_string();
+                Task::none()
+            }
+            Message::SelectDjArchetype(arch) => {
+                self.settings.dj_archetype = arch;
+                self.persist_settings();
+                if self.settings.true_dj_enabled {
+                    let moved = self.queue.optimize_upcoming_for_dj(arch);
+                    self.standby_track_id = None;
+                    let msg = format!("DJ Archetype: {} (reordered {moved})", arch.label());
+                    self.last_dj_status = Some(msg.clone());
+                    self.status_line = msg;
+                    self.persist_queue();
+                    return self.maybe_preload_standby();
+                }
+                self.last_dj_status = Some(format!("Selected DJ archetype: {}", arch.label()));
+                Task::none()
+            }
+            Message::OptimizeQueueDjNow => {
+                let moved = self
+                    .queue
+                    .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                self.standby_track_id = None;
+                let msg = format!(
+                    "Optimized queue ({}, moved {moved} slots)",
+                    self.settings.dj_archetype.label()
+                );
+                self.last_dj_status = Some(msg.clone());
+                self.status_line = msg;
+                self.persist_queue();
+                self.maybe_preload_standby()
+            }
+            Message::DjExpandRelated => {
+                if self.dj_expand_in_flight {
+                    return Task::none();
+                }
+                let seed_id = self
+                    .current_track
+                    .as_ref()
+                    .or_else(|| self.queue.track_at(0))
+                    .map(|t| t.id);
+                let Some(seed) = seed_id else {
+                    self.status_line = "Play or queue a track first to expand with related".to_string();
+                    return Task::none();
+                };
+                self.dj_expand_in_flight = true;
+                self.status_line = "Fetching related tracks for DJ Expand...".to_string();
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .fetch_related_tracks(seed, 15)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DjExpandFinished,
+                )
+            }
+            Message::DjExpandFinished(res) => {
+                self.dj_expand_in_flight = false;
+                match res {
+                    Ok(tracks) => {
+                        let added = self.queue.merge_source(
+                            SourceId::Search("DJ Related".to_string()),
+                            "DJ Related".to_string(),
+                            tracks,
+                        );
+                        let moved = if self.settings.true_dj_enabled {
+                            self.queue
+                                .optimize_upcoming_for_dj(self.settings.dj_archetype)
+                        } else {
+                            0
+                        };
+                        let msg = if moved > 0 {
+                            format!("DJ Expand: +{added} tracks, optimized {moved} slots")
+                        } else {
+                            format!("DJ Expand: +{added} related tracks")
+                        };
+                        self.last_dj_status = Some(msg.clone());
+                        self.status_line = msg;
+                        self.persist_queue();
+                        return self.maybe_preload_standby();
+                    }
+                    Err(err) => {
+                        self.last_dj_status = Some(format!("DJ Expand error: {err}"));
+                        self.status_line = format!("DJ Expand error: {err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleLiveSync => {
+                self.settings.live_sync_enabled = !self.settings.live_sync_enabled;
+                self.persist_settings();
+                self.status_line = if self.settings.live_sync_enabled {
+                    "Background Live-Sync enabled (every 5 min)".to_string()
+                } else {
+                    "Background Live-Sync disabled".to_string()
+                };
+                Task::none()
+            }
+            Message::SyncQueueNow => self.trigger_live_sync(true),
+            Message::LiveSyncFinished { source, result } => {
+                self.live_sync_pending = self.live_sync_pending.saturating_sub(1);
+                match result {
+                    Ok(tracks) => {
+                        let diff = self.queue.sync_source(&source, tracks);
+                        if self.settings.true_dj_enabled && (diff.added > 0 || diff.removed > 0) {
+                            let _ = self
+                                .queue
+                                .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                        }
+                        if diff.added > 0 || diff.removed > 0 || diff.updated > 0 {
+                            self.standby_track_id = None;
+                            self.persist_queue();
+                        }
+                        self.status_line = format!(
+                            "Synced {}: +{} -{} ~{}",
+                            source.label(),
+                            diff.added,
+                            diff.removed,
+                            diff.updated
+                        );
+                        return self.maybe_preload_standby();
+                    }
+                    Err(err) => {
+                        self.status_line = format!("Sync {} error: {err}", source.label());
+                    }
+                }
+                Task::none()
+            }
+            Message::RefreshStats => {
+                self.refresh_listening_stats();
+                Task::none()
+            }
+            Message::PlayStatTrack {
+                track_id,
+                play_next,
+            } => {
+                if let Some(track) = self.find_known_track(track_id) {
+                    if play_next {
+                        return self.update(Message::PlayNextTrack(track));
+                    }
+                    let _ = self.queue.play_next(track.clone());
+                    if let Some(next) = self.queue.advance_next(self.settings.drm_policy).cloned() {
+                        self.persist_queue();
+                        return self.start_playing_track(next);
+                    }
+                    return self.start_playing_track(track);
+                }
+                self.status_line = format!("Loading track #{track_id}...");
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        let mut batch = client
+                            .fetch_tracks_batch(&[track_id])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        batch
+                            .pop()
+                            .ok_or_else(|| format!("Track #{track_id} unavailable"))
+                    },
+                    move |res| match res {
+                        Ok(track) => Message::StatTrackResolved { track, play_next },
+                        Err(err) => Message::ApiError(err),
+                    },
+                )
+            }
+            Message::StatTrackResolved { track, play_next } => {
+                if play_next {
+                    self.update(Message::PlayNextTrack(track))
+                } else {
+                    let _ = self.queue.play_next(track.clone());
+                    if let Some(next) = self.queue.advance_next(self.settings.drm_policy).cloned() {
+                        self.persist_queue();
+                        self.start_playing_track(next)
+                    } else {
+                        self.start_playing_track(track)
+                    }
+                }
             }
             Message::ToggleQueuePanel => {
                 self.show_queue = !self.show_queue;
@@ -1292,12 +1797,43 @@ impl App {
     }
 
     fn handle_tick(&mut self) -> Task<Message> {
-        let Some(tel) = self.engine.as_mut().map(|engine| {
+        let Some((tel, al_reports)) = self.engine.as_mut().map(|engine| {
             engine.reap_retired_consumers();
-            engine.telemetry()
+            (engine.telemetry(), engine.drain_auto_level_reports())
         }) else {
             return Task::none();
         };
+
+        if !al_reports.is_empty()
+            && let Some(storage) = &self.storage
+            && let Ok(st) = storage.lock()
+        {
+            for report in al_reports {
+                let _ = st.db.save_auto_level(&report);
+                if self
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == report.track_id)
+                {
+                    self.current_auto_level = Some(report);
+                }
+            }
+        }
+
+        // Sleep timer (wall-clock deadline check)
+        if let Some(deadline) = self.sleep_deadline
+            && Instant::now() >= deadline
+        {
+            self.sleep_timer_choice = SleepTimerChoice::Off;
+            self.sleep_deadline = None;
+            if let Some(engine) = &self.engine {
+                let _ = engine.pause();
+            }
+            self.status_line = "Sleep timer paused playback".to_string();
+            self.push_platform_now_playing(true);
+            return Task::none();
+        }
+
         let pos_secs = self.current_position_secs(tel.active_position_secs);
         self.push_platform_now_playing(false);
 
@@ -1308,22 +1844,51 @@ impl App {
                 if let (Some(track), Some(storage)) = (&self.current_track, &self.storage)
                     && let Ok(st) = storage.lock()
                 {
-                    let _ = st.db.record_track_play(track.id, 15_000, now_unix());
+                    let now = now_unix();
+                    let _ = st.db.record_track_play(track.id, 15_000, now);
+                    let _ = st
+                        .db
+                        .upsert_track_meta(track.id, &track.title, track.artist_name(), now);
+                }
+                if self.active_nav == ActiveNav::Stats {
+                    self.refresh_listening_stats();
                 }
             }
         }
 
+        // Background Live-Sync (300 s cadence)
+        let sync_task = if self.settings.live_sync_enabled
+            && self.live_sync_pending == 0
+            && self.me.is_some()
+            && self.last_live_sync.elapsed() >= Duration::from_secs(LIVE_SYNC_INTERVAL_SECS)
+        {
+            self.trigger_live_sync(false)
+        } else {
+            Task::none()
+        };
+
         if !tel.playing || tel.crossfade_active {
-            return Task::none();
+            return sync_task;
         }
         let Some(track) = self.current_track.clone() else {
-            return Task::none();
+            return sync_task;
         };
         let dur_secs = track.duration as f64 / 1000.0;
         if dur_secs <= 0.0 {
-            return Task::none();
+            return sync_task;
         }
         let remaining = dur_secs - pos_secs;
+
+        if self.sleep_timer_choice == SleepTimerChoice::EndOfTrack && remaining <= 0.25 {
+            self.sleep_timer_choice = SleepTimerChoice::Off;
+            self.sleep_deadline = None;
+            if let Some(engine) = &self.engine {
+                let _ = engine.pause();
+            }
+            self.status_line = "Sleep timer ended after track".to_string();
+            self.push_platform_now_playing(true);
+            return sync_task;
+        }
 
         if self.settings.crossfade_enabled
             && remaining <= self.settings.crossfade_duration_secs as f64
@@ -1343,7 +1908,7 @@ impl App {
                     .engine
                     .as_ref()
                     .map_or(0.0, |e| e.telemetry().active_position_secs);
-                return self.on_track_became_active(next, new_pos);
+                return Task::batch([sync_task, self.on_track_became_active(next, new_pos)]);
             }
         } else if remaining <= 0.05
             && let Some(next) = self.queue.advance_next(self.settings.drm_policy).cloned()
@@ -1354,15 +1919,122 @@ impl App {
             {
                 let _ = engine.preempt_to_standby();
                 let new_pos = engine.telemetry().active_position_secs;
-                return self.on_track_became_active(next, new_pos);
+                return Task::batch([sync_task, self.on_track_became_active(next, new_pos)]);
             }
-            return self.start_playing_track(next);
+            return Task::batch([sync_task, self.start_playing_track(next)]);
         }
 
         if self.standby_track_id.is_none() && !self.standby_loading {
-            return self.maybe_preload_standby();
+            return Task::batch([sync_task, self.maybe_preload_standby()]);
         }
-        Task::none()
+        sync_task
+    }
+
+    fn load_auto_level_for(&self, track_id: u64) -> Option<AutoLevelStats> {
+        if !self.settings.auto_level_enabled {
+            return None;
+        }
+        self.storage
+            .as_ref()
+            .and_then(|st| st.lock().ok()?.db.load_auto_level(track_id).ok()?)
+    }
+
+    fn refresh_current_auto_level(&mut self) {
+        self.current_auto_level = self.current_track.as_ref().and_then(|t| {
+            self.storage
+                .as_ref()
+                .and_then(|st| st.lock().ok()?.db.load_auto_level(t.id).ok()?)
+        });
+    }
+
+    fn refresh_listening_stats(&mut self) {
+        if let Some(storage) = &self.storage
+            && let Ok(st) = storage.lock()
+        {
+            self.stats_summary = st.db.total_listening_summary().unwrap_or_default();
+            self.stats_top_tracks = st.db.top_played_tracks_with_meta(25).unwrap_or_default();
+        }
+    }
+
+    fn find_known_track(&self, track_id: u64) -> Option<Track> {
+        if let Some(t) = self.queue.track_by_id(track_id) {
+            return Some(t.clone());
+        }
+        if let Some(t) = self.likes.iter().find(|t| t.id == track_id) {
+            return Some(t.clone());
+        }
+        if let Some(t) = self.feed.iter().find(|t| t.id == track_id) {
+            return Some(t.clone());
+        }
+        for pl in self.loaded_playlists.values() {
+            if let Some(t) = pl.tracks.iter().find(|t| t.id == track_id) {
+                return Some(t.clone());
+            }
+        }
+        self.search_results
+            .iter()
+            .chain(self.resolved_tracks.iter())
+            .find(|t| t.id == track_id)
+            .cloned()
+    }
+
+    fn trigger_live_sync(&mut self, manual: bool) -> Task<Message> {
+        let Some(me_id) = self.me.as_ref().map(|u| u.id) else {
+            if manual {
+                self.status_line = "Sign in to sync SoundCloud sources".to_string();
+            }
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        for (src, _) in self.queue.active_sources() {
+            let task = match src {
+                SourceId::Likes => Some(sync_source_task(SourceId::Likes, me_id, None)),
+                SourceId::Feed => Some(sync_source_task(SourceId::Feed, me_id, None)),
+                SourceId::Playlist(pid) => {
+                    let secret = self
+                        .playlists
+                        .iter()
+                        .find(|p| p.id == *pid)
+                        .and_then(|p| p.secret_token.clone())
+                        .or_else(|| {
+                            self.loaded_playlists
+                                .get(pid)
+                                .and_then(|p| p.secret_token.clone())
+                        });
+                    Some(sync_source_task(SourceId::Playlist(*pid), me_id, secret))
+                }
+                _ => None,
+            };
+            if let Some(t) = task {
+                tasks.push(t);
+            }
+        }
+        self.last_live_sync = Instant::now();
+        if tasks.is_empty() {
+            if manual {
+                self.status_line = "No syncable active sources (Likes, Playlists, or Feed)".to_string();
+            }
+            return Task::none();
+        }
+        self.live_sync_pending += tasks.len();
+        if manual {
+            self.status_line = format!("Syncing {} source(s)...", tasks.len());
+        }
+        Task::batch(tasks)
+    }
+
+    fn sleep_badge_text(&self) -> Option<String> {
+        match self.sleep_timer_choice {
+            SleepTimerChoice::Off => None,
+            SleepTimerChoice::EndOfTrack => Some("Sleep EoT".to_string()),
+            SleepTimerChoice::Minutes(_) => {
+                let rem = self
+                    .sleep_deadline
+                    .map(|d| d.saturating_duration_since(Instant::now()).as_secs())
+                    .unwrap_or(0);
+                Some(format!("Sleep {}:{:02}", rem / 60, rem % 60))
+            }
+        }
     }
 
     fn current_position_secs(&self, engine_pos: f64) -> f64 {
@@ -1380,6 +2052,14 @@ impl App {
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
+        self.refresh_current_auto_level();
+        if let Some(storage) = &self.storage
+            && let Ok(st) = storage.lock()
+        {
+            let _ = st
+                .db
+                .upsert_track_meta(track.id, &track.title, track.artist_name(), now_unix());
+        }
         self.status_line = format!("Loading: {} — {}", track.artist_name(), track.title);
         self.push_platform_now_playing(true);
 
@@ -1400,6 +2080,14 @@ impl App {
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = engine_pos;
         self.last_persisted_secs = 0;
+        self.refresh_current_auto_level();
+        if let Some(storage) = &self.storage
+            && let Ok(st) = storage.lock()
+        {
+            let _ = st
+                .db
+                .upsert_track_meta(track.id, &track.title, track.artist_name(), now_unix());
+        }
         self.status_line = format!("Playing: {} — {}", track.artist_name(), track.title);
         self.push_platform_now_playing(true);
 
@@ -1432,7 +2120,7 @@ impl App {
     fn current_source_snapshot(&self) -> (SourceId, String, Vec<Track>) {
         match &self.active_nav {
             ActiveNav::Feed => (SourceId::Feed, "Feed".to_string(), self.feed.clone()),
-            ActiveNav::Likes | ActiveNav::Settings => {
+            ActiveNav::Likes | ActiveNav::Studio | ActiveNav::Stats | ActiveNav::Settings => {
                 (SourceId::Likes, "Likes".to_string(), self.likes.clone())
             }
             ActiveNav::Playlist(pid) => {
@@ -1466,7 +2154,9 @@ impl App {
     fn current_source_tracks(&self) -> &[Track] {
         match &self.active_nav {
             ActiveNav::Feed => &self.feed,
-            ActiveNav::Likes | ActiveNav::Settings => &self.likes,
+            ActiveNav::Likes | ActiveNav::Studio | ActiveNav::Stats | ActiveNav::Settings => {
+                &self.likes
+            }
             ActiveNav::Playlist(pid) => self
                 .loaded_playlists
                 .get(pid)
@@ -1480,7 +2170,9 @@ impl App {
     fn current_source_action_url(&self) -> String {
         match &self.active_nav {
             ActiveNav::Feed => "https://soundcloud.com/feed".to_string(),
-            ActiveNav::Likes | ActiveNav::Settings => "https://soundcloud.com/you/likes".to_string(),
+            ActiveNav::Likes | ActiveNav::Studio | ActiveNav::Stats | ActiveNav::Settings => {
+                "https://soundcloud.com/you/likes".to_string()
+            }
             ActiveNav::Playlist(pid) => self
                 .loaded_playlists
                 .get(pid)
@@ -1554,10 +2246,11 @@ impl App {
         if Some(window_id) == self.mini_window {
             return self.view_mini_player();
         }
-        let main_area = if self.active_nav == ActiveNav::Settings {
-            self.view_settings()
-        } else {
-            self.view_main()
+        let main_area = match self.active_nav {
+            ActiveNav::Studio => self.view_studio(),
+            ActiveNav::Stats => self.view_stats(),
+            ActiveNav::Settings => self.view_settings(),
+            _ => self.view_main(),
         };
         let body = row![self.view_sidebar(), main_area];
         let body = if self.show_queue {
@@ -1782,6 +2475,12 @@ impl App {
                 Message::ToggleDiscordRpc,
             ),
             toggle_row(
+                "Background Live-Sync (5 min)",
+                "Automatically syncs active Likes, Playlists & Feed sources into the running queue.",
+                self.settings.live_sync_enabled,
+                Message::ToggleLiveSync,
+            ),
+            toggle_row(
                 "Skip DRM / Go+ Tracks in Shuffle",
                 if self.settings.drm_policy == DrmPolicy::SkipInShuffle {
                     "Currently skipping DRM-only tracks automatically."
@@ -1926,6 +2625,8 @@ impl App {
                 nav_btn("Likes", ActiveNav::Likes),
                 nav_btn("Search", ActiveNav::Search),
                 nav_btn("Paste URL", ActiveNav::PasteUrl),
+                nav_btn("Audio Studio", ActiveNav::Studio),
+                nav_btn("Stats", ActiveNav::Stats),
                 nav_btn("Settings", ActiveNav::Settings),
             ]
             .spacing(3),
@@ -1963,10 +2664,499 @@ impl App {
             .into()
     }
 
+    fn view_studio(&self) -> Element<'_, Message> {
+        let accent = theme::accent_color(self.settings.theme);
+        let xfade_on = self.settings.crossfade_enabled;
+        let handles = handles_for_curve(&self.settings.crossfade_curve);
+        let linked = handles.linked;
+
+        let mut xfade_builtins = row![].spacing(5);
+        for preset in builtin_crossfade_presets() {
+            let active = self.settings.crossfade_curve == preset.curve;
+            xfade_builtins = xfade_builtins.push(
+                button(text(preset.name).size(10))
+                    .on_press(Message::SelectCrossfadeCurve(preset.curve))
+                    .style(move |t, s| theme::btn_ghost(t, active, s))
+                    .padding([4, 8]),
+            );
+        }
+
+        let mut xfade_customs = row![].spacing(5);
+        for preset in &self.settings.custom_crossfade_presets {
+            let active = self.settings.crossfade_curve == preset.curve;
+            let del_name = preset.name.clone();
+            let curve_clone = preset.curve.clone();
+            xfade_customs = xfade_customs.push(
+                row![
+                    button(text(&preset.name).size(10))
+                        .on_press(Message::SelectCrossfadeCurve(curve_clone))
+                        .style(move |t, s| theme::btn_ghost(t, active, s))
+                        .padding([4, 8]),
+                    button(text("×").size(10))
+                        .on_press(Message::DeleteCrossfadePreset(del_name))
+                        .style(theme::btn_subtle)
+                        .padding([4, 6]),
+                ]
+                .spacing(2),
+            );
+        }
+
+        let bezier_plot = canvas(BezierEditor {
+            curve: &self.settings.crossfade_curve,
+            accent,
+            on_drag: bezier_drag_msg,
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(180.0));
+
+        let xfade_card = container(
+            column![
+                row![
+                    text("Crossfade & Bézier Curve Editor").size(15).color(TEXT_PRIMARY),
+                    Space::new().width(Length::Fill),
+                    button(text(if linked { "Linked" } else { "Split" }).size(10))
+                        .on_press(Message::ToggleBezierLinked)
+                        .style(move |t, s| theme::btn_ghost(t, !linked, s))
+                        .padding([5, 10]),
+                    button(text(if xfade_on { "ON" } else { "OFF" }).size(10))
+                        .on_press(Message::ToggleCrossfade)
+                        .style(move |t, s| {
+                            if xfade_on {
+                                theme::btn_accent(t, s)
+                            } else {
+                                theme::btn_subtle(t, s)
+                            }
+                        })
+                        .padding([5, 12]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!("Duration: {:.1} s", self.settings.crossfade_duration_secs))
+                        .size(12)
+                        .color(TEXT_MUTED)
+                        .width(Length::Fixed(110.0)),
+                    slider(
+                        1.0_f32..=15.0_f32,
+                        self.settings.crossfade_duration_secs,
+                        Message::CrossfadeDurationChanged,
+                    )
+                    .step(0.5_f32)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                bezier_plot,
+                scrollable(xfade_builtins).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                )),
+                row![
+                    text_input("Custom curve name...", &self.xfade_preset_name)
+                        .on_input(Message::CrossfadePresetNameChanged)
+                        .on_submit(Message::SaveCrossfadePreset)
+                        .style(theme::input_dark)
+                        .padding([5, 8])
+                        .width(Length::Fixed(220.0)),
+                    button(text(format!(
+                        "Save ({}/{MAX_CUSTOM_PRESETS})",
+                        self.settings.custom_crossfade_presets.len()
+                    ))
+                    .size(10))
+                    .on_press(Message::SaveCrossfadePreset)
+                    .style(theme::btn_subtle)
+                    .padding([5, 10]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                scrollable(xfade_customs).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                )),
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_surface);
+
+        let eq_on = self.settings.eq.enabled;
+        let mut eq_builtins = row![].spacing(5);
+        for preset in builtin_eq_presets() {
+            let active = self.settings.eq.preset_name == preset.name;
+            let p_name = preset.name.clone();
+            eq_builtins = eq_builtins.push(
+                button(text(p_name).size(10))
+                    .on_press(Message::ApplyEqPreset(preset))
+                    .style(move |t, s| theme::btn_ghost(t, active, s))
+                    .padding([4, 8]),
+            );
+        }
+
+        let mut eq_customs = row![].spacing(5);
+        for preset in &self.settings.custom_eq_presets {
+            let active = self.settings.eq.preset_name == preset.name;
+            let del_name = preset.name.clone();
+            let p_clone = preset.clone();
+            eq_customs = eq_customs.push(
+                row![
+                    button(text(&preset.name).size(10))
+                        .on_press(Message::ApplyEqPreset(p_clone))
+                        .style(move |t, s| theme::btn_ghost(t, active, s))
+                        .padding([4, 8]),
+                    button(text("×").size(10))
+                        .on_press(Message::DeleteEqPreset(del_name))
+                        .style(theme::btn_subtle)
+                        .padding([4, 6]),
+                ]
+                .spacing(2),
+            );
+        }
+
+        let mut eq_sliders = column![].spacing(6);
+        for (idx, label) in EQ_BAND_LABELS.iter().enumerate() {
+            let val = self.settings.eq.bands_db[idx];
+            eq_sliders = eq_sliders.push(
+                row![
+                    text(*label).size(11).color(TEXT_MUTED).width(Length::Fixed(58.0)),
+                    slider(-12.0_f32..=12.0_f32, val, move |v| {
+                        Message::EqBandChanged(idx, v)
+                    })
+                    .step(0.5_f32)
+                    .width(Length::Fill),
+                    text(format!("{val:+.1} dB"))
+                        .size(11)
+                        .color(TEXT_PRIMARY)
+                        .width(Length::Fixed(58.0)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let eq_card = container(
+            column![
+                row![
+                    text("5-Band Equalizer").size(15).color(TEXT_PRIMARY),
+                    container(text(&self.settings.eq.preset_name).size(10))
+                        .padding([2, 6])
+                        .style(move |_| theme::badge_style(accent)),
+                    Space::new().width(Length::Fill),
+                    button(text(if eq_on { "ON" } else { "OFF" }).size(10))
+                        .on_press(Message::ToggleEqEnabled)
+                        .style(move |t, s| {
+                            if eq_on {
+                                theme::btn_accent(t, s)
+                            } else {
+                                theme::btn_subtle(t, s)
+                            }
+                        })
+                        .padding([5, 12]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                scrollable(eq_builtins).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                )),
+                eq_sliders,
+                row![
+                    text_input("Custom EQ preset name...", &self.eq_preset_name)
+                        .on_input(Message::EqPresetNameChanged)
+                        .on_submit(Message::SaveEqPreset)
+                        .style(theme::input_dark)
+                        .padding([5, 8])
+                        .width(Length::Fixed(220.0)),
+                    button(text(format!(
+                        "Save ({}/{MAX_CUSTOM_PRESETS})",
+                        self.settings.custom_eq_presets.len()
+                    ))
+                    .size(10))
+                    .on_press(Message::SaveEqPreset)
+                    .style(theme::btn_subtle)
+                    .padding([5, 10]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                scrollable(eq_customs).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                )),
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_surface);
+
+        let al_on = self.settings.auto_level_enabled;
+        let al_info = if let Some(s) = self.current_auto_level {
+            format!(
+                "Current track: {:.1} LUFS · Peak {:.1} dBFS (cached)",
+                s.integrated_lufs, s.peak_db
+            )
+        } else {
+            "Normalizes track loudness to -14 LUFS as tracks finish decoding.".to_string()
+        };
+
+        let sleep_choices = [
+            ("Off", SleepTimerChoice::Off),
+            ("15m", SleepTimerChoice::Minutes(15)),
+            ("30m", SleepTimerChoice::Minutes(30)),
+            ("45m", SleepTimerChoice::Minutes(45)),
+            ("60m", SleepTimerChoice::Minutes(60)),
+            ("End of Track", SleepTimerChoice::EndOfTrack),
+        ];
+        let mut sleep_row = row![].spacing(6);
+        for (lbl, ch) in sleep_choices {
+            let active = self.sleep_timer_choice == ch;
+            sleep_row = sleep_row.push(
+                button(text(lbl).size(10))
+                    .on_press(Message::SetSleepTimer(ch))
+                    .style(move |t, s| theme::btn_ghost(t, active, s))
+                    .padding([5, 10]),
+            );
+        }
+
+        let al_sleep_card = container(
+            column![
+                row![
+                    column![
+                        text("Auto-Level Persistence").size(14).color(TEXT_PRIMARY),
+                        text(al_info).size(11).color(TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text(if al_on { "ON" } else { "OFF" }).size(10))
+                        .on_press(Message::ToggleAutoLevel)
+                        .style(move |t, s| {
+                            if al_on {
+                                theme::btn_accent(t, s)
+                            } else {
+                                theme::btn_subtle(t, s)
+                            }
+                        })
+                        .padding([5, 12]),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("Sleep Timer").size(14).color(TEXT_PRIMARY),
+                    Space::new().width(Length::Fill),
+                    text(
+                        self.sleep_badge_text()
+                            .unwrap_or_else(|| "Inactive".to_string())
+                    )
+                    .size(11)
+                    .color(if self.sleep_timer_choice != SleepTimerChoice::Off {
+                        COLOR_SUCCESS
+                    } else {
+                        TEXT_MUTED
+                    }),
+                ]
+                .align_y(Alignment::Center),
+                sleep_row,
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_surface);
+
+        let dj_on = self.settings.true_dj_enabled;
+        let mut arch_row = row![].spacing(6);
+        for &arch in DjArchetype::all() {
+            let active = self.settings.dj_archetype == arch;
+            arch_row = arch_row.push(
+                button(text(arch.label()).size(10))
+                    .on_press(Message::SelectDjArchetype(arch))
+                    .style(move |t, s| theme::btn_ghost(t, active, s))
+                    .padding([5, 10]),
+            );
+        }
+
+        let dj_card = container(
+            column![
+                row![
+                    column![
+                        text("Silent True DJ (Stage 1)").size(14).color(TEXT_PRIMARY),
+                        text("Camelot key wheel, BPM flow, genre & artist-spacing optimizer using local metadata.")
+                            .size(11)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text(if dj_on { "ON" } else { "OFF" }).size(10))
+                        .on_press(Message::ToggleTrueDj)
+                        .style(move |t, s| {
+                            if dj_on {
+                                theme::btn_accent(t, s)
+                            } else {
+                                theme::btn_subtle(t, s)
+                            }
+                        })
+                        .padding([5, 12]),
+                ]
+                .align_y(Alignment::Center),
+                arch_row,
+                row![
+                    button(text("Optimize Queue Now").size(11))
+                        .on_press(Message::OptimizeQueueDjNow)
+                        .style(theme::btn_accent)
+                        .padding([6, 12]),
+                    button(
+                        text(if self.dj_expand_in_flight {
+                            "Expanding..."
+                        } else {
+                            "DJ Expand (+Related)"
+                        })
+                        .size(11),
+                    )
+                    .on_press(Message::DjExpandRelated)
+                    .style(theme::btn_subtle)
+                    .padding([6, 12]),
+                    text(self.last_dj_status.as_deref().unwrap_or(""))
+                        .size(11)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_surface);
+
+        let content = column![
+            text("Audio Studio").size(22).color(TEXT_PRIMARY),
+            xfade_card,
+            eq_card,
+            al_sleep_card,
+            dj_card,
+        ]
+        .spacing(12)
+        .padding(16);
+
+        container(scrollable(content).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::panel_main)
+            .into()
+    }
+
+    fn view_stats(&self) -> Element<'_, Message> {
+        let total_mins = self.stats_summary.total_played_ms / 60_000;
+        let hours = total_mins / 60;
+        let mins = total_mins % 60;
+        let accent = theme::accent_color(self.settings.theme);
+
+        let stat_card = |label: &'static str, value: String| {
+            container(
+                column![
+                    text(label).size(11).color(TEXT_MUTED),
+                    text(value).size(20).color(TEXT_PRIMARY),
+                ]
+                .spacing(4),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(theme::card_surface)
+        };
+
+        let cards = row![
+            stat_card("LISTENING TIME", format!("{hours}h {mins}m")),
+            stat_card("TOTAL PLAYS", self.stats_summary.total_plays.to_string()),
+            stat_card("UNIQUE TRACKS", self.stats_summary.unique_tracks.to_string()),
+            stat_card("QUEUE ROUND", format!("R{}", self.queue.round())),
+        ]
+        .spacing(10);
+
+        let mut list_col = column![].spacing(6);
+        if self.stats_top_tracks.is_empty() {
+            list_col = list_col.push(
+                text("No listening stats recorded yet. Play tracks for at least 15s to build your history.")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            for (i, item) in self.stats_top_tracks.iter().enumerate() {
+                let tid = item.stats.track_id;
+                let title = item
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("Track #{tid}"));
+                let artist = item
+                    .artist
+                    .clone()
+                    .unwrap_or_else(|| "Unknown Artist".to_string());
+                let t_mins = item.stats.total_played_ms / 60_000;
+                list_col = list_col.push(
+                    container(
+                        row![
+                            text(format!("#{}", i + 1))
+                                .size(12)
+                                .color(if i < 3 { accent } else { TEXT_MUTED })
+                                .width(Length::Fixed(34.0)),
+                            column![
+                                text(title).size(13).color(TEXT_PRIMARY),
+                                text(artist).size(11).color(TEXT_MUTED),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill),
+                            text(format!("{} plays · {}m", item.stats.play_count, t_mins))
+                                .size(11)
+                                .color(TEXT_MUTED),
+                            button(text("Play").size(10))
+                                .on_press(Message::PlayStatTrack {
+                                    track_id: tid,
+                                    play_next: false,
+                                })
+                                .style(theme::btn_accent)
+                                .padding([4, 10]),
+                            button(text("Next").size(10))
+                                .on_press(Message::PlayStatTrack {
+                                    track_id: tid,
+                                    play_next: true,
+                                })
+                                .style(theme::btn_subtle)
+                                .padding([4, 8]),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(theme::card_surface),
+                );
+            }
+        }
+
+        let content = column![
+            row![
+                text("Listening Stats").size(22).color(TEXT_PRIMARY),
+                Space::new().width(Length::Fill),
+                button(text("Refresh").size(11))
+                    .on_press(Message::RefreshStats)
+                    .style(theme::btn_subtle)
+                    .padding([6, 12]),
+            ]
+            .align_y(Alignment::Center),
+            cards,
+            text("TOP 25 TRACKS").size(11).color(TEXT_MUTED),
+            list_col,
+        ]
+        .spacing(12)
+        .padding(16);
+
+        container(scrollable(content).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::panel_main)
+            .into()
+    }
+
     fn view_main(&self) -> Element<'_, Message> {
         let header_title = match &self.active_nav {
             ActiveNav::Feed => "Feed".to_string(),
-            ActiveNav::Likes | ActiveNav::Settings => "Likes".to_string(),
+            ActiveNav::Likes | ActiveNav::Studio | ActiveNav::Stats | ActiveNav::Settings => {
+                "Likes".to_string()
+            }
             ActiveNav::Playlist(pid) => self
                 .loaded_playlists
                 .get(pid)
@@ -2198,12 +3388,16 @@ impl App {
                 .padding([2, 5])
                 .style(|_| theme::badge_style(COLOR_SUCCESS)),
             Space::new().width(Length::Fill),
-            button(text("Reshuffle").size(11))
+            button(text(if self.live_sync_pending > 0 { "Sync..." } else { "Sync" }).size(10))
+                .on_press(Message::SyncQueueNow)
+                .style(theme::btn_subtle)
+                .padding([4, 7]),
+            button(text("Reshuffle").size(10))
                 .on_press(Message::ReshuffleQueue)
                 .style(theme::btn_subtle)
-                .padding([4, 8]),
+                .padding([4, 7]),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center);
 
         let tabs = row![
@@ -2486,31 +3680,56 @@ impl App {
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
-        let eq_label = format!("EQ: {}", EQ_PRESETS[self.eq_preset_idx].0);
+        let eq_label = format!("EQ: {}", self.settings.eq.preset_name);
         let mini_open = self.mini_window.is_some();
-        let right = row![
-            button(text(eq_label).size(10))
-                .on_press(Message::CycleEqPreset)
-                .style(theme::btn_subtle)
-                .padding([5, 8]),
-            button(text(if self.muted { "Unmute" } else { "Mute" }).size(10))
-                .on_press(Message::ToggleMute)
-                .style(theme::btn_subtle)
-                .padding([5, 8]),
-            slider(0.0..=1.0, self.settings.volume, Message::VolumeChanged)
-                .step(0.01_f32)
-                .width(Length::Fixed(80.0)),
-            button(text("Mini").size(10))
-                .on_press(Message::ToggleMiniPlayer)
-                .style(move |t, s| theme::btn_ghost(t, mini_open, s))
-                .padding([5, 8]),
-            button(text("Queue").size(10))
-                .on_press(Message::ToggleQueuePanel)
-                .style(move |t, s| theme::btn_ghost(t, self.show_queue, s))
-                .padding([5, 8]),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut right = row![].spacing(6).align_y(Alignment::Center);
+        if let Some(sleep_txt) = self.sleep_badge_text() {
+            right = right.push(
+                button(text(sleep_txt).size(10))
+                    .on_press(Message::SelectNav(ActiveNav::Studio))
+                    .style(|_, _| button::Style {
+                        background: Some(iced::Color { a: 0.18, ..COLOR_SUCCESS }.into()),
+                        text_color: COLOR_SUCCESS,
+                        border: iced::Border {
+                            color: iced::Color { a: 0.45, ..COLOR_SUCCESS },
+                            width: 1.0,
+                            radius: 5.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .padding([4, 7]),
+            );
+        }
+        right = right
+            .push(
+                button(text(eq_label).size(10))
+                    .on_press(Message::CycleEqPreset)
+                    .style(theme::btn_subtle)
+                    .padding([5, 8]),
+            )
+            .push(
+                button(text(if self.muted { "Unmute" } else { "Mute" }).size(10))
+                    .on_press(Message::ToggleMute)
+                    .style(theme::btn_subtle)
+                    .padding([5, 8]),
+            )
+            .push(
+                slider(0.0..=1.0, self.settings.volume, Message::VolumeChanged)
+                    .step(0.01_f32)
+                    .width(Length::Fixed(80.0)),
+            )
+            .push(
+                button(text("Mini").size(10))
+                    .on_press(Message::ToggleMiniPlayer)
+                    .style(move |t, s| theme::btn_ghost(t, mini_open, s))
+                    .padding([5, 8]),
+            )
+            .push(
+                button(text("Queue").size(10))
+                    .on_press(Message::ToggleQueuePanel)
+                    .style(move |t, s| theme::btn_ghost(t, self.show_queue, s))
+                    .padding([5, 8]),
+            );
 
         let bar = row![left, center, right]
             .spacing(16)
@@ -2560,6 +3779,37 @@ async fn fetch_initial_data() -> (
         .map(|p| p.items)
         .unwrap_or_default();
     (Some(me), playlists, likes, feed, None)
+}
+
+fn sync_source_task(source: SourceId, me_id: u64, secret: Option<String>) -> Task<Message> {
+    let source_for_msg = source.clone();
+    Task::perform(
+        async move {
+            let mut client = ScClient::new(KeyringCredentialStore::default())
+                .map_err(|e| e.to_string())?;
+            match source {
+                SourceId::Likes => client
+                    .fetch_all_likes(me_id, 10)
+                    .await
+                    .map_err(|e| e.to_string()),
+                SourceId::Feed => client
+                    .fetch_feed_page(None, 50)
+                    .await
+                    .map(|p| p.items)
+                    .map_err(|e| e.to_string()),
+                SourceId::Playlist(pid) => client
+                    .fetch_playlist_full(pid, secret.as_deref())
+                    .await
+                    .map(|p| p.tracks)
+                    .map_err(|e| e.to_string()),
+                _ => Ok(Vec::new()),
+            }
+        },
+        move |result| Message::LiveSyncFinished {
+            source: source_for_msg,
+            result,
+        },
+    )
 }
 
 fn resolve_stream_task(track: Track, for_standby: bool, generation: u64) -> Task<Message> {

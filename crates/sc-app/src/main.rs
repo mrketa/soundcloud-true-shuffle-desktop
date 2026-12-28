@@ -1,5 +1,6 @@
 mod app;
 mod artwork;
+mod bezier_editor;
 mod theme;
 mod waveform;
 

@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use sc_model::{AppSettings, AutoLevelStats, QueueSnapshot, TrackPlayStats};
+use sc_model::{
+    AppSettings, AutoLevelStats, ListeningSummary, QueueSnapshot, TopTrackStat, TrackPlayStats,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::StorageError;
@@ -41,6 +43,15 @@ CREATE TABLE IF NOT EXISTS artwork_cache (
 );
 
 CREATE INDEX IF NOT EXISTS idx_artwork_lru ON artwork_cache (last_accessed_at ASC);
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS track_meta_cache (
+    track_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +99,12 @@ impl Database {
             let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V1)?;
             tx.pragma_update(None, "user_version", 1u32)?;
+            tx.commit()?;
+        }
+        if current < 2 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(SCHEMA_V2)?;
+            tx.pragma_update(None, "user_version", 2u32)?;
             tx.commit()?;
         }
         Ok(())
@@ -222,6 +239,68 @@ impl Database {
         Ok(out)
     }
 
+    pub fn upsert_track_meta(
+        &self,
+        track_id: u64,
+        title: &str,
+        artist: &str,
+        now_unix: u64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO track_meta_cache (track_id, title, artist, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(track_id) DO UPDATE SET
+               title = excluded.title,
+               artist = excluded.artist,
+               updated_at = excluded.updated_at",
+            params![track_id as i64, title, artist, now_unix as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn total_listening_summary(&self) -> Result<ListeningSummary, StorageError> {
+        let summary = self.conn.query_row(
+            "SELECT COALESCE(SUM(play_count), 0), COALESCE(SUM(total_played_ms), 0), COUNT(*)
+             FROM track_stats",
+            [],
+            |r| {
+                Ok(ListeningSummary {
+                    total_plays: r.get::<_, i64>(0)? as u64,
+                    total_played_ms: r.get::<_, i64>(1)? as u64,
+                    unique_tracks: r.get::<_, i64>(2)? as u64,
+                })
+            },
+        )?;
+        Ok(summary)
+    }
+
+    pub fn top_played_tracks_with_meta(&self, limit: usize) -> Result<Vec<TopTrackStat>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.track_id, s.play_count, s.total_played_ms, s.last_played_at, m.title, m.artist
+             FROM track_stats s
+             LEFT JOIN track_meta_cache m ON m.track_id = s.track_id
+             ORDER BY s.play_count DESC, s.total_played_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(TopTrackStat {
+                stats: TrackPlayStats {
+                    track_id: r.get::<_, i64>(0)? as u64,
+                    play_count: r.get::<_, i64>(1)? as u64,
+                    total_played_ms: r.get::<_, i64>(2)? as u64,
+                    last_played_at: r.get::<_, i64>(3)? as u64,
+                },
+                title: r.get::<_, Option<String>>(4)?,
+                artist: r.get::<_, Option<String>>(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
     pub fn save_auto_level(&self, stats: &AutoLevelStats) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
@@ -272,9 +351,9 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_crud_roundtrips() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.user_version().unwrap(), 1);
+        assert_eq!(db.user_version().unwrap(), 2);
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 1);
+        assert_eq!(db.user_version().unwrap(), 2);
 
         let mut settings = AppSettings::default();
         settings.theme = ThemeMode::SoundCloudOrange;
@@ -315,5 +394,49 @@ mod tests {
         let cached = db.load_cached_client_id().unwrap().unwrap();
         assert_eq!(cached.client_id, "cid_abc");
         assert_eq!(cached.app_version.as_deref(), Some("1797597402"));
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_preserving_data_and_stats() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1u32).unwrap();
+        conn.execute(
+            "INSERT INTO track_stats (track_id, play_count, total_played_ms, last_played_at)
+             VALUES (100, 3, 240000, 500)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO track_stats (track_id, play_count, total_played_ms, last_played_at)
+             VALUES (200, 1, 60000, 600)",
+            [],
+        )
+        .unwrap();
+
+        let mut db = Database { conn };
+        db.migrate().unwrap();
+        assert_eq!(db.user_version().unwrap(), 2);
+
+        // Existing v1 rows remain intact.
+        let summary = db.total_listening_summary().unwrap();
+        assert_eq!(
+            summary,
+            ListeningSummary {
+                total_plays: 4,
+                total_played_ms: 300_000,
+                unique_tracks: 2,
+            }
+        );
+
+        db.upsert_track_meta(100, "Track One", "Artist A", 700)
+            .unwrap();
+        let top = db.top_played_tracks_with_meta(10).unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].stats.track_id, 100);
+        assert_eq!(top[0].title.as_deref(), Some("Track One"));
+        assert_eq!(top[0].artist.as_deref(), Some("Artist A"));
+        assert_eq!(top[1].stats.track_id, 200);
+        assert_eq!(top[1].title, None);
     }
 }
