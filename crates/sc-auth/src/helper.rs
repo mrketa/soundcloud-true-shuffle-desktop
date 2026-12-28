@@ -265,6 +265,7 @@ fn remove_dir_with_retries(path: &PathBuf) -> bool {
 }
 
 pub fn list_webview2_pids() -> HashSet<u32> {
+    #[allow(unused_mut)]
     let mut pids = HashSet::new();
     #[cfg(windows)]
     {

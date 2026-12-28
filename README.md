@@ -64,7 +64,7 @@
 ### Pre-Built Packages (on Releases)
 
 - **Windows (x64):** `win64-setup.exe` (11-language Inno Setup installer), `win64-portable.zip`, or `win64.zip`.
-- **macOS (arm64 / x86_64):** `.dmg` disk image (drag into `/Applications`). Because builds are ad-hoc signed without an Apple Developer ID, run `xattr -cr "/Applications/SoundCloud True Shuffle Desktop.app"` once (or right-click → Open) if Gatekeeper blocks first launch.
+- **macOS (arm64 / x86_64):** `.dmg` disk image (drag into `/Applications`). Because builds are ad-hoc signed without an Apple Developer ID, run `xattr -cr "/Applications/SoundCloud True Shuffle Desktop.app"` once (or right-click → Open) if Gatekeeper blocks first launch. Local AI DJ Voice runs on Apple Silicon (`arm64`); Intel macOS (`x86_64`) supports full native audio playback, EQ, crossfade, True Shuffle, and True DJ queue optimization (ONNX Runtime no longer ships Intel macOS binaries).
 - **Linux (x86_64):** `.deb` (Debian/Ubuntu/Mint), `.AppImage`, or portable `.tar.gz`. Requires `libasound2`, `libgtk-3-0`, `libwebkit2gtk-4.1-0`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, and `libssl3`. On minimal window managers without a D-Bus Secret Service daemon, session tokens fall back to a `0600` file under `~/.local/share/sc-desktop-player/session.json`.
 
 > **DRM Note across OSes:** Non-DRM tracks (HLS AAC, MP3, AES-128) play natively on Windows, macOS, and Linux with full EQ/Crossfade/Auto-Level. Widevine-protected SoundCloud Go+ tracks rely on the host WebView's CDM: WebView2 works out of the box on Windows, whereas macOS (WKWebView) and Linux (WebKitGTK) vary by system codec/DRM support.

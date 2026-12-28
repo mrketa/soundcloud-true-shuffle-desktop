@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use crate::{PlatformError, SingleInstanceOutcome};
 
+#[cfg(target_os = "macos")]
 const MACOS_PLIST_NAME: &str = "com.mrketa.soundcloud-true-shuffle-desktop.plist";
+#[cfg(any(target_os = "macos", test))]
 const MACOS_BUNDLE_LABEL: &str = "com.mrketa.soundcloud-true-shuffle-desktop";
+#[cfg(not(target_os = "macos"))]
 const LINUX_DESKTOP_NAME: &str = "soundcloud-true-shuffle-desktop.desktop";
 
 pub struct SingleInstanceGuard {
