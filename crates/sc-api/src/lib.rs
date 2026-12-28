@@ -142,11 +142,29 @@ impl<S: CredentialStore> ScClient<S> {
     }
 
     pub fn reload_session(&mut self) -> Result<(), ApiError> {
-        self.session = self.store.load()?;
+        let session = self.store.load()?;
+        let new_user_agent = session
+            .meta
+            .user_agent
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string());
+        if new_user_agent != self.user_agent {
+            let new_http = Client::builder()
+                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent(&new_user_agent)
+                .build()
+                .map_err(|e| ApiError::Network(e.to_string()))?;
+            self.http = new_http;
+            self.user_agent = new_user_agent;
+        }
+        self.session = session;
         self.client_ids = ClientIdPool::new(
             self.session.effective_client_id(),
             self.session.meta.app_version.clone(),
         );
+        self.stream_cache.clear();
         Ok(())
     }
 
@@ -270,7 +288,15 @@ impl<S: CredentialStore> ScClient<S> {
                     // Restore failed client_id if discovery found nothing better.
                     self.client_ids.set_active(failed, None);
                 }
-                if include_auth && !oauth_refreshed {
+                if include_auth
+                    && !oauth_refreshed
+                    && (self.session.is_logged_in()
+                        || self
+                            .session
+                            .refresh_cookies
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()))
+                {
                     oauth_refreshed = true;
                     match refresh_oauth_token(&self.http, &self.session, &self.user_agent).await {
                         Ok(outcome) if outcome.ok || outcome.token_changed => {
@@ -308,7 +334,7 @@ impl<S: CredentialStore> ScClient<S> {
     }
 }
 
-fn build_api_v2_url(
+pub fn build_api_v2_url(
     path_or_url: &str,
     client_id: &str,
     app_version: Option<&str>,
@@ -334,23 +360,38 @@ fn build_api_v2_url(
         )));
     }
 
-    let existing_keys: std::collections::HashSet<String> =
-        url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let kept_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            if k.eq_ignore_ascii_case("client_id") {
+                return false;
+            }
+            if app_version.is_some_and(|s| !s.is_empty()) && k.eq_ignore_ascii_case("app_version") {
+                return false;
+            }
+            true
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let existing_lower: std::collections::HashSet<String> = kept_pairs
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    url.set_query(None);
     {
         let mut pairs = url.query_pairs_mut();
-        if !existing_keys.contains("client_id") {
-            pairs.append_pair("client_id", client_id);
+        for (k, v) in &kept_pairs {
+            pairs.append_pair(k, v);
         }
-        if let Some(av) = app_version.filter(|s| !s.is_empty())
-            && !existing_keys.contains("app_version")
-        {
+        pairs.append_pair("client_id", client_id);
+        if let Some(av) = app_version.filter(|s| !s.is_empty()) {
             pairs.append_pair("app_version", av);
         }
-        if !app_locale.is_empty() && !existing_keys.contains("app_locale") {
+        if !app_locale.is_empty() && !existing_lower.contains("app_locale") {
             pairs.append_pair("app_locale", app_locale);
         }
         for (k, v) in extra_query {
-            if !existing_keys.contains(*k) {
+            if !existing_lower.contains(&k.to_ascii_lowercase()) {
                 pairs.append_pair(k, v);
             }
         }
@@ -365,7 +406,10 @@ async fn classify_response(resp: Response) -> Result<ApiRawResponse, ApiError> {
         .get("x-dd-b")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| ApiError::Network(e.to_string()))?;
     let challenge_url = serde_json::from_str::<serde_json::Value>(&body_text)
         .ok()
         .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_string));
@@ -401,5 +445,26 @@ mod tests {
         assert!(build_api_v2_url("/me", "cid12345", Some("1"), "en", &[]).is_ok());
         assert!(build_api_v2_url("https://evil.example/me", "cid12345", None, "en", &[]).is_err());
         assert!(build_api_v2_url("http://api-v2.soundcloud.com/me", "cid12345", None, "en", &[]).is_err());
+    }
+
+    #[test]
+    fn build_api_v2_url_replaces_client_id_and_app_version_case_insensitively() {
+        let updated = build_api_v2_url(
+            "https://api-v2.soundcloud.com/users/1/track_likes?CLIENT_ID=oldcid&App_Version=111&offset=20",
+            "newcid99",
+            Some("222"),
+            "en",
+            &[],
+        )
+        .unwrap();
+        let pairs: Vec<(String, String)> = updated
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("client_id")).count(), 1);
+        assert_eq!(pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("app_version")).count(), 1);
+        assert!(pairs.contains(&("client_id".to_string(), "newcid99".to_string())));
+        assert!(pairs.contains(&("app_version".to_string(), "222".to_string())));
+        assert!(pairs.contains(&("offset".to_string(), "20".to_string())));
     }
 }

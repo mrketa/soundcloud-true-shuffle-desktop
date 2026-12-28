@@ -10,7 +10,7 @@ use reqwest::Client;
 use rtrb::Producer;
 use rubato::{FftFixedIn, Resampler};
 use sc_model::{AutoLevelStats, ResolvedStream, StreamEncryption};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
@@ -191,6 +191,7 @@ fn run_synthetic_pcm(
     meter: &mut RunningLevelMeter,
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<DecodeReport, AudioError> {
+    validate_sample_rate(source_sample_rate)?;
     let total_frames = samples_stereo.len() / 2;
     let mut start_frame = 0usize;
     let mut decoded_frames = 0u64;
@@ -211,22 +212,29 @@ fn run_synthetic_pcm(
         let mut pending_r = Vec::with_capacity(RESAMPLER_CHUNK_FRAMES * 2);
 
         let mut i = start_frame;
+        let mut frames_since_cmd = 0usize;
         while i < total_frames {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    DecoderCommand::Stop => {
-                        stop_flag.store(true, Ordering::Release);
-                        break;
-                    }
-                    DecoderCommand::Seek(secs) => {
-                        seek_req = Some(secs);
-                        break;
+            if frames_since_cmd == 0 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        DecoderCommand::Stop => {
+                            stop_flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        DecoderCommand::Seek(secs) => {
+                            if secs.is_finite() {
+                                seek_req = Some(secs);
+                                break;
+                            }
+                        }
                     }
                 }
+                frames_since_cmd = 256;
             }
+            frames_since_cmd -= 1;
             let l = samples_stereo[i * 2];
             let r = samples_stereo[i * 2 + 1];
             meter.observe_stereo(l, r);
@@ -265,13 +273,17 @@ fn run_synthetic_pcm(
         }
 
         if let Some(secs) = seek_req {
-            let target_frame = (secs.max(0.0) * source_sample_rate as f64).round() as usize;
+            let clamped = secs.max(0.0);
+            let target_frame = (clamped * source_sample_rate as f64).round() as usize;
             start_frame = target_frame.min(total_frames);
+            if let Some(rs) = resampler.as_mut() {
+                rs.reset();
+            }
             let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
             active_prod = Some(new_p);
             cur_prod = active_prod.as_mut().unwrap();
             on_seek_swap(new_c);
-            resampled_frames = (secs.max(0.0) * output_sample_rate as f64).round() as u64;
+            resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
             continue;
         }
 
@@ -385,28 +397,7 @@ fn run_hls(
         return Err(AudioError::Hls("media playlist has 0 segments".to_string()));
     }
     let mut key_cache = HashMap::new();
-    let init_bytes = if let Some(ref map_url) = plan.init_map_url {
-        rt_handle.block_on(async {
-            let resp = http
-                .get(map_url)
-                .send()
-                .await
-                .map_err(|e| AudioError::Network(e.to_string()))?;
-            if !resp.status().is_success() {
-                return Err(AudioError::Network(format!(
-                    "init segment returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            resp.bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| AudioError::Network(e.to_string()))
-        })?
-    } else {
-        Vec::new()
-    };
-
+    let mut init_cache: HashMap<String, Vec<u8>> = HashMap::new();
     let mut start_seg = 0usize;
     let mut skip_in_seg_secs = 0.0_f64;
     let mut active_prod = None::<Producer<f32>>;
@@ -416,8 +407,38 @@ fn run_hls(
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
+        let first_seg = &plan.segments[start_seg];
+        let first_init_url = first_seg.init_map_url.clone();
+        let init_bytes = if let Some(ref map_url) = first_init_url {
+            if let Some(cached) = init_cache.get(map_url) {
+                cached.clone()
+            } else {
+                let fetched = rt_handle.block_on(async {
+                    let resp = http
+                        .get(map_url)
+                        .send()
+                        .await
+                        .map_err(|e| AudioError::Network(e.to_string()))?;
+                    if !resp.status().is_success() {
+                        return Err(AudioError::Network(format!(
+                            "init segment returned HTTP {}",
+                            resp.status()
+                        )));
+                    }
+                    resp.bytes()
+                        .await
+                        .map(|b| b.to_vec())
+                        .map_err(|e| AudioError::Network(e.to_string()))
+                })?;
+                init_cache.insert(map_url.clone(), fetched.clone());
+                fetched
+            }
+        } else {
+            Vec::new()
+        };
+
         let first_plain =
-            rt_handle.block_on(fetch_segment_bytes(http, &plan.segments[start_seg], &mut key_cache))?;
+            rt_handle.block_on(fetch_segment_bytes(http, first_seg, &mut key_cache))?;
         total_segments_fetched += 1;
 
         let need_ts_strip = init_bytes.is_empty() && is_mpeg_ts(&first_plain);
@@ -440,12 +461,41 @@ fn run_hls(
         let rt_f = rt_handle.clone();
         let rest = plan.segments[start_seg + 1..].to_vec();
         let mut key_cache_f = key_cache.clone();
+        let mut init_cache_f = init_cache.clone();
+        let mut prev_init_url = first_init_url;
 
         let fetcher = std::thread::spawn(move || -> usize {
             let mut count = 0usize;
             for seg in &rest {
                 if seg_stop_f.load(Ordering::Relaxed) || global_stop_f.load(Ordering::Relaxed) {
                     break;
+                }
+                if seg.init_map_url != prev_init_url {
+                    if let Some(ref map_url) = seg.init_map_url {
+                        let map_bytes = if let Some(cached) = init_cache_f.get(map_url) {
+                            Some(cached.clone())
+                        } else {
+                            rt_f.block_on(async {
+                                let resp = http_f.get(map_url).send().await.ok()?;
+                                if !resp.status().is_success() {
+                                    return None;
+                                }
+                                resp.bytes().await.ok().map(|b| b.to_vec())
+                            })
+                            .map(|b| {
+                                init_cache_f.insert(map_url.clone(), b.clone());
+                                b
+                            })
+                        };
+                        if let Some(bytes) = map_bytes {
+                            if tx.send(bytes).is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    prev_init_url = seg.init_map_url.clone();
                 }
                 match rt_f.block_on(fetch_segment_bytes(&http_f, seg, &mut key_cache_f)) {
                     Ok(raw) => {
@@ -559,6 +609,7 @@ fn decode_media_loop(
         .codec_params
         .sample_rate
         .ok_or_else(|| AudioError::Decode("missing sample rate".to_string()))?;
+    validate_sample_rate(source_sr)?;
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Decode(e.to_string()))?;
@@ -567,9 +618,14 @@ fn decode_media_loop(
     let mut pending_l = Vec::with_capacity(RESAMPLER_CHUNK_FRAMES * 2);
     let mut pending_r = Vec::with_capacity(RESAMPLER_CHUNK_FRAMES * 2);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf_spec: Option<SignalSpec> = None;
     let mut decoded_frames = 0u64;
     let mut resampled_frames = 0u64;
-    let mut skip_frames = (initial_skip_secs.max(0.0) * source_sr as f64).round() as u64;
+    let mut skip_frames = if initial_skip_secs.is_finite() {
+        (initial_skip_secs.max(0.0) * source_sr as f64).round() as u64
+    } else {
+        0
+    };
     let mut active_prod = None::<Producer<f32>>;
 
     loop {
@@ -586,26 +642,28 @@ fn decode_media_loop(
                 DecoderCommand::Seek(secs) => seek_req = Some(secs),
             }
         }
-        if let Some(secs) = seek_req {
-            if seekable {
-                let sec_int = secs.max(0.0).floor() as u64;
-                let frac = secs.max(0.0) - sec_int as f64;
-                let _ = format.seek(
-                    SeekMode::Coarse,
-                    SeekTo::Time {
-                        time: Time::new(sec_int, frac),
-                        track_id: Some(track_id_sym),
-                    },
-                );
-                decoder.reset();
-                pending_l.clear();
-                pending_r.clear();
-                skip_frames = 0;
-                let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                active_prod = Some(new_p);
-                on_seek_swap(new_c);
-                continue;
+        if let Some(secs) = seek_req
+            && seekable
+            && let Some(time) = safe_seek_time(secs)
+        {
+            let _ = format.seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(track_id_sym),
+                },
+            );
+            decoder.reset();
+            if let Some(rs) = resampler.as_mut() {
+                rs.reset();
             }
+            pending_l.clear();
+            pending_r.clear();
+            skip_frames = 0;
+            let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
+            active_prod = Some(new_p);
+            on_seek_swap(new_c);
+            continue;
         }
 
         let packet = match format.next_packet() {
@@ -629,13 +687,18 @@ fn decode_media_loop(
             Err(err) => return Err(AudioError::Decode(err.to_string())),
         };
         let spec = *audio_buf.spec();
-        let ch = spec.channels.count().max(1);
+        let ch = spec.channels.count();
+        if ch == 0 {
+            continue;
+        }
         let frames = audio_buf.frames();
-        if sample_buf
-            .as_ref()
-            .is_none_or(|b| b.capacity() < audio_buf.capacity())
+        if sample_buf_spec != Some(spec)
+            || sample_buf
+                .as_ref()
+                .is_none_or(|b| b.capacity() < audio_buf.capacity())
         {
             sample_buf = Some(SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec));
+            sample_buf_spec = Some(spec);
         }
         let sb = sample_buf.as_mut().unwrap();
         sb.copy_interleaved_ref(audio_buf);
@@ -661,17 +724,19 @@ fn decode_media_loop(
         )?;
         if let Some(secs) = seek_req
             && seekable
+            && let Some(time) = safe_seek_time(secs)
         {
-            let sec_int = secs.max(0.0).floor() as u64;
-            let frac = secs.max(0.0) - sec_int as f64;
             let _ = format.seek(
                 SeekMode::Coarse,
                 SeekTo::Time {
-                    time: Time::new(sec_int, frac),
+                    time,
                     track_id: Some(track_id_sym),
                 },
             );
             decoder.reset();
+            if let Some(rs) = resampler.as_mut() {
+                rs.reset();
+            }
             pending_l.clear();
             pending_r.clear();
             skip_frames = 0;
@@ -742,6 +807,7 @@ fn decode_media_inner(
         .codec_params
         .sample_rate
         .ok_or_else(|| AudioError::Decode("missing sample rate".to_string()))?;
+    validate_sample_rate(source_sr)?;
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Decode(e.to_string()))?;
@@ -750,9 +816,14 @@ fn decode_media_inner(
     let mut pending_l = Vec::with_capacity(RESAMPLER_CHUNK_FRAMES * 2);
     let mut pending_r = Vec::with_capacity(RESAMPLER_CHUNK_FRAMES * 2);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf_spec: Option<SignalSpec> = None;
     let mut decoded_frames = 0u64;
     let mut resampled_frames = 0u64;
-    let mut skip_frames = (initial_skip_secs.max(0.0) * source_sr as f64).round() as u64;
+    let mut skip_frames = if initial_skip_secs.is_finite() {
+        (initial_skip_secs.max(0.0) * source_sr as f64).round() as u64
+    } else {
+        0
+    };
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
@@ -788,13 +859,18 @@ fn decode_media_inner(
             Err(err) => return Err(AudioError::Decode(err.to_string())),
         };
         let spec = *audio_buf.spec();
-        let ch = spec.channels.count().max(1);
+        let ch = spec.channels.count();
+        if ch == 0 {
+            continue;
+        }
         let frames = audio_buf.frames();
-        if sample_buf
-            .as_ref()
-            .is_none_or(|b| b.capacity() < audio_buf.capacity())
+        if sample_buf_spec != Some(spec)
+            || sample_buf
+                .as_ref()
+                .is_none_or(|b| b.capacity() < audio_buf.capacity())
         {
             sample_buf = Some(SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec));
+            sample_buf_spec = Some(spec);
         }
         let sb = sample_buf.as_mut().unwrap();
         sb.copy_interleaved_ref(audio_buf);
@@ -864,14 +940,19 @@ fn process_decoded_chunk(
     meter: &mut RunningLevelMeter,
     seek_req: &mut Option<f64>,
 ) -> Result<(), AudioError> {
+    if ch == 0 {
+        return Ok(());
+    }
     for frame_idx in 0..frames {
         if *skip_frames > 0 {
             *skip_frames -= 1;
             continue;
         }
-        let base = frame_idx * ch;
-        let l = samples[base];
-        let r = if ch >= 2 { samples[base + 1] } else { l };
+        let base = match frame_idx.checked_mul(ch) {
+            Some(b) if b.checked_add(ch).is_some_and(|end| end <= samples.len()) => b,
+            _ => break,
+        };
+        let (l, r) = downmix_to_stereo(&samples[base..base + ch]);
         meter.observe_stereo(l, r);
         *decoded_frames += 1;
 
@@ -961,6 +1042,66 @@ fn build_resampler(source_sr: u32, output_sr: u32) -> Result<Option<FftFixedIn<f
     Ok(Some(rs))
 }
 
+fn validate_sample_rate(source_sr: u32) -> Result<(), AudioError> {
+    if !(8_000..=384_000).contains(&source_sr) {
+        return Err(AudioError::Decode(format!(
+            "unsupported source sample rate: {source_sr} Hz"
+        )));
+    }
+    Ok(())
+}
+
+fn safe_seek_time(secs: f64) -> Option<Time> {
+    if !secs.is_finite() {
+        return None;
+    }
+    let clamped = secs.max(0.0);
+    if clamped >= u64::MAX as f64 {
+        return None;
+    }
+    let sec_int = clamped.floor() as u64;
+    let frac = (clamped - sec_int as f64).clamp(0.0, 0.999_999_999);
+    Some(Time::new(sec_int, frac))
+}
+
+#[inline]
+fn downmix_to_stereo(frame: &[f32]) -> (f32, f32) {
+    const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    match frame.len() {
+        0 => (0.0, 0.0),
+        1 => (frame[0], frame[0]),
+        2 => (frame[0], frame[1]),
+        3 => (
+            (frame[0] + SQRT_HALF * frame[2]) * 0.7,
+            (frame[1] + SQRT_HALF * frame[2]) * 0.7,
+        ),
+        4 => (
+            (frame[0] + SQRT_HALF * frame[2]) * 0.65,
+            (frame[1] + SQRT_HALF * frame[3]) * 0.65,
+        ),
+        5 => (
+            (frame[0] + SQRT_HALF * frame[2] + 0.5 * frame[3]) * 0.55,
+            (frame[1] + SQRT_HALF * frame[2] + 0.5 * frame[4]) * 0.55,
+        ),
+        n => {
+            // Standard 5.1+ order: FL, FR, FC, LFE, BL, BR, extras...
+            let mut l = frame[0] + SQRT_HALF * frame[2] + SQRT_HALF * frame[4];
+            let mut r = frame[1] + SQRT_HALF * frame[2] + SQRT_HALF * frame[5];
+            let mut weight = 1.0 + SQRT_HALF + SQRT_HALF;
+            for (idx, &s) in frame[6..n].iter().enumerate() {
+                if idx % 2 == 0 {
+                    l += 0.5 * s;
+                    weight += 0.5;
+                } else {
+                    r += 0.5 * s;
+                }
+            }
+            let norm = 1.0 / weight;
+            (l * norm, r * norm)
+        }
+    }
+}
+
 fn push_stereo_slice(
     producer: &mut Producer<f32>,
     left: &[f32],
@@ -969,19 +1110,21 @@ fn push_stereo_slice(
     cmd_rx: &Receiver<DecoderCommand>,
     seek_req: &mut Option<f64>,
 ) {
-    for (&l, &r) in left.iter().zip(right.iter()) {
-        if let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                DecoderCommand::Stop => {
-                    stop_flag.store(true, Ordering::Release);
-                    return;
-                }
-                DecoderCommand::Seek(secs) => {
+    if let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            DecoderCommand::Stop => {
+                stop_flag.store(true, Ordering::Release);
+                return;
+            }
+            DecoderCommand::Seek(secs) => {
+                if secs.is_finite() {
                     *seek_req = Some(secs);
                     return;
                 }
             }
         }
+    }
+    for (&l, &r) in left.iter().zip(right.iter()) {
         if !push_single_frame(producer, l, r, stop_flag) {
             return;
         }
@@ -989,12 +1132,17 @@ fn push_stereo_slice(
 }
 
 fn push_single_frame(producer: &mut Producer<f32>, l: f32, r: f32, stop_flag: &AtomicBool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while producer.slots() < 2 {
-        if stop_flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            return false;
+    if producer.slots() < 2 {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while producer.slots() < 2 {
+            if stop_flag.load(Ordering::Relaxed)
+                || producer.is_abandoned()
+                || Instant::now() >= deadline
+            {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
     let _ = producer.push(l);
     let _ = producer.push(r);

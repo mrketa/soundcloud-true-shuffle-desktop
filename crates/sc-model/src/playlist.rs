@@ -93,10 +93,24 @@ pub fn extract_secret_token(raw_url: &str) -> Option<String> {
             return Some(v.trim().to_string());
         }
     }
-    for segment in parsed.path_segments()?.rev() {
-        if is_secret_token(segment) {
-            return Some(segment.to_string());
-        }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+    let token_candidate = if segments.len() == 4 && segments[1].eq_ignore_ascii_case("sets") {
+        Some(segments[3])
+    } else if segments.len() == 3
+        && !segments[1].eq_ignore_ascii_case("sets")
+        && !segments[0].eq_ignore_ascii_case("discover")
+    {
+        Some(segments[2])
+    } else {
+        None
+    };
+    if let Some(seg) = token_candidate
+        && is_secret_token(seg)
+    {
+        return Some(seg.to_string());
     }
     None
 }
@@ -110,19 +124,40 @@ fn is_secret_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn is_safe_urn_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 256
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+}
+
+fn is_soundcloud_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("soundcloud.com")
+        || host.eq_ignore_ascii_case("www.soundcloud.com")
+        || host.eq_ignore_ascii_case("m.soundcloud.com")
+}
+
 /// Extract `soundcloud:system-playlists:{slug}` URN from `/discover/sets/<slug>` URLs or direct URNs.
 pub fn extract_system_playlist_urn(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("soundcloud:system-playlists:") {
-        let slug = trimmed.trim_start_matches("soundcloud:system-playlists:");
-        if !slug.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    if let Some(slug) = trimmed.strip_prefix("soundcloud:system-playlists:") {
+        return is_safe_urn_slug(slug).then(|| trimmed.to_string());
     }
     let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_soundcloud_host(host) {
+        return None;
+    }
     let segments: Vec<&str> = parsed
         .path_segments()?
         .filter(|s| !s.is_empty())
@@ -132,7 +167,7 @@ pub fn extract_system_playlist_urn(raw: &str) -> Option<String> {
         && segments[1].eq_ignore_ascii_case("sets")
     {
         let slug = segments[2..].join(":");
-        if !slug.is_empty() {
+        if is_safe_urn_slug(&slug) {
             return Some(format!("soundcloud:system-playlists:{slug}"));
         }
     }
@@ -155,7 +190,23 @@ mod tests {
             Some("s-xyz987")
         );
         assert_eq!(
+            extract_secret_token("https://soundcloud.com/user/track-slug/s-TrackTok1").as_deref(),
+            Some("s-TrackTok1")
+        );
+        assert_eq!(
             extract_secret_token("https://soundcloud.com/user/sets/public-mix"),
+            None
+        );
+        assert_eq!(
+            extract_secret_token("https://soundcloud.com/user/sets/s-tier-mix"),
+            None
+        );
+        assert_eq!(
+            extract_secret_token("https://soundcloud.com/user/s-tier-track"),
+            None
+        );
+        assert_eq!(
+            extract_secret_token("https://soundcloud.com/user/track-slug/s-Tok1/likes"),
             None
         );
     }
@@ -178,6 +229,14 @@ mod tests {
         );
         assert_eq!(
             extract_system_playlist_urn("https://soundcloud.com/user/sets/normal"),
+            None
+        );
+        assert_eq!(
+            extract_system_playlist_urn("https://evil.example/discover/sets/charts-top:all-music"),
+            None
+        );
+        assert_eq!(
+            extract_system_playlist_urn("soundcloud:system-playlists:bad/slug?x=1"),
             None
         );
     }

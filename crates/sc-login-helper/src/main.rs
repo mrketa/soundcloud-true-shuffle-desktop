@@ -666,6 +666,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   let lastClickAt = 0;
   let lastEndedGen = 0;
   let trimmedForGen = 0;
+  let pageReadySent = false;
   const audioElements = new Set();
   const hookedElements = new WeakSet();
 
@@ -759,6 +760,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     clearRamp();
     const durMs = Math.max(50, (Number(durationSecs) || 0) * 1000);
     const startedAt = Date.now();
+    const startMul = Math.max(0, Math.min(1, Number(activeVolumeMultiplier)));
     rampTimer = setInterval(() => {
       if (currentGen !== gen) {
         clearRamp();
@@ -766,7 +768,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       }
       const t = Math.min(1, (Date.now() - startedAt) / durMs);
       const g = evalCrossfadeGains(curveObj, t);
-      activeVolumeMultiplier = g.outGain;
+      activeVolumeMultiplier = startMul * g.outGain;
       for (const a of audioElements) applyAudioSettings(a);
       if (t >= 1) {
         clearRamp();
@@ -827,7 +829,9 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       const base = Math.max(0, Math.min(1, Number(desiredVolume) || 0));
       const v = Math.max(0, Math.min(1, base * activeVolumeMultiplier));
       const m = cueMode ? true : Boolean(desiredMuted);
-      if (Math.abs((el.volume || 0) - v) > 0.004) el.volume = v;
+      const curVol = Number(el.volume) || 0;
+      const crossesZero = (curVol === 0) !== (v === 0);
+      if (crossesZero || Math.abs(curVol - v) > 1e-5) el.volume = v;
       if (Boolean(el.muted) !== m) el.muted = m;
     } catch (_) {}
     applyingVolume = false;
@@ -875,7 +879,19 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     });
   }
 
+  function pruneDetachedAudio() {
+    for (const el of audioElements) {
+      if (el === activeAudio) continue;
+      if (el.ended && !el.isConnected) {
+        audioElements.delete(el);
+      } else if (el.paused && !el.isConnected && !el.src && !el.currentSrc) {
+        audioElements.delete(el);
+      }
+    }
+  }
+
   function pickBestAudio() {
+    pruneDetachedAudio();
     if (activeAudio && !activeAudio.ended && (!activeAudio.paused || activeAudio.currentTime > 0)) {
       return activeAudio;
     }
@@ -1006,6 +1022,13 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     if (watchdogTimer) {
       clearInterval(watchdogTimer);
       watchdogTimer = null;
+    }
+  }
+
+  function clearStateTimer() {
+    if (stateTimer) {
+      clearInterval(stateTimer);
+      stateTimer = null;
     }
   }
 
@@ -1218,6 +1241,8 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       suppressAutoplay = false;
       manualPause = false;
       cueMode = false;
+      clearRamp();
+      activeVolumeMultiplier = 1.0;
       const el = pickBestAudio();
       if (el) {
         applyAudioSettings(el);
@@ -1272,13 +1297,17 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       currentGen = 0;
       clearWatchdog();
       clearRamp();
+      clearStateTimer();
       for (const a of audioElements) {
         try { a.pause(); } catch (_) {}
       }
+      pruneDetachedAudio();
     }
   };
 
   function notifyPageReady() {
+    if (pageReadySent) return;
+    pageReadySent = true;
     if (!location.href || location.href === "about:blank") {
       postIpc({ type: "blank_ready" });
     } else {
@@ -1653,7 +1682,10 @@ fn run_drm_player(args: Args) -> Result<()> {
                     }
                 }
                 Err(err) => {
+                    #[cfg(debug_assertions)]
                     eprintln!("[drm-debug] invalid cmd json: {err}");
+                    #[cfg(not(debug_assertions))]
+                    let _ = err;
                 }
             }
         }
@@ -1668,6 +1700,7 @@ fn run_drm_player(args: Args) -> Result<()> {
     let mut desired_volume: f32 = 0.75;
     let mut desired_muted = false;
     let mut active_is_cue = false;
+    let mut page_ready_sent = false;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1686,8 +1719,10 @@ fn run_drm_player(args: Args) -> Result<()> {
             }
             Event::UserEvent(DrmUserEvent::PageReady) => {
                 if active_gen > 0
+                    && !page_ready_sent
                     && let Some(wv) = webview_opt.as_ref()
                 {
+                    page_ready_sent = true;
                     let js = format!(
                         "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, {desired_volume:.4}, {desired_muted}, true, {active_is_cue});"
                     );
@@ -1730,6 +1765,7 @@ fn run_drm_player(args: Args) -> Result<()> {
                             let _ = wv.evaluate_script(&js);
                         } else {
                             active_url = target.clone();
+                            page_ready_sent = false;
                             #[cfg(debug_assertions)]
                             eprintln!("[drm-debug] load_url={target}");
                             let _ = wv.load_url(&target);
@@ -1758,6 +1794,7 @@ fn run_drm_player(args: Args) -> Result<()> {
                             let _ = wv.evaluate_script(&js);
                         } else {
                             active_url = target.clone();
+                            page_ready_sent = false;
                             let _ = wv.load_url(&target);
                         }
                     }
@@ -1828,11 +1865,12 @@ fn run_drm_player(args: Args) -> Result<()> {
                     DrmCmd::Stop => {
                         active_gen = 0;
                         active_url.clear();
+                        page_ready_sent = false;
                         let _ = wv.evaluate_script(
                             "window.__scDrmBridge && window.__scDrmBridge.stop();",
                         );
+                        // Wait for `BlankReady` before suspending so `about:blank` finishes loading.
                         let _ = wv.load_url("about:blank");
-                        suspend_drm_webview(wv);
                     }
                     DrmCmd::Quit => {
                         let _ = wv.evaluate_script(

@@ -1,8 +1,13 @@
 pub mod dj;
+pub mod dj_voice;
 
 use std::collections::{HashMap, HashSet};
 
 pub use dj::{CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm, parse_camelot_key};
+pub use dj_voice::{
+    DjAnnounceReason, DjDaypart, DjScriptGenerator, DjScriptLine, clean_artist_for_dj_speech,
+    clean_title_for_dj_speech, normalize_for_speech,
+};
 
 use rand::seq::SliceRandom;
 use sc_model::{DrmPolicy, QueueSnapshot, Track};
@@ -190,16 +195,23 @@ impl TrueShuffleQueue {
             self.active_sources.push((source_id.clone(), label_str));
         }
 
+        let mut existing_ids: HashSet<u64> = self.order.iter().copied().collect();
         let mut new_ids = Vec::new();
         for track in incoming {
             if track.id == 0 {
                 continue;
             }
             let id = track.id;
-            self.tracks.insert(id, track);
+            let keep_existing = self
+                .tracks
+                .get(&id)
+                .is_some_and(|existing| !existing.is_stub() && track.is_stub());
+            if !keep_existing {
+                self.tracks.insert(id, track);
+            }
             let set = self.source_membership.entry(id).or_default();
             set.insert(source_id.clone());
-            if !self.order.contains(&id) {
+            if existing_ids.insert(id) {
                 new_ids.push(id);
             }
         }
@@ -253,9 +265,11 @@ impl TrueShuffleQueue {
                 continue;
             }
             let id = track.id;
-            if self.tracks.contains_key(&id) {
-                self.tracks.insert(id, track);
-                diff.updated += 1;
+            if let Some(existing) = self.tracks.get(&id) {
+                if !(!existing.is_stub() && track.is_stub()) {
+                    self.tracks.insert(id, track);
+                    diff.updated += 1;
+                }
             } else {
                 self.tracks.insert(id, track);
                 newly_added.push(id);
@@ -321,9 +335,11 @@ impl TrueShuffleQueue {
         }
 
         self.order.retain(|id| !removed.contains(id));
+        self.history.retain(|id| !removed.contains(id));
         self.play_next_count = self.play_next_count.saturating_sub(play_next_removed);
 
         self.current_index = if self.order.is_empty() {
+            self.play_next_count = 0;
             None
         } else if let Some(cid) = prev_cur_id
             && let Some(new_pos) = self.order.iter().position(|&id| id == cid)
@@ -332,6 +348,11 @@ impl TrueShuffleQueue {
         } else {
             Some(prev_cur_idx.saturating_sub(removed_before_cur).min(self.order.len() - 1))
         };
+        if let Some(cur) = self.current_index {
+            self.play_next_count = self
+                .play_next_count
+                .min(self.order.len().saturating_sub(cur + 1));
+        }
     }
 
     pub fn reshuffle(&mut self) {
@@ -390,13 +411,15 @@ impl TrueShuffleQueue {
     }
 
     pub fn advance_next(&mut self, drm_policy: DrmPolicy) -> Option<&Track> {
-        if self.order.is_empty() {
+        if self.order.is_empty() || self.peek_next_playable(drm_policy).is_none() {
             return None;
         }
         let prev_id = self.current_index.and_then(|i| self.order.get(i).copied());
-        if let Some(pid) = prev_id {
-            self.push_history(pid);
-        }
+        let mut play_next_left = if self.current_index.is_some() {
+            self.play_next_count
+        } else {
+            0
+        };
 
         let mut next_idx = self.current_index.map_or(0, |i| i + 1);
         let mut attempts = 0usize;
@@ -404,6 +427,7 @@ impl TrueShuffleQueue {
             if next_idx >= self.order.len() {
                 self.round += 1;
                 self.play_next_count = 0;
+                play_next_left = 0;
                 if self.shuffle_enabled && self.order.len() > 1 {
                     let mut rng = rand::rng();
                     self.order.shuffle(&mut rng);
@@ -415,12 +439,15 @@ impl TrueShuffleQueue {
                     }
                 }
                 next_idx = 0;
+            } else if play_next_left > 0 {
+                play_next_left -= 1;
             }
             let cand_id = self.order[next_idx];
             if self.is_playable(cand_id, drm_policy) {
-                if self.play_next_count > 0 && Some(next_idx) == self.current_index.map(|i| i + 1) {
-                    self.play_next_count -= 1;
+                if let Some(pid) = prev_id {
+                    self.push_history(pid);
                 }
+                self.play_next_count = play_next_left;
                 self.current_index = Some(next_idx);
                 return self.tracks.get(&cand_id);
             }
@@ -431,12 +458,16 @@ impl TrueShuffleQueue {
     }
 
     pub fn go_prev(&mut self) -> Option<&Track> {
-        let prev_id = self.history.pop()?;
-        if let Some(pos) = self.order.iter().position(|&id| id == prev_id) {
-            self.current_index = Some(pos);
-            return self.tracks.get(&prev_id);
+        while let Some(prev_id) = self.history.pop() {
+            if let Some(pos) = self.order.iter().position(|&id| id == prev_id)
+                && self.tracks.contains_key(&prev_id)
+            {
+                self.current_index = Some(pos);
+                self.play_next_count = 0;
+                return self.tracks.get(&prev_id);
+            }
         }
-        self.tracks.get(&prev_id)
+        None
     }
 
     pub fn jump_to(&mut self, index: usize) -> Option<&Track> {
@@ -458,35 +489,56 @@ impl TrueShuffleQueue {
             return false;
         }
         let id = track.id;
-        let insert_base = self.current_index.map_or(0, |i| i + 1);
         let cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
         if cur_id == Some(id) {
             return false;
         }
 
-        self.tracks.insert(id, track);
+        let keep_existing = self
+            .tracks
+            .get(&id)
+            .is_some_and(|existing| !existing.is_stub() && track.is_stub());
+        if !keep_existing {
+            self.tracks.insert(id, track);
+        }
         self.source_membership
             .entry(id)
             .or_default()
             .insert(SourceId::SingleTrack(id));
 
+        if self.current_index.is_none() || self.order.is_empty() {
+            self.order.clear();
+            self.order.push(id);
+            self.current_index = Some(0);
+            self.play_next_count = 0;
+            return true;
+        }
+
         if let Some(existing_pos) = self.order.iter().position(|&x| x == id) {
+            let cur = self.current_index.unwrap_or(0);
+            let pn_start = cur + 1;
+            let pn_end = (pn_start + self.play_next_count).min(self.order.len());
+            if existing_pos >= pn_start && existing_pos < pn_end {
+                // Already queued in Play-Next window; keep FIFO order and count intact.
+                return true;
+            }
             self.order.remove(existing_pos);
-            if let Some(cur) = self.current_index
-                && existing_pos < cur
-            {
+            if existing_pos < cur {
                 self.current_index = Some(cur - 1);
             }
             let updated_base = self.current_index.map_or(0, |i| i + 1);
             let target = (updated_base + self.play_next_count).min(self.order.len());
             self.order.insert(target, id);
         } else {
+            let insert_base = self.current_index.map_or(0, |i| i + 1);
             let target = (insert_base + self.play_next_count).min(self.order.len());
             self.order.insert(target, id);
         }
         self.play_next_count += 1;
-        if self.current_index.is_none() {
-            self.current_index = Some(0);
+        if let Some(cur) = self.current_index {
+            self.play_next_count = self
+                .play_next_count
+                .min(self.order.len().saturating_sub(cur + 1));
         }
         true
     }
@@ -496,11 +548,41 @@ impl TrueShuffleQueue {
         if from >= self.order.len() || to >= self.order.len() || from == to {
             return false;
         }
-        let cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
+        let prev_cur = self.current_index;
+        let cur_id = prev_cur.and_then(|i| self.order.get(i).copied());
+        let prev_pn_start = prev_cur.map(|i| i + 1).unwrap_or(0);
+        let prev_pn_end = prev_pn_start
+            .saturating_add(self.play_next_count)
+            .min(self.order.len());
+        let moved_was_pn = prev_cur.is_some() && from >= prev_pn_start && from < prev_pn_end;
+
         let item = self.order.remove(from);
         self.order.insert(to, item);
         if let Some(cid) = cur_id {
             self.current_index = self.order.iter().position(|&id| id == cid);
+        }
+        if let (Some(old_cur), Some(new_cur)) = (prev_cur, self.current_index) {
+            if from == old_cur {
+                self.play_next_count = 0;
+            } else {
+                let new_pn_start = new_cur + 1;
+                if moved_was_pn {
+                    let stayed_in_pn =
+                        to >= new_pn_start && to < new_pn_start + self.play_next_count;
+                    if !stayed_in_pn {
+                        self.play_next_count = self.play_next_count.saturating_sub(1);
+                    }
+                } else {
+                    let entered_pn =
+                        to >= new_pn_start && to < new_pn_start + self.play_next_count;
+                    if entered_pn {
+                        self.play_next_count = self.play_next_count.saturating_add(1);
+                    }
+                }
+                self.play_next_count = self
+                    .play_next_count
+                    .min(self.order.len().saturating_sub(new_pn_start));
+            }
         }
         true
     }
@@ -510,13 +592,27 @@ impl TrueShuffleQueue {
             return None;
         }
         let id = self.order.remove(index);
+        self.history.retain(|&h| h != id);
         if let Some(cur) = self.current_index {
+            let pn_start = cur + 1;
+            let pn_end = pn_start.saturating_add(self.play_next_count);
             if self.order.is_empty() {
                 self.current_index = None;
+                self.play_next_count = 0;
             } else if index < cur {
                 self.current_index = Some(cur - 1);
             } else if index == cur {
+                if self.play_next_count > 0 {
+                    self.play_next_count -= 1;
+                }
                 self.current_index = Some(cur.min(self.order.len() - 1));
+            } else if index >= pn_start && index < pn_end {
+                self.play_next_count = self.play_next_count.saturating_sub(1);
+            }
+            if let Some(new_cur) = self.current_index {
+                self.play_next_count = self
+                    .play_next_count
+                    .min(self.order.len().saturating_sub(new_cur + 1));
             }
         }
         self.source_membership.remove(&id);
@@ -524,7 +620,7 @@ impl TrueShuffleQueue {
     }
 
     pub fn filtered_indices(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return (0..self.order.len()).collect();
         }
@@ -533,8 +629,8 @@ impl TrueShuffleQueue {
             .enumerate()
             .filter_map(|(i, id)| {
                 let t = self.tracks.get(id)?;
-                if t.title.to_ascii_lowercase().contains(&q)
-                    || t.artist_name().to_ascii_lowercase().contains(&q)
+                if t.title.to_lowercase().contains(&q)
+                    || t.artist_name().to_lowercase().contains(&q)
                 {
                     Some(i)
                 } else {
@@ -733,5 +829,100 @@ mod tests {
 
         assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 2);
         assert_eq!(q.go_prev().unwrap().id, 1);
+    }
+
+    #[test]
+    fn merge_deduplicates_incoming_and_preserves_non_stub_tracks() {
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Playlist(1),
+            "P1",
+            vec![make_track(1, "Full Title", "Artist")],
+            Some(1),
+        );
+        let stub = Track {
+            id: 1,
+            ..Default::default()
+        };
+        let added = q.merge_source(
+            SourceId::Playlist(2),
+            "P2",
+            vec![stub.clone(), make_track(2, "New", "B"), make_track(2, "New Dup", "B")],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(q.order(), &[1, 2]);
+        assert_eq!(q.track_by_id(1).unwrap().title, "Full Title");
+
+        let diff = q.sync_source(&SourceId::Playlist(1), vec![stub]);
+        assert_eq!(diff.updated, 0);
+        assert_eq!(q.track_by_id(1).unwrap().title, "Full Title");
+    }
+
+    #[test]
+    fn all_drm_queue_does_not_mutate_on_advance_and_play_next_invariants_hold() {
+        let mut drm_q = TrueShuffleQueue::new(true);
+        drm_q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![make_drm_track(1), make_drm_track(2)],
+            Some(1),
+        );
+        let order_before = drm_q.order().to_vec();
+        assert!(drm_q.advance_next(DrmPolicy::SkipInShuffle).is_none());
+        assert_eq!(drm_q.round(), 1);
+        assert!(drm_q.history().is_empty());
+        assert_eq!(drm_q.order(), order_before.as_slice());
+
+        // Empty queue play_next must leave play_next_count = 0.
+        let mut q = TrueShuffleQueue::new(false);
+        assert!(q.play_next(make_track(1, "First", "A")));
+        assert_eq!(q.play_next_count, 0);
+        assert!(q.play_next(make_track(2, "PN1", "A")));
+        assert!(q.play_next(make_track(3, "PN2", "A")));
+        // Re-adding already-in-Play-Next item must not double-increment count.
+        assert!(q.play_next(make_track(2, "PN1", "A")));
+        assert_eq!(q.play_next_count, 2);
+
+        // Moving a non-PN item out/in and removing a PN item keeps count exact.
+        q.merge_source(SourceId::Likes, "Likes", vec![make_track(4, "Tail", "A")]);
+        assert_eq!(q.order(), &[1, 2, 3, 4]);
+        assert!(q.move_slot(1, 3)); // move PN item 2 out to tail
+        assert_eq!(q.play_next_count, 1);
+        assert_eq!(q.remove_at(1).unwrap().id, 3); // remove remaining PN item
+        assert_eq!(q.play_next_count, 0);
+
+        // Skip DRM in Play-Next decrements play_next_count properly.
+        let mut q2 = TrueShuffleQueue::new(true);
+        q2.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![make_track(1, "Cur", "A"), make_track(4, "Rest", "A")],
+            Some(1),
+        );
+        q2.play_next(make_drm_track(2));
+        q2.play_next(make_track(3, "OKNext", "A"));
+        assert_eq!(q2.play_next_count, 2);
+        assert_eq!(q2.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 3);
+        assert_eq!(q2.play_next_count, 0);
+
+        // Deleted track purged from history so go_prev skips it.
+        q2.advance_next(DrmPolicy::SkipInShuffle);
+        let cur_idx = q2.current_index().unwrap();
+        let prev_pos = q2.order().iter().position(|&id| id == 3).unwrap();
+        q2.remove_at(prev_pos);
+        assert!(cur_idx < 10);
+        assert_eq!(q2.go_prev().unwrap().id, 1);
+        assert_eq!(q2.play_next_count, 0);
+
+        // Unicode case-insensitive search.
+        let mut qu = TrueShuffleQueue::new(false);
+        qu.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![make_track(1, "Südwind", "Björk")],
+            Some(1),
+        );
+        assert_eq!(qu.filtered_indices("süd"), vec![0]);
+        assert_eq!(qu.filtered_indices("björk"), vec![0]);
     }
 }

@@ -10,7 +10,19 @@ pub const EQ_MIN_DB: f32 = -12.0;
 pub const EQ_MAX_DB: f32 = 12.0;
 
 #[inline]
+pub fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback.clamp(lo, hi)
+    }
+}
+
+#[inline]
 pub fn db_to_linear(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 1.0;
+    }
     10.0_f32.powf(db / 20.0)
 }
 
@@ -27,10 +39,7 @@ pub fn linear_to_db(lin: f32) -> f32 {
 /// perceptual curve (`v³`, ~-18 dB at 50%, ~-27 dB at 35%, ~-60 dB at 10%, 0 dB at 100%).
 #[inline]
 pub fn perceptual_volume_gain(slider_vol: f32) -> f32 {
-    if !slider_vol.is_finite() {
-        return 0.0;
-    }
-    let v = slider_vol.clamp(0.0, 1.0);
+    let v = clamp_finite(slider_vol, 0.0, 1.0, 0.0);
     v * v * v
 }
 
@@ -70,17 +79,20 @@ pub fn evaluate_crossfade_gains(curve: &CrossfadeCurve, t: f32) -> (f32, f32) {
             } else {
                 1.0 - eval_cubic_bezier_y(t, out_p1, out_p2)
             };
-            (y_out.clamp(0.0, 1.0), y_in.clamp(0.0, 1.0))
+            (
+                clamp_finite(y_out, 0.0, 1.0, 0.0),
+                clamp_finite(y_in, 0.0, 1.0, 0.0),
+            )
         }
     }
 }
 
 /// Solve cubic Bézier `(0,0) -> p1 -> p2 -> (1,1)` for `x(u) = t`, returning `y(u)`.
 fn eval_cubic_bezier_y(t: f32, p1: (f32, f32), p2: (f32, f32)) -> f32 {
-    let x1 = p1.0.clamp(0.0, 1.0);
-    let y1 = p1.1.clamp(0.0, 1.0);
-    let x2 = p2.0.clamp(0.0, 1.0);
-    let y2 = p2.1.clamp(0.0, 1.0);
+    let x1 = clamp_finite(p1.0, 0.0, 1.0, 0.0);
+    let y1 = clamp_finite(p1.1, 0.0, 1.0, 0.0);
+    let x2 = clamp_finite(p2.0, 0.0, 1.0, 1.0);
+    let y2 = clamp_finite(p2.1, 0.0, 1.0, 1.0);
 
     let bez = |u: f32, c1: f32, c2: f32| -> f32 {
         let inv = 1.0 - u;
@@ -115,7 +127,7 @@ fn eval_cubic_bezier_y(t: f32, p1: (f32, f32), p2: (f32, f32)) -> f32 {
         }
         u = 0.5 * (lo + hi);
     }
-    bez(u, y1, y2).clamp(0.0, 1.0)
+    clamp_finite(bez(u, y1, y2), 0.0, 1.0, t)
 }
 
 /// Smooth soft-clipper: linear below 0.95, tanh saturation approaching +-1.0.
@@ -145,28 +157,35 @@ pub struct AntiClickRamp {
 
 impl AntiClickRamp {
     pub fn new(initial: f32) -> Self {
+        let v = if initial.is_finite() { initial } else { 0.0 };
         Self {
-            current: initial,
-            target: initial,
+            current: v,
+            target: v,
             step: 0.0,
             remaining: 0,
         }
     }
 
     pub fn set_immediate(&mut self, value: f32) {
-        self.current = value;
-        self.target = value;
+        let v = if value.is_finite() { value } else { 0.0 };
+        self.current = v;
+        self.target = v;
         self.step = 0.0;
         self.remaining = 0;
     }
 
     pub fn ramp_to(&mut self, target: f32, frames: usize) {
-        if frames == 0 || (target - self.current).abs() < 1e-6 {
-            self.set_immediate(target);
+        let t = if target.is_finite() {
+            target
+        } else {
+            self.current
+        };
+        if frames == 0 || (t - self.current).abs() < 1e-6 {
+            self.set_immediate(t);
             return;
         }
-        self.target = target;
-        self.step = (target - self.current) / frames as f32;
+        self.target = t;
+        self.step = (t - self.current) / frames as f32;
         self.remaining = frames;
     }
 
@@ -229,7 +248,15 @@ impl StereoBiquad {
     }
 
     fn set_low_shelf(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 || freq_hz >= sample_rate * 0.45 {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || q <= 0.0
+            || !gain_db.is_finite()
+            || gain_db.abs() < 0.05
+            || freq_hz >= sample_rate * 0.45
+        {
             self.set_identity();
             return;
         }
@@ -250,7 +277,15 @@ impl StereoBiquad {
     }
 
     fn set_high_shelf(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 || freq_hz >= sample_rate * 0.45 {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || q <= 0.0
+            || !gain_db.is_finite()
+            || gain_db.abs() < 0.05
+            || freq_hz >= sample_rate * 0.45
+        {
             self.set_identity();
             return;
         }
@@ -271,7 +306,15 @@ impl StereoBiquad {
     }
 
     fn set_peaking(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 || freq_hz >= sample_rate * 0.45 {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || q <= 0.0
+            || !gain_db.is_finite()
+            || gain_db.abs() < 0.05
+            || freq_hz >= sample_rate * 0.45
+        {
             self.set_identity();
             return;
         }
@@ -292,23 +335,63 @@ impl StereoBiquad {
 
     #[inline]
     fn assign_normalized(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            self.set_identity();
+            return;
+        }
         let inv = 1.0 / a0;
-        self.b0 = b0 * inv;
-        self.b1 = b1 * inv;
-        self.b2 = b2 * inv;
-        self.a1 = a1 * inv;
-        self.a2 = a2 * inv;
+        let nb0 = b0 * inv;
+        let nb1 = b1 * inv;
+        let nb2 = b2 * inv;
+        let na1 = a1 * inv;
+        let na2 = a2 * inv;
+        if !(nb0.is_finite()
+            && nb1.is_finite()
+            && nb2.is_finite()
+            && na1.is_finite()
+            && na2.is_finite())
+        {
+            self.set_identity();
+            return;
+        }
+        self.b0 = nb0;
+        self.b1 = nb1;
+        self.b2 = nb2;
+        self.a1 = na1;
+        self.a2 = na2;
     }
 
     #[inline]
     fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let out_l = self.b0 * l + self.z1_l;
-        self.z1_l = self.b1 * l - self.a1 * out_l + self.z2_l;
-        self.z2_l = self.b2 * l - self.a2 * out_l;
+        let mut out_l = self.b0 * l + self.z1_l;
+        let mut z1_l = self.b1 * l - self.a1 * out_l + self.z2_l;
+        let mut z2_l = self.b2 * l - self.a2 * out_l;
+        if !out_l.is_finite() || out_l.abs() < 1e-20 {
+            out_l = 0.0;
+        }
+        if !z1_l.is_finite() || z1_l.abs() < 1e-20 {
+            z1_l = 0.0;
+        }
+        if !z2_l.is_finite() || z2_l.abs() < 1e-20 {
+            z2_l = 0.0;
+        }
+        self.z1_l = z1_l;
+        self.z2_l = z2_l;
 
-        let out_r = self.b0 * r + self.z1_r;
-        self.z1_r = self.b1 * r - self.a1 * out_r + self.z2_r;
-        self.z2_r = self.b2 * r - self.a2 * out_r;
+        let mut out_r = self.b0 * r + self.z1_r;
+        let mut z1_r = self.b1 * r - self.a1 * out_r + self.z2_r;
+        let mut z2_r = self.b2 * r - self.a2 * out_r;
+        if !out_r.is_finite() || out_r.abs() < 1e-20 {
+            out_r = 0.0;
+        }
+        if !z1_r.is_finite() || z1_r.abs() < 1e-20 {
+            z1_r = 0.0;
+        }
+        if !z2_r.is_finite() || z2_r.abs() < 1e-20 {
+            z2_r = 0.0;
+        }
+        self.z1_r = z1_r;
+        self.z2_r = z2_r;
         (out_l, out_r)
     }
 }
@@ -347,7 +430,7 @@ impl FiveBandEq {
     pub fn apply_settings(&mut self, settings: &EqSettings) {
         self.enabled = settings.enabled;
         for i in 0..5 {
-            self.bands_db[i] = settings.bands_db[i].clamp(EQ_MIN_DB, EQ_MAX_DB);
+            self.bands_db[i] = clamp_finite(settings.bands_db[i], EQ_MIN_DB, EQ_MAX_DB, 0.0);
         }
         self.recompute();
     }
@@ -355,7 +438,7 @@ impl FiveBandEq {
     pub fn apply_raw(&mut self, enabled: bool, bands_db: [f32; 5]) {
         self.enabled = enabled;
         for i in 0..5 {
-            self.bands_db[i] = bands_db[i].clamp(EQ_MIN_DB, EQ_MAX_DB);
+            self.bands_db[i] = clamp_finite(bands_db[i], EQ_MIN_DB, EQ_MAX_DB, 0.0);
         }
         self.recompute();
     }
@@ -372,11 +455,23 @@ impl FiveBandEq {
 
     #[inline]
     pub fn process_stereo(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
+        if !l.is_finite() || l.abs() < 1e-20 {
+            l = 0.0;
+        }
+        if !r.is_finite() || r.abs() < 1e-20 {
+            r = 0.0;
+        }
         if self.bypass {
             return (l, r);
         }
         for filter in &mut self.filters {
             (l, r) = filter.process_stereo(l, r);
+        }
+        if !l.is_finite() || l.abs() < 1e-20 {
+            l = 0.0;
+        }
+        if !r.is_finite() || r.abs() < 1e-20 {
+            r = 0.0;
         }
         (l, r)
     }
@@ -391,7 +486,12 @@ pub fn compute_auto_level_gain(stats: &AutoLevelStats, target_lufs: f32) -> f32 
     } else {
         return 1.0;
     };
-    let mut gain_db = (target_lufs - ref_level).clamp(AUTO_LEVEL_MIN_DB, AUTO_LEVEL_MAX_DB);
+    let mut gain_db = clamp_finite(
+        target_lufs - ref_level,
+        AUTO_LEVEL_MIN_DB,
+        AUTO_LEVEL_MAX_DB,
+        0.0,
+    );
     if stats.peak_db.is_finite() && stats.peak_db > -60.0 {
         let max_safe_db = AUTO_LEVEL_HEADROOM_DB - stats.peak_db;
         if gain_db > max_safe_db {

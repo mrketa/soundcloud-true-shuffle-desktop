@@ -8,6 +8,7 @@ members = [
     "crates/sc-storage",
     "crates/sc-platform",
     "crates/sc-login-helper",
+    "crates/sc-dj-voice",
     "crates/sc-spike",
     "crates/sc-app",
 ]
@@ -49,6 +50,8 @@ iced = { version = "0.14", default-features = false, features = [
 ] }
 keyring = { version = "3.6", features = ["windows-native"] }
 m3u8-rs = "6.0"
+misaki-rs = { version = "0.12", default-features = false, features = ["silver", "gb"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs"] }
 rand = "0.9"
 regex = "1.11"
 reqwest = { version = "0.13", default-features = false, features = [

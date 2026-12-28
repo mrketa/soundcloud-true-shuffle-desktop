@@ -42,6 +42,7 @@ pub struct HlsSegmentPlan {
     pub start_secs: f64,
     pub duration_secs: f32,
     pub media_sequence: u64,
+    pub init_map_url: Option<String>,
     pub key_uri: Option<String>,
     pub key_iv: Option<[u8; 16]>,
 }
@@ -57,10 +58,15 @@ pub struct HlsPlan {
 impl HlsPlan {
     /// Locate the segment index and fractional offset within that segment for `target_secs`.
     pub fn seek_target(&self, target_secs: f64) -> (usize, f64) {
-        if self.segments.is_empty() || target_secs <= 0.0 {
+        if self.segments.is_empty() || !target_secs.is_finite() || target_secs <= 0.0 {
             return (0, 0.0);
         }
-        let clamped = target_secs.min(self.total_duration_secs.max(0.0));
+        let max_dur = if self.total_duration_secs.is_finite() {
+            self.total_duration_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let clamped = target_secs.min(max_dur);
         for (idx, seg) in self.segments.iter().enumerate() {
             let end = seg.start_secs + seg.duration_secs as f64;
             if clamped < end || idx + 1 == self.segments.len() {
@@ -152,7 +158,7 @@ pub async fn fetch_and_parse_hls(http: &Client, manifest_url: &str) -> Result<Hl
                     .to_string();
             }
             Playlist::MediaPlaylist(media) => {
-                let mut init_map_url: Option<String> = None;
+                let mut active_init_map_url: Option<String> = None;
                 let mut active_key_uri: Option<String> = None;
                 let mut active_key_iv: Option<[u8; 16]> = None;
                 let mut is_encrypted_aes128 = false;
@@ -161,7 +167,7 @@ pub async fn fetch_and_parse_hls(http: &Client, manifest_url: &str) -> Result<Hl
 
                 for (idx, seg) in media.segments.iter().enumerate() {
                     if let Some(map) = &seg.map {
-                        init_map_url = Some(
+                        active_init_map_url = Some(
                             base.join(&map.uri)
                                 .map_err(|e| AudioError::Hls(e.to_string()))?
                                 .to_string(),
@@ -175,13 +181,18 @@ pub async fn fetch_and_parse_hls(http: &Client, manifest_url: &str) -> Result<Hl
                             }
                             KeyMethod::AES128 => {
                                 is_encrypted_aes128 = true;
-                                if let Some(uri) = &key.uri {
-                                    active_key_uri = Some(
-                                        base.join(uri)
-                                            .map_err(|e| AudioError::Hls(e.to_string()))?
-                                            .to_string(),
-                                    );
-                                }
+                                let uri = key
+                                    .uri
+                                    .as_deref()
+                                    .filter(|u| !u.trim().is_empty())
+                                    .ok_or_else(|| {
+                                        AudioError::Hls("AES-128 HLS key missing URI".to_string())
+                                    })?;
+                                active_key_uri = Some(
+                                    base.join(uri)
+                                        .map_err(|e| AudioError::Hls(e.to_string()))?
+                                        .to_string(),
+                                );
                                 active_key_iv = match &key.iv {
                                     Some(iv_str) => Some(parse_hls_iv(iv_str)?),
                                     None => None,
@@ -203,12 +214,14 @@ pub async fn fetch_and_parse_hls(http: &Client, manifest_url: &str) -> Result<Hl
                         start_secs: cursor_secs,
                         duration_secs: seg.duration,
                         media_sequence: media.media_sequence + idx as u64,
+                        init_map_url: active_init_map_url.clone(),
                         key_uri: active_key_uri.clone(),
                         key_iv: active_key_iv,
                     });
                     cursor_secs += seg.duration as f64;
                 }
 
+                let init_map_url = segments.first().and_then(|s| s.init_map_url.clone());
                 return Ok(HlsPlan {
                     init_map_url,
                     segments,
@@ -224,12 +237,20 @@ pub async fn fetch_and_parse_hls(http: &Client, manifest_url: &str) -> Result<Hl
 }
 
 pub fn parse_hls_iv(raw: &str) -> Result<[u8; 16], AudioError> {
-    let trimmed = raw
-        .trim()
+    let trimmed = raw.trim();
+    let hex_part = trimmed
         .strip_prefix("0x")
-        .or_else(|| raw.trim().strip_prefix("0X"))
-        .unwrap_or(raw.trim());
-    let bytes = hex::decode(trimmed).map_err(|e| AudioError::Hls(format!("invalid IV: {e}")))?;
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = if hex_part.len() % 2 == 1 {
+        let mut padded = String::with_capacity(hex_part.len() + 1);
+        padded.push('0');
+        padded.push_str(hex_part);
+        hex::decode(&padded)
+    } else {
+        hex::decode(hex_part)
+    }
+    .map_err(|e| AudioError::Hls(format!("invalid IV: {e}")))?;
     if bytes.len() > 16 {
         return Err(AudioError::Hls(format!("IV too long: {} bytes", bytes.len())));
     }
@@ -250,10 +271,12 @@ pub fn decrypt_aes128_cbc(
     iv: &[u8; 16],
 ) -> Result<Vec<u8>, AudioError> {
     let mut buf = ciphertext.to_vec();
-    let plain = Aes128CbcDec::new(key.into(), iv.into())
+    let plain_len = Aes128CbcDec::new(key.into(), iv.into())
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|_| AudioError::Hls("AES-128-CBC PKCS7 decryption failed".to_string()))?;
-    Ok(plain.to_vec())
+        .map_err(|_| AudioError::Hls("AES-128-CBC PKCS7 decryption failed".to_string()))?
+        .len();
+    buf.truncate(plain_len);
+    Ok(buf)
 }
 
 pub async fn fetch_segment_bytes(

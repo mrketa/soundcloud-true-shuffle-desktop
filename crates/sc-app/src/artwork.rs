@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 use iced::widget::image::Handle;
 
 const MAX_IN_MEMORY_ARTWORK: usize = 400;
+const HARD_MAX_IN_MEMORY_ARTWORK: usize = 600;
+const MAX_FAILED_CACHE_ENTRIES: usize = 512;
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// Upgrade SoundCloud `-large.jpg` artwork URLs to crisp `-t200x200.jpg` thumbnails.
@@ -129,6 +131,13 @@ impl ArtworkMemoryCache {
     pub fn mark_finished(&mut self, url: &str, bytes: Option<Vec<u8>>) {
         self.in_flight.remove(url);
         let Some(data) = bytes.filter(|b| is_valid_image_bytes(b)) else {
+            if self.failed_at.len() >= MAX_FAILED_CACHE_ENTRIES {
+                self.failed_at
+                    .retain(|_, ts| ts.elapsed() < FAILED_RETRY_COOLDOWN);
+                if self.failed_at.len() >= MAX_FAILED_CACHE_ENTRIES {
+                    self.failed_at.clear();
+                }
+            }
             self.failed_at.insert(url.to_string(), Instant::now());
             return;
         };
@@ -153,6 +162,11 @@ impl ArtworkMemoryCache {
 
     fn evict_if_needed(&mut self) {
         let cap = self.cap();
+        let hard_cap = if self.max_entries == 0 {
+            HARD_MAX_IN_MEMORY_ARTWORK
+        } else {
+            cap.saturating_mul(2)
+        };
         if self.handles.len() < cap {
             return;
         }
@@ -161,7 +175,7 @@ impl ArtworkMemoryCache {
             let Some(candidate) = self.order.pop_front() else {
                 break;
             };
-            if self.pinned.contains(&candidate) {
+            if self.pinned.contains(&candidate) && self.handles.len() < hard_cap {
                 skipped.push_back(candidate);
             } else {
                 self.handles.remove(&candidate);

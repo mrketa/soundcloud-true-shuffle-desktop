@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{CrossfadeCurve, CrossfadePreset, DjArchetype, EqSettings, SavedEqPreset};
+use crate::audio::{
+    CrossfadeCurve, CrossfadePreset, DjArchetype, DjTalkFrequency, DjVoiceId, DjVoiceModel,
+    EqSettings, SavedEqPreset,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
@@ -84,20 +87,74 @@ fn default_true() -> bool {
     true
 }
 
+fn default_volume() -> f32 {
+    0.55
+}
+
+fn default_crossfade_duration_secs() -> f32 {
+    4.0
+}
+
+fn default_artwork_cache_max_mb() -> u64 {
+    150
+}
+
+fn default_dj_voice_volume() -> f32 {
+    0.95
+}
+
+fn sanitize_bezier_point(p: &mut (f32, f32)) {
+    p.0 = if p.0.is_finite() {
+        p.0.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    p.1 = if p.1.is_finite() {
+        p.1.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+}
+
+fn sanitize_crossfade_curve(curve: &mut CrossfadeCurve) {
+    if let CrossfadeCurve::CustomBezier {
+        out_p1,
+        out_p2,
+        in_p1,
+        in_p2,
+        ..
+    } = curve
+    {
+        sanitize_bezier_point(out_p1);
+        sanitize_bezier_point(out_p2);
+        sanitize_bezier_point(in_p1);
+        sanitize_bezier_point(in_p2);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
     pub theme: ThemeMode,
+    #[serde(default)]
     pub drm_policy: DrmPolicy,
+    #[serde(default = "default_volume")]
     pub volume: f32,
+    #[serde(default = "default_true")]
     pub crossfade_enabled: bool,
+    #[serde(default = "default_crossfade_duration_secs")]
     pub crossfade_duration_secs: f32,
+    #[serde(default)]
     pub crossfade_curve: CrossfadeCurve,
     #[serde(default)]
     pub custom_crossfade_presets: Vec<CrossfadePreset>,
+    #[serde(default = "default_true")]
     pub auto_level_enabled: bool,
+    #[serde(default)]
     pub eq: EqSettings,
     #[serde(default)]
     pub custom_eq_presets: Vec<SavedEqPreset>,
+    #[serde(default = "default_true")]
     pub tray_on_close: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
@@ -111,11 +168,23 @@ pub struct AppSettings {
     pub true_dj_enabled: bool,
     #[serde(default)]
     pub dj_archetype: DjArchetype,
+    #[serde(default)]
+    pub dj_voice_enabled: bool,
+    #[serde(default)]
+    pub dj_voice_model: DjVoiceModel,
+    #[serde(default)]
+    pub dj_voice_id: DjVoiceId,
+    #[serde(default = "default_dj_voice_volume")]
+    pub dj_voice_volume: f32,
+    #[serde(default)]
+    pub dj_talk_frequency: DjTalkFrequency,
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
     #[serde(default)]
     pub last_update_check_unix: u64,
+    #[serde(default)]
     pub preferred_output_device: Option<String>,
+    #[serde(default = "default_artwork_cache_max_mb")]
     pub artwork_cache_max_mb: u64,
     #[serde(default = "default_true")]
     pub drm_webview_playback_enabled: bool,
@@ -123,6 +192,52 @@ pub struct AppSettings {
     pub keep_drm_engine_warm: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+}
+
+impl AppSettings {
+    /// Clamps numeric fields and replaces non-finite floats with safe defaults.
+    pub fn sanitize(&mut self) {
+        self.volume = if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
+        } else {
+            default_volume()
+        };
+        self.dj_voice_volume = if self.dj_voice_volume.is_finite() {
+            self.dj_voice_volume.clamp(0.20, 1.40)
+        } else {
+            default_dj_voice_volume()
+        };
+        self.crossfade_duration_secs = if self.crossfade_duration_secs.is_finite() {
+            self.crossfade_duration_secs.clamp(1.0, 15.0)
+        } else {
+            default_crossfade_duration_secs()
+        };
+        for band in &mut self.eq.bands_db {
+            *band = if band.is_finite() {
+                band.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
+        }
+        for preset in &mut self.custom_eq_presets {
+            for band in &mut preset.bands_db {
+                *band = if band.is_finite() {
+                    band.clamp(-12.0, 12.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+        sanitize_crossfade_curve(&mut self.crossfade_curve);
+        for preset in &mut self.custom_crossfade_presets {
+            sanitize_crossfade_curve(&mut preset.curve);
+        }
+        self.artwork_cache_max_mb = if self.artwork_cache_max_mb == 0 {
+            default_artwork_cache_max_mb()
+        } else {
+            self.artwork_cache_max_mb.clamp(10, 2048)
+        };
+    }
 }
 
 impl Default for AppSettings {
@@ -145,6 +260,11 @@ impl Default for AppSettings {
             live_sync_enabled: true,
             true_dj_enabled: false,
             dj_archetype: DjArchetype::DeepFlow,
+            dj_voice_enabled: false,
+            dj_voice_model: DjVoiceModel::StudioHd,
+            dj_voice_id: DjVoiceId::Xavier,
+            dj_voice_volume: 0.95,
+            dj_talk_frequency: DjTalkFrequency::EverySet,
             update_check_enabled: true,
             last_update_check_unix: 0,
             preferred_output_device: None,
@@ -200,6 +320,11 @@ mod tests {
         assert!(settings.live_sync_enabled);
         assert!(!settings.true_dj_enabled);
         assert_eq!(settings.dj_archetype, DjArchetype::DeepFlow);
+        assert!(!settings.dj_voice_enabled);
+        assert_eq!(settings.dj_voice_model, DjVoiceModel::StudioHd);
+        assert_eq!(settings.dj_voice_id, DjVoiceId::Xavier);
+        assert!((settings.dj_voice_volume - 0.95).abs() < 1e-6);
+        assert_eq!(settings.dj_talk_frequency, DjTalkFrequency::EverySet);
         assert!(settings.drm_webview_playback_enabled);
         assert!(!settings.keep_drm_engine_warm);
         assert!(!settings.sidebar_collapsed);
@@ -273,6 +398,11 @@ mod tests {
         assert!(decoded.global_hotkeys_enabled);
         assert!(!decoded.true_dj_enabled);
         assert_eq!(decoded.dj_archetype, DjArchetype::DeepFlow);
+        assert!(!decoded.dj_voice_enabled);
+        assert_eq!(decoded.dj_voice_model, DjVoiceModel::StudioHd);
+        assert_eq!(decoded.dj_voice_id, DjVoiceId::Xavier);
+        assert!((decoded.dj_voice_volume - 0.95).abs() < 1e-6);
+        assert_eq!(decoded.dj_talk_frequency, DjTalkFrequency::EverySet);
         assert!(decoded.custom_crossfade_presets.is_empty());
         assert!(decoded.custom_eq_presets.is_empty());
         assert!(decoded.update_check_enabled);
@@ -280,5 +410,61 @@ mod tests {
         assert!(decoded.drm_webview_playback_enabled);
         assert!(!decoded.keep_drm_engine_warm);
         assert!(!decoded.sidebar_collapsed);
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range_and_non_finite_values() {
+        let mut s = AppSettings {
+            volume: f32::NAN,
+            dj_voice_volume: f32::INFINITY,
+            crossfade_duration_secs: -5.0,
+            crossfade_curve: CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (-1.0, f32::NAN),
+                out_p2: (2.0, 0.4),
+                in_p1: (f32::NEG_INFINITY, 1.5),
+                in_p2: (0.2, 0.8),
+            },
+            eq: EqSettings {
+                enabled: true,
+                bands_db: [-20.0, f32::NAN, 18.0, f32::INFINITY, 3.0],
+                preset_name: "Custom".to_string(),
+            },
+            artwork_cache_max_mb: 0,
+            ..Default::default()
+        };
+        s.sanitize();
+        assert!((s.volume - 0.55).abs() < 1e-6);
+        assert!((s.dj_voice_volume - 0.95).abs() < 1e-6);
+        assert!((s.crossfade_duration_secs - 1.0).abs() < 1e-6);
+        assert_eq!(s.eq.bands_db, [-12.0, 0.0, 12.0, 0.0, 3.0]);
+        assert_eq!(s.artwork_cache_max_mb, 150);
+        assert_eq!(
+            s.crossfade_curve,
+            CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.0, 0.5),
+                out_p2: (1.0, 0.4),
+                in_p1: (0.5, 1.0),
+                in_p2: (0.2, 0.8),
+            }
+        );
+
+        s.volume = 2.0;
+        s.dj_voice_volume = 0.05;
+        s.crossfade_duration_secs = f32::NAN;
+        s.artwork_cache_max_mb = 5;
+        s.sanitize();
+        assert!((s.volume - 1.0).abs() < 1e-6);
+        assert!((s.dj_voice_volume - 0.20).abs() < 1e-6);
+        assert!((s.crossfade_duration_secs - 4.0).abs() < 1e-6);
+        assert_eq!(s.artwork_cache_max_mb, 10);
+
+        s.artwork_cache_max_mb = 9999;
+        s.sanitize();
+        assert_eq!(s.artwork_cache_max_mb, 2048);
+
+        let partial: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(partial, AppSettings::default());
     }
 }

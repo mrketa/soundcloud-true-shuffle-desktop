@@ -4,6 +4,7 @@ mod anim;
 mod app;
 mod artwork;
 mod bezier_editor;
+mod dj_voice_client;
 mod drm_deck;
 mod eq_editor;
 mod icons;

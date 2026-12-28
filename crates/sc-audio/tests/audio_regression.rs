@@ -538,3 +538,110 @@ fn solo_fade_out_and_standby_fade_in_are_click_free_and_exact() {
         drop(r);
     }
 }
+
+#[test]
+fn voice_overlay_ducks_music_plays_while_paused_and_allocates_zero_in_rt_callback() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+
+    // 1. Verify voice overlay plays cleanly while music decks are paused.
+    let voice_len = sr as usize / 2; // 0.5s
+    let (mut pv1, cv1) = RingBuffer::new(voice_len);
+    for i in 0..voice_len {
+        let s = (std::f32::consts::TAU * 300.0 * i as f32 / sr as f32).sin() * 0.4;
+        pv1.push(s).unwrap();
+    }
+    cmd_tx
+        .push(MixerCommand::PlayVoiceOverlay {
+            consumer: cv1,
+            voice_gain: 1.0,
+            duck_gain: 0.24,
+            attack_secs: 0.05,
+            release_secs: 0.05,
+        })
+        .unwrap();
+
+    let mut paused_buf = vec![0.0_f32; 4096 * 2];
+    let mut finish_buf = vec![0.0_f32; voice_len * 2];
+
+    ALLOCS.store(0, Ordering::Relaxed);
+    DEALLOCS.store(0, Ordering::Relaxed);
+    COUNT_THIS_THREAD.with(|c| c.set(true));
+    mixer.render_stereo_f32(&mut paused_buf);
+    mixer.render_stereo_f32(&mut finish_buf);
+    COUNT_THIS_THREAD.with(|c| c.set(false));
+
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "voice render allocated");
+    assert_eq!(DEALLOCS.load(Ordering::Relaxed), 0, "voice render deallocated");
+    assert!(rms(&paused_buf) > 0.1, "expected audible voice while paused");
+    assert!(!tel.voice_playing.load(Ordering::Relaxed));
+
+    // Reap retired consumer off the RT thread.
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+
+    // 2. Verify music ducking when playing + cancel restores level with zero RT allocs.
+    let (mut pa, ca) = RingBuffer::new(sr as usize * 4);
+    push_all(&mut pa, &fill_sine(sr, 440.0, 0.5, sr as usize * 2));
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca,
+            auto_level_gain: 1.0,
+            make_active: true,
+        })
+        .unwrap();
+    let mut before_buf = vec![0.0_f32; 4096 * 2];
+    mixer.render_stereo_f32(&mut before_buf);
+    let rms_before = rms(&before_buf);
+
+    let (mut pv2, cv2) = RingBuffer::new(sr as usize);
+    for _ in 0..sr as usize {
+        pv2.push(0.0).unwrap();
+    }
+    cmd_tx
+        .push(MixerCommand::PlayVoiceOverlay {
+            consumer: cv2,
+            voice_gain: 1.0,
+            duck_gain: 0.24,
+            attack_secs: 0.02,
+            release_secs: 0.02,
+        })
+        .unwrap();
+    let mut duck_attack = vec![0.0_f32; 4096 * 2];
+    let mut ducked_buf = vec![0.0_f32; 4096 * 2];
+    let mut cancel_buf = vec![0.0_f32; 4096 * 2];
+    let mut recovered_buf = vec![0.0_f32; 4096 * 2];
+
+    ALLOCS.store(0, Ordering::Relaxed);
+    DEALLOCS.store(0, Ordering::Relaxed);
+    COUNT_THIS_THREAD.with(|c| c.set(true));
+    mixer.render_stereo_f32(&mut duck_attack);
+    mixer.render_stereo_f32(&mut ducked_buf);
+    COUNT_THIS_THREAD.with(|c| c.set(false));
+    cmd_tx.push(MixerCommand::CancelVoiceOverlay).unwrap();
+    COUNT_THIS_THREAD.with(|c| c.set(true));
+    mixer.render_stereo_f32(&mut cancel_buf);
+    mixer.render_stereo_f32(&mut recovered_buf);
+    COUNT_THIS_THREAD.with(|c| c.set(false));
+
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "duck render allocated");
+    assert_eq!(DEALLOCS.load(Ordering::Relaxed), 0, "duck render deallocated");
+
+    let rms_ducked = rms(&ducked_buf);
+    let rms_recovered = rms(&recovered_buf);
+    assert!(
+        rms_ducked < rms_before * 0.35,
+        "expected ducked RMS < 35% of before: before={rms_before}, ducked={rms_ducked}"
+    );
+    assert!(
+        rms_recovered > rms_before * 0.85,
+        "expected recovered RMS > 85% of before: before={rms_before}, recovered={rms_recovered}"
+    );
+    assert!(!tel.voice_playing.load(Ordering::Relaxed));
+
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+}

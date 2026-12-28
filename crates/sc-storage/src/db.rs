@@ -68,7 +68,9 @@ pub struct Database {
 impl Database {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )?;
         let mut db = Self { conn };
         db.migrate()?;
         Ok(db)
@@ -132,10 +134,12 @@ impl Database {
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
-        match self.get_kv(KV_SETTINGS)? {
-            Some(json) => Ok(serde_json::from_str(&json)?),
-            None => Ok(AppSettings::default()),
-        }
+        let mut settings = match self.get_kv(KV_SETTINGS)? {
+            Some(json) => serde_json::from_str::<AppSettings>(&json).unwrap_or_default(),
+            None => AppSettings::default(),
+        };
+        settings.sanitize();
+        Ok(settings)
     }
 
     pub fn save_settings(
@@ -143,13 +147,15 @@ impl Database {
         settings: &AppSettings,
         now_unix: u64,
     ) -> Result<(), StorageError> {
-        let json = serde_json::to_string(settings)?;
+        let mut clean = settings.clone();
+        clean.sanitize();
+        let json = serde_json::to_string(&clean)?;
         self.set_kv(KV_SETTINGS, &json, now_unix)
     }
 
     pub fn load_queue(&self) -> Result<QueueSnapshot, StorageError> {
         match self.get_kv(KV_QUEUE)? {
-            Some(json) => Ok(serde_json::from_str(&json)?),
+            Some(json) => Ok(serde_json::from_str::<QueueSnapshot>(&json).unwrap_or_default()),
             None => Ok(QueueSnapshot::default()),
         }
     }
@@ -161,7 +167,7 @@ impl Database {
 
     pub fn load_cached_client_id(&self) -> Result<Option<CachedClientMeta>, StorageError> {
         match self.get_kv(KV_CLIENT_ID)? {
-            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Some(json) => Ok(serde_json::from_str::<CachedClientMeta>(&json).ok()),
             None => Ok(None),
         }
     }
@@ -220,11 +226,12 @@ impl Database {
     }
 
     pub fn top_played_tracks(&self, limit: usize) -> Result<Vec<TrackPlayStats>, StorageError> {
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT track_id, play_count, total_played_ms, last_played_at
              FROM track_stats ORDER BY play_count DESC, total_played_ms DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let rows = stmt.query_map(params![sql_limit], |r| {
             Ok(TrackPlayStats {
                 track_id: r.get::<_, i64>(0)? as u64,
                 play_count: r.get::<_, i64>(1)? as u64,
@@ -275,6 +282,7 @@ impl Database {
     }
 
     pub fn top_played_tracks_with_meta(&self, limit: usize) -> Result<Vec<TopTrackStat>, StorageError> {
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT s.track_id, s.play_count, s.total_played_ms, s.last_played_at, m.title, m.artist
              FROM track_stats s
@@ -282,7 +290,7 @@ impl Database {
              ORDER BY s.play_count DESC, s.total_played_ms DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let rows = stmt.query_map(params![sql_limit], |r| {
             Ok(TopTrackStat {
                 stats: TrackPlayStats {
                     track_id: r.get::<_, i64>(0)? as u64,
@@ -302,6 +310,12 @@ impl Database {
     }
 
     pub fn save_auto_level(&self, stats: &AutoLevelStats) -> Result<(), StorageError> {
+        if !stats.integrated_lufs.is_finite()
+            || !stats.rms_db.is_finite()
+            || !stats.peak_db.is_finite()
+        {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -329,18 +343,37 @@ impl Database {
                  FROM auto_level_cache WHERE track_id = ?1",
                 params![track_id as i64],
                 |r| {
-                    Ok(AutoLevelStats {
-                        track_id: r.get::<_, i64>(0)? as u64,
-                        integrated_lufs: r.get::<_, f64>(1)? as f32,
-                        rms_db: r.get::<_, f64>(2)? as f32,
-                        peak_db: r.get::<_, f64>(3)? as f32,
-                        updated_at_unix: r.get::<_, i64>(4)? as u64,
+                    let id = r.get::<_, i64>(0)? as u64;
+                    let lufs = value_to_finite_f32(r.get::<_, rusqlite::types::Value>(1)?);
+                    let rms = value_to_finite_f32(r.get::<_, rusqlite::types::Value>(2)?);
+                    let peak = value_to_finite_f32(r.get::<_, rusqlite::types::Value>(3)?);
+                    let updated = r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64;
+                    Ok(match (lufs, rms, peak) {
+                        (Some(integrated_lufs), Some(rms_db), Some(peak_db)) => {
+                            Some(AutoLevelStats {
+                                track_id: id,
+                                integrated_lufs,
+                                rms_db,
+                                peak_db,
+                                updated_at_unix: updated,
+                            })
+                        }
+                        _ => None,
                     })
                 },
             )
             .optional()?;
-        Ok(row)
+        Ok(row.flatten())
     }
+}
+
+fn value_to_finite_f32(val: rusqlite::types::Value) -> Option<f32> {
+    let f = match val {
+        rusqlite::types::Value::Integer(i) => i as f32,
+        rusqlite::types::Value::Real(r) => r as f32,
+        _ => return None,
+    };
+    f.is_finite().then_some(f)
 }
 
 #[cfg(test)]
@@ -438,5 +471,50 @@ mod tests {
         assert_eq!(top[0].artist.as_deref(), Some("Artist A"));
         assert_eq!(top[1].stats.track_id, 200);
         assert_eq!(top[1].title, None);
+    }
+
+    #[test]
+    fn gracefully_recovers_from_corrupt_json_and_non_finite_auto_level() {
+        let db = Database::open_in_memory().unwrap();
+        db.set_kv(KV_SETTINGS, "{not valid json", 1).unwrap();
+        db.set_kv(KV_QUEUE, "broken", 1).unwrap();
+        db.set_kv(KV_CLIENT_ID, "oops", 1).unwrap();
+
+        assert_eq!(db.load_settings().unwrap(), AppSettings::default());
+        assert_eq!(db.load_queue().unwrap(), QueueSnapshot::default());
+        assert_eq!(db.load_cached_client_id().unwrap(), None);
+
+        let mut dirty = AppSettings::default();
+        dirty.volume = 9.0;
+        dirty.eq.bands_db[0] = f32::NAN;
+        db.save_settings(&dirty, 10).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert!((loaded.volume - 1.0).abs() < 1e-6);
+        assert_eq!(loaded.eq.bands_db[0], 0.0);
+
+        let bad_al = AutoLevelStats {
+            track_id: 77,
+            integrated_lufs: f32::NAN,
+            rms_db: -12.0,
+            peak_db: -1.0,
+            updated_at_unix: 100,
+        };
+        db.save_auto_level(&bad_al).unwrap();
+        assert_eq!(db.load_auto_level(77).unwrap(), None);
+
+        // Simulate corrupt text/Infinity row directly in SQLite (SQLite allows text/Inf in NOT NULL REAL columns).
+        db.conn()
+            .execute(
+                "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
+                 VALUES (88, 9e999, 'corrupt', -1.0, 100)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.load_auto_level(88).unwrap(), None);
+
+        // usize::MAX limit must clamp to i64::MAX without wrapping negative.
+        db.record_track_play(1, 1000, 10).unwrap();
+        assert_eq!(db.top_played_tracks(usize::MAX).unwrap().len(), 1);
+        assert_eq!(db.top_played_tracks_with_meta(usize::MAX).unwrap().len(), 1);
     }
 }

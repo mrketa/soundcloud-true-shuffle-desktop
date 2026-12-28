@@ -1,8 +1,15 @@
+use std::sync::OnceLock;
+
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+fn cf_policy_epoch_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#""AWS:EpochTime"\s*:\s*(\d{10,13})"#).expect("valid regex"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StreamEncryption {
@@ -303,8 +310,7 @@ pub fn parse_signed_stream_expiry_ms(stream_url: &str) -> Option<i64> {
             .or_else(|_| URL_SAFE_NO_PAD.decode(&policy))
             .ok()?;
         let text = String::from_utf8(decoded).ok()?;
-        let re = Regex::new(r#""AWS:EpochTime"\s*:\s*(\d{10,13})"#).ok()?;
-        if let Some(cap) = re.captures(&text)
+        if let Some(cap) = cf_policy_epoch_regex().captures(&text)
             && let Some(m) = cap.get(1)
         {
             return to_valid_ms(m.as_str());
@@ -314,9 +320,31 @@ pub fn parse_signed_stream_expiry_ms(stream_url: &str) -> Option<i64> {
     None
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn parse_iso8601_compact_utc_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    if !b[0..8].iter().all(u8::is_ascii_digit) || !b[9..15].iter().all(u8::is_ascii_digit) {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -325,7 +353,8 @@ fn parse_iso8601_compact_utc_ms(s: &str) -> Option<i64> {
     let hour: i64 = s[9..11].parse().ok()?;
     let min: i64 = s[11..13].parse().ok()?;
     let sec: i64 = s[13..15].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+    let max_day = days_in_month(year, month);
+    if max_day == 0 || day < 1 || day > max_day || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -420,6 +449,13 @@ mod tests {
             .replace('/', "~");
         let cf_url = format!("https://cf-hls-media.sndcdn.com/playlist.m3u8?Policy={encoded}");
         assert_eq!(parse_signed_stream_expiry_ms(&cf_url), Some(1_770_000_000_000));
+
+        assert!(parse_iso8601_compact_utc_ms("20240229T120000Z").is_some());
+        assert!(parse_iso8601_compact_utc_ms("20000229T120000Z").is_some());
+        assert!(parse_iso8601_compact_utc_ms("20260229T120000Z").is_none());
+        assert!(parse_iso8601_compact_utc_ms("19000229T120000Z").is_none());
+        assert!(parse_iso8601_compact_utc_ms("20260431T120000Z").is_none());
+        assert!(parse_iso8601_compact_utc_ms("20260131T120000Z").is_some());
     }
 
     #[test]

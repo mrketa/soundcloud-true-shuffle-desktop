@@ -12,23 +12,108 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    WAIT_OBJECT_0, WPARAM,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_FAILED,
+    WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
-};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
     MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
     RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateEventW(
+        lp_event_attributes: *const c_void,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegCreateKeyExW(
+        hkey: *mut c_void,
+        lp_sub_key: *const u16,
+        reserved: u32,
+        lp_class: *const u16,
+        dw_options: u32,
+        sam_desired: u32,
+        lp_security_attributes: *const c_void,
+        phk_result: *mut *mut c_void,
+        lpdw_disposition: *mut u32,
+    ) -> u32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+const SW_SHOWNORMAL: i32 = 1;
+const MAX_TRAY_TOOLTIP_UTF16_UNITS: usize = 127;
+const MAX_AUTOSTART_REG_BYTES: u32 = 64 * 1024;
+
+struct OwnedHandle(isize);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut c_void));
+            }
+        }
+    }
+}
+
+fn truncate_utf16_units(s: &str, max_units: usize) -> String {
+    let mut units = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let need = ch.len_utf16();
+        if units + need > max_units {
+            break;
+        }
+        units += need;
+        end = idx + ch.len_utf8();
+    }
+    s[..end].to_string()
+}
+
+pub(crate) fn format_tray_tooltip(artist: &str, title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() {
+        return "SoundCloud True Shuffle Desktop".to_string();
+    }
+    let artist = artist.trim();
+    let raw = if artist.is_empty() {
+        title.to_string()
+    } else {
+        format!("{artist} — {title}")
+    };
+    truncate_utf16_units(&raw, MAX_TRAY_TOOLTIP_UTF16_UNITS)
+}
 
 use crate::discord::DiscordPresenceClient;
 use crate::icon::generate_tray_rgba_icon;
@@ -78,26 +163,28 @@ pub(crate) fn acquire_single_instance_named(
     let mutex_w = to_wide_null(mutex_name);
     let event_w = to_wide_null(wake_event_name);
     unsafe {
-        let Ok(mutex_h) = CreateMutexW(None, false, PCWSTR(mutex_w.as_ptr())) else {
+        // Create or open the wake event before acquiring the mutex to eliminate the startup race.
+        let wake_ptr = CreateEventW(std::ptr::null(), 0, 0, event_w.as_ptr());
+        let wake_h = (!wake_ptr.is_null()).then_some(HANDLE(wake_ptr));
+        let mutex_ptr = CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr());
+        if mutex_ptr.is_null() {
             return SingleInstanceOutcome::Primary(SingleInstanceGuard {
                 mutex_handle: 0,
-                wake_event_handle: 0,
+                wake_event_handle: wake_h.map(|h| h.0 as isize).unwrap_or(0),
             });
-        };
+        }
+        let mutex_h = HANDLE(mutex_ptr);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(mutex_h);
-            if let Ok(wake_h) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_w.as_ptr())) {
-                let _ = SetEvent(wake_h);
-                let _ = CloseHandle(wake_h);
+            if let Some(wh) = wake_h {
+                let _ = SetEvent(wh);
+                let _ = CloseHandle(wh);
             }
             return SingleInstanceOutcome::AlreadyRunning;
         }
-        let wake_h = CreateEventW(None, false, false, PCWSTR(event_w.as_ptr()))
-            .map(|h| h.0 as isize)
-            .unwrap_or(0);
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
             mutex_handle: mutex_h.0 as isize,
-            wake_event_handle: wake_h,
+            wake_event_handle: wake_h.map(|h| h.0 as isize).unwrap_or(0),
         })
     }
 }
@@ -155,9 +242,13 @@ impl PlatformHandle {
 
 impl Drop for PlatformHandle {
     fn drop(&mut self) {
-        if self.cmd_event != 0 && Arc::strong_count(&self.thread) == 1 {
-            unsafe {
-                let _ = CloseHandle(HANDLE(self.cmd_event as *mut c_void));
+        if Arc::strong_count(&self.thread) == 1 {
+            self.shutdown();
+            if self.cmd_event != 0 {
+                unsafe {
+                    let _ = CloseHandle(HANDLE(self.cmd_event as *mut c_void));
+                }
+                self.cmd_event = 0;
             }
         }
     }
@@ -241,14 +332,47 @@ pub fn start_platform(
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
 
-    let cmd_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
-        .map_err(|e| PlatformError::Os(format!("CreateEventW failed: {e}")))?
-        .0 as isize;
-    let wake_event = single_instance.wake_event_raw();
+    let cmd_event_ptr = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if cmd_event_ptr.is_null() {
+        return Err(PlatformError::Os(format!(
+            "CreateEventW failed: {:?}",
+            unsafe { GetLastError() }
+        )));
+    }
+    let cmd_event = cmd_event_ptr as isize;
+    let wake_event = {
+        let src = single_instance.wake_event_raw();
+        if src != 0 {
+            unsafe {
+                let cur_proc = GetCurrentProcess();
+                let mut dup = HANDLE::default();
+                if DuplicateHandle(
+                    cur_proc,
+                    HANDLE(src as *mut c_void),
+                    cur_proc,
+                    &mut dup,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+                .is_ok()
+                {
+                    dup.0 as isize
+                } else {
+                    0
+                }
+            }
+        } else {
+            0
+        }
+    };
 
-    let join = std::thread::Builder::new()
+    let wake_owned = OwnedHandle(wake_event);
+    let join_res = std::thread::Builder::new()
         .name("sc-platform-win32".to_string())
         .spawn(move || {
+            let wake_owned = wake_owned;
+            let wake_event = wake_owned.0;
             let class_name = to_wide_null("ScTrueShuffleHiddenPlatformWindow");
             let hwnd = unsafe {
                 let hmod = GetModuleHandleW(None).unwrap_or_default();
@@ -342,22 +466,35 @@ pub fn start_platform(
             }
 
             let mut running = true;
+            let mut wait_failures = 0u32;
             while running {
-                let wake_signaled = unsafe {
-                    let wait_res = MsgWaitForMultipleObjects(
-                        Some(&wait_handles),
-                        false,
-                        500,
-                        QS_ALLINPUT,
-                    );
+                let (wake_signaled, failed) = unsafe {
+                    let wait_res = if wait_handles.is_empty() {
+                        MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT)
+                    } else {
+                        MsgWaitForMultipleObjects(Some(&wait_handles), false, 500, QS_ALLINPUT)
+                    };
 
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
-                    wake_event != 0 && wait_res == WAIT_OBJECT_0
+                    (
+                        wake_event != 0 && wait_res == WAIT_OBJECT_0,
+                        wait_res == WAIT_FAILED,
+                    )
                 };
+
+                if failed {
+                    wait_failures = wait_failures.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(100));
+                    if wait_failures >= 5 {
+                        break;
+                    }
+                } else {
+                    wait_failures = 0;
+                }
 
                 if wake_signaled {
                     let _ = ev_tx.send(PlatformEvent::ShowOrFocusMain);
@@ -384,7 +521,11 @@ pub fn start_platform(
                                     } else {
                                         Some(now.artist.as_str())
                                     },
-                                    album: Some(now.album.as_str()),
+                                    album: if now.album.is_empty() {
+                                        None
+                                    } else {
+                                        Some(now.album.as_str())
+                                    },
                                     cover_url: cover,
                                     duration,
                                 });
@@ -401,11 +542,7 @@ pub fn start_platform(
                                 let _ = controls.set_playback(playback);
                             }
                             if let Some(ti) = tray_icon.as_ref() {
-                                let tip = if now.title.is_empty() {
-                                    "SoundCloud True Shuffle Desktop".to_string()
-                                } else {
-                                    format!("{} — {}", now.artist, now.title)
-                                };
+                                let tip = format_tray_tooltip(&now.artist, &now.title);
                                 let _ = ti.set_tooltip(Some(tip));
                             }
                             discord.update(&now);
@@ -420,7 +557,10 @@ pub fn start_platform(
                         }
                         PlatformCommand::SetTrayTooltip(tip) => {
                             if let Some(ti) = tray_icon.as_ref() {
-                                let _ = ti.set_tooltip(Some(tip));
+                                let _ = ti.set_tooltip(Some(truncate_utf16_units(
+                                    &tip,
+                                    MAX_TRAY_TOOLTIP_UTF16_UNITS,
+                                )));
                             }
                         }
                         PlatformCommand::Shutdown => {
@@ -430,8 +570,6 @@ pub fn start_platform(
                     }
                 }
 
-                // Check wake event explicitly using zero-timeout poll on auto-reset?
-                // Handled directly below via tray/hotkey/menu draining.
                 while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -487,8 +625,20 @@ pub fn start_platform(
                     PostQuitMessage(0);
                 }
             }
-        })
-        .map_err(|e| PlatformError::Os(format!("failed to spawn platform thread: {e}")))?;
+            drop(wake_owned);
+        });
+
+    let join = match join_res {
+        Ok(j) => j,
+        Err(e) => {
+            unsafe {
+                let _ = CloseHandle(HANDLE(cmd_event as *mut c_void));
+            }
+            return Err(PlatformError::Os(format!(
+                "failed to spawn platform thread: {e}"
+            )));
+        }
+    };
 
     Ok((
         PlatformHandle {
@@ -504,21 +654,22 @@ pub fn set_autostart(enabled: bool) -> Result<(), PlatformError> {
     let key_w = to_wide_null(RUN_REG_KEY);
     let val_w = to_wide_null(RUN_REG_VALUE);
     unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_w.as_ptr()),
-            None,
-            None,
-            Default::default(),
-            KEY_WRITE,
-            None,
-            &mut hkey,
-            None,
-        );
+        let mut hkey_raw: *mut c_void = std::ptr::null_mut();
+        let status = WIN32_ERROR(RegCreateKeyExW(
+            HKEY_CURRENT_USER.0,
+            key_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE.0,
+            std::ptr::null(),
+            &mut hkey_raw,
+            std::ptr::null_mut(),
+        ));
         if status.is_err() {
             return Err(PlatformError::Os(format!("RegCreateKeyExW failed: {status:?}")));
         }
+        let hkey = HKEY(hkey_raw);
 
         let res = if enabled {
             let exe = std::env::current_exe()
@@ -536,8 +687,12 @@ pub fn set_autostart(enabled: bool) -> Result<(), PlatformError> {
                 Ok(())
             }
         } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
-            Ok(())
+            let st = RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr()));
+            if st.is_err() && st != ERROR_FILE_NOT_FOUND {
+                Err(PlatformError::Os(format!("RegDeleteValueW failed: {st:?}")))
+            } else {
+                Ok(())
+            }
         };
         let _ = RegCloseKey(hkey);
         res
@@ -554,32 +709,73 @@ pub fn is_autostart_enabled() -> bool {
         {
             return false;
         }
+        let mut value_type = REG_VALUE_TYPE::default();
         let mut size = 0u32;
-        let exists = RegQueryValueExW(
+        let query_size = RegQueryValueExW(
             hkey,
             PCWSTR(val_w.as_ptr()),
             None,
-            None,
+            Some(&mut value_type),
             None,
             Some(&mut size),
-        )
-        .is_ok()
-            && size > 0;
+        );
+        let enabled = if query_size.is_ok()
+            && (value_type == REG_SZ || value_type == REG_EXPAND_SZ)
+            && size >= 2
+            && size <= MAX_AUTOSTART_REG_BYTES
+        {
+            let mut buf = vec![0u8; size as usize];
+            let mut read_size = size;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut read_size),
+            )
+            .is_ok()
+                && (value_type == REG_SZ || value_type == REG_EXPAND_SZ)
+                && read_size >= 2
+            {
+                let u16_len = (read_size as usize).min(buf.len()) / 2;
+                let units: Vec<u16> = buf[..u16_len * 2]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let trimmed_len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                let val = String::from_utf16_lossy(&units[..trimmed_len]);
+                !val.trim().is_empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let _ = RegCloseKey(hkey);
-        exists
+        enabled
     }
 }
 
 pub fn open_external_url(raw: &str) -> Result<(), PlatformError> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
     let clean = crate::validate_external_https_url(raw)?;
-    Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", &clean])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()
-        .map_err(|e| PlatformError::Os(format!("failed to open browser URL: {e}")))?;
+    let op_w = to_wide_null("open");
+    let url_w = to_wide_null(&clean);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        return Err(PlatformError::Os(format!(
+            "ShellExecuteW failed with code {rc}"
+        )));
+    }
     Ok(())
 }
 
@@ -605,5 +801,18 @@ mod tests {
         drop(guard);
         let third = acquire_single_instance_named(&mutex_name, &event_name);
         assert!(matches!(third, SingleInstanceOutcome::Primary(_)));
+    }
+
+    #[test]
+    fn tray_tooltip_omits_empty_artist_and_truncates_utf16_units() {
+        assert_eq!(format_tray_tooltip("", "Solo Track"), "Solo Track");
+        assert_eq!(format_tray_tooltip("   ", "Solo Track"), "Solo Track");
+        assert_eq!(
+            format_tray_tooltip("Artist", "Song"),
+            "Artist — Song"
+        );
+        let emoji_title = "🎵".repeat(100);
+        let tip = format_tray_tooltip("", &emoji_title);
+        assert!(tip.encode_utf16().count() <= MAX_TRAY_TOOLTIP_UTF16_UNITS);
     }
 }

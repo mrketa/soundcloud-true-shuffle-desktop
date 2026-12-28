@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -42,13 +42,24 @@ struct ActiveStream {
 }
 
 pub struct OutputSupervisor {
-    pub sample_rate: u32,
-    pub device_name: String,
+    sample_rate: Arc<AtomicU32>,
+    device_name: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl OutputSupervisor {
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn device_name(&self) -> String {
+        self.device_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Default Output".to_string())
+    }
+
     pub fn start(
         mut mixer: DualDeckMixer,
         preferred_device: Option<String>,
@@ -72,6 +83,11 @@ impl OutputSupervisor {
             device_name: device_name.clone(),
         };
 
+        let sample_rate_shared = Arc::new(AtomicU32::new(sample_rate));
+        let device_name_shared = Arc::new(Mutex::new(device_name));
+        let sr_t = Arc::clone(&sample_rate_shared);
+        let name_t = Arc::clone(&device_name_shared);
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = Arc::clone(&stop);
         let initial_errors = telemetry.stream_errors.load(Ordering::Relaxed);
@@ -79,6 +95,7 @@ impl OutputSupervisor {
         let join = std::thread::spawn(move || {
             let mut current = Some(active);
             let mut last_errors = initial_errors;
+            let mut last_default_poll = Instant::now();
             while !stop_t.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
                 if stop_t.load(Ordering::Relaxed) {
@@ -86,14 +103,21 @@ impl OutputSupervisor {
                 }
                 let errors_now = telemetry.stream_errors.load(Ordering::Relaxed);
                 let error_tripped = errors_now > last_errors;
-                let default_changed = if preferred_device.is_none() {
-                    let cur_name = current.as_ref().map(|a| a.device_name.as_str());
-                    default_device_name().as_deref() != cur_name
-                } else {
-                    false
-                };
+                let need_retry = current.is_none();
+                let default_changed =
+                    if !need_retry && !error_tripped && preferred_device.is_none() {
+                        if last_default_poll.elapsed() >= Duration::from_millis(1500) {
+                            last_default_poll = Instant::now();
+                            let cur_name = current.as_ref().map(|a| a.device_name.as_str());
+                            default_device_name().as_deref() != cur_name
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
 
-                if !error_tripped && !default_changed {
+                if !need_retry && !error_tripped && !default_changed {
                     continue;
                 }
 
@@ -101,35 +125,57 @@ impl OutputSupervisor {
                 drop(current.take());
                 let returned = return_slot.lock().ok().and_then(|mut g| g.take());
                 let Some(mut mixer_back) = returned else {
+                    telemetry.voice_playing.store(false, Ordering::Relaxed);
+                    telemetry.playing.store(false, Ordering::Relaxed);
+                    telemetry.crossfade_active.store(false, Ordering::Relaxed);
                     break;
                 };
 
-                if let Ok((dev, name, sr, ch, fmt, cfg)) =
-                    pick_output_device(preferred_device.as_deref())
-                {
-                    mixer_back.set_output_format(sr, ch);
-                    if let Ok(new_stream) = build_stream(
-                        &dev,
-                        cfg,
-                        fmt,
-                        mixer_back,
-                        Arc::clone(&return_slot),
-                        Arc::clone(&telemetry),
-                    ) {
-                        current = Some(ActiveStream {
-                            _stream: new_stream,
-                            device_name: name,
-                        });
+                match pick_output_device(preferred_device.as_deref()) {
+                    Ok((dev, name, sr, ch, fmt, cfg)) => {
+                        mixer_back.set_output_format(sr, ch);
+                        match build_stream(
+                            &dev,
+                            cfg,
+                            fmt,
+                            mixer_back,
+                            Arc::clone(&return_slot),
+                            Arc::clone(&telemetry),
+                        ) {
+                            Ok(new_stream) => {
+                                sr_t.store(sr, Ordering::Relaxed);
+                                if let Ok(mut g) = name_t.lock() {
+                                    *g = name.clone();
+                                }
+                                current = Some(ActiveStream {
+                                    _stream: new_stream,
+                                    device_name: name,
+                                });
+                                last_errors = telemetry.stream_errors.load(Ordering::Relaxed);
+                                last_default_poll = Instant::now();
+                            }
+                            Err(_) => {
+                                // `ReturnMixerOnDrop` already returned `mixer_back` into `return_slot`.
+                                last_errors = telemetry.stream_errors.load(Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Restore `mixer_back` into `return_slot` so subsequent retries keep working.
+                        if let Ok(mut g) = return_slot.lock() {
+                            *g = Some(mixer_back);
+                        }
                         last_errors = telemetry.stream_errors.load(Ordering::Relaxed);
                     }
                 }
             }
             drop(current);
+            telemetry.voice_playing.store(false, Ordering::Relaxed);
         });
 
         Ok(Self {
-            sample_rate,
-            device_name,
+            sample_rate: sample_rate_shared,
+            device_name: device_name_shared,
             stop,
             join: Some(join),
         })
@@ -179,7 +225,7 @@ fn pick_output_device(
         .default_output_config()
         .map_err(|e| AudioError::Device(e.to_string()))?;
     let format = supported.sample_format();
-    let sample_rate = supported.sample_rate();
+    let sample_rate = supported.sample_rate().max(8_000);
     let channels = supported.channels() as usize;
     let config: StreamConfig = supported.into();
     Ok((device, name, sample_rate, channels, format, config))
@@ -210,6 +256,18 @@ fn build_stream(
                 move |data: &mut [f32], _| {
                     if let Some(m) = guard.mixer.as_mut() {
                         m.fill_output_f32(data);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| AudioError::Device(e.to_string()))?,
+        SampleFormat::I32 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [i32], _| {
+                    if let Some(m) = guard.mixer.as_mut() {
+                        m.fill_output_i32(data);
                     }
                 },
                 err_fn,

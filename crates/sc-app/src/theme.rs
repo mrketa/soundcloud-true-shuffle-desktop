@@ -47,7 +47,6 @@ pub struct ThemePalette {
     pub is_light: bool,
     pub bg_base: Color,
     pub bg_top_tint: Color,
-    pub bg_sidebar: Color,
     pub bg_island: Color,
     pub bg_surface: Color,
     pub bg_elevated: Color,
@@ -82,7 +81,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x090a0e),
             bg_top_tint: rgb(0x181c2b),
-            bg_sidebar: rgb(0x0b0c11),
             bg_island: rgb(0x101219),
             bg_surface: rgb(0x141720),
             bg_elevated: rgb(0x1c202d),
@@ -103,7 +101,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x0b0908),
             bg_top_tint: rgb(0x24120a),
-            bg_sidebar: rgb(0x0e0b0a),
             bg_island: rgb(0x13100e),
             bg_surface: rgb(0x191412),
             bg_elevated: rgb(0x231c18),
@@ -124,7 +121,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x11111b),
             bg_top_tint: rgb(0x1e1e2e),
-            bg_sidebar: rgb(0x14141f),
             bg_island: rgb(0x181825),
             bg_surface: rgb(0x1e1e2e),
             bg_elevated: rgb(0x313244),
@@ -145,7 +141,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x181926),
             bg_top_tint: rgb(0x24273a),
-            bg_sidebar: rgb(0x1b1d2b),
             bg_island: rgb(0x1e2030),
             bg_surface: rgb(0x24273a),
             bg_elevated: rgb(0x363a4f),
@@ -166,30 +161,29 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: true,
             bg_base: rgb(0xdce0e8),
             bg_top_tint: rgb(0xe6e9ef),
-            bg_sidebar: rgb(0xe3e6ed),
             bg_island: rgb(0xeff1f5),
             bg_surface: rgb(0xe6e9ef),
-            bg_elevated: rgb(0xccd0da),
+            bg_elevated: rgb(0xf7f8fb),
             bg_dock: rgb(0xeff1f5),
             border_subtle: Color {
                 r: 0x4c as f32 / 255.0,
                 g: 0x4f as f32 / 255.0,
                 b: 0x69 as f32 / 255.0,
-                a: 0.12,
+                a: 0.14,
             },
             border_strong: Color {
                 r: 0x4c as f32 / 255.0,
                 g: 0x4f as f32 / 255.0,
                 b: 0x69 as f32 / 255.0,
-                a: 0.24,
+                a: 0.26,
             },
-            text_primary: rgb(0x4c4f69),
-            text_muted: rgb(0x6c6f85),
-            accent: rgb(0x8839ef),
+            text_primary: rgb(0x3a3d52),
+            text_muted: rgb(0x55586e),
+            accent: rgb(0x7c2ae8),
             on_accent: rgb(0xffffff),
-            success: rgb(0x40a02b),
-            warning: rgb(0xdf8e1d),
-            danger: rgb(0xd20f39),
+            success: rgb(0x2d7a1e),
+            warning: rgb(0x9a5d04),
+            danger: rgb(0xb80e32),
             hover_rgb: (0.0, 0.0, 0.0),
             likes_grad: (rgb(0x8839ef), rgb(0x5e2ca5)),
         },
@@ -197,7 +191,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x16161e),
             bg_top_tint: rgb(0x22253a),
-            bg_sidebar: rgb(0x181922),
             bg_island: rgb(0x1a1b26),
             bg_surface: rgb(0x24283b),
             bg_elevated: rgb(0x2f3549),
@@ -218,7 +211,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x1d1e28),
             bg_top_tint: rgb(0x2e2640),
-            bg_sidebar: rgb(0x22232f),
             bg_island: rgb(0x282a36),
             bg_surface: rgb(0x313444),
             bg_elevated: rgb(0x44475a),
@@ -239,7 +231,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x242933),
             bg_top_tint: rgb(0x2e3746),
-            bg_sidebar: rgb(0x292f3b),
             bg_island: rgb(0x2e3440),
             bg_surface: rgb(0x3b4252),
             bg_elevated: rgb(0x434c5e),
@@ -260,7 +251,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x1d2021),
             bg_top_tint: rgb(0x322922),
-            bg_sidebar: rgb(0x222322),
             bg_island: rgb(0x282828),
             bg_surface: rgb(0x32302f),
             bg_elevated: rgb(0x3c3836),
@@ -281,7 +271,6 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             bg_base: rgb(0x191724),
             bg_top_tint: rgb(0x2b2438),
-            bg_sidebar: rgb(0x1c1a29),
             bg_island: rgb(0x1f1d2e),
             bg_surface: rgb(0x26233a),
             bg_elevated: rgb(0x393552),
@@ -429,47 +418,11 @@ pub fn hairline_divider(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn panel_sidebar(theme: &Theme) -> container::Style {
-    let p = palette_of(theme);
-    container::Style {
-        background: Some(p.bg_sidebar.into()),
-        text_color: Some(p.text_primary),
-        ..Default::default()
-    }
-}
-
 pub fn panel_main(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
         background: Some(Color::TRANSPARENT.into()),
         text_color: Some(p.text_primary),
-        ..Default::default()
-    }
-}
-
-pub fn card_surface(theme: &Theme) -> container::Style {
-    let p = palette_of(theme);
-    container::Style {
-        background: Some(p.bg_island.into()),
-        border: Border {
-            color: p.border_subtle,
-            width: 1.0,
-            radius: 12.0.into(),
-        },
-        text_color: Some(p.text_primary),
-        ..Default::default()
-    }
-}
-
-pub fn badge_style(color: Color) -> container::Style {
-    container::Style {
-        background: Some(Color { a: 0.14, ..color }.into()),
-        border: Border {
-            color: Color { a: 0.32, ..color },
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        text_color: Some(color),
         ..Default::default()
     }
 }
@@ -524,25 +477,6 @@ pub fn btn_pill_accent(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: border_color,
             width: border_w,
-            radius: 999.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn btn_pill_subtle(theme: &Theme, status: button::Status) -> button::Style {
-    let p = palette_of(theme);
-    let (bg, border_color) = match status {
-        button::Status::Hovered => (p.overlay(0.11), p.border_strong),
-        button::Status::Pressed => (p.overlay(0.16), p.border_strong),
-        _ => (p.overlay(0.05), p.border_subtle),
-    };
-    button::Style {
-        background: Some(bg.into()),
-        text_color: p.text_primary,
-        border: Border {
-            color: border_color,
-            width: 1.0,
             radius: 999.0.into(),
         },
         ..Default::default()
@@ -991,21 +925,6 @@ pub fn settings_group(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn kbd_pill(theme: &Theme) -> container::Style {
-    let p = palette_of(theme);
-    container::Style {
-        background: Some(p.bg_surface.into()),
-        border: Border {
-            color: p.border_strong,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        text_color: Some(p.text_primary),
-        shadow: Shadow::default(),
-        ..Default::default()
-    }
-}
-
 pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
     let p = palette_of(theme);
     let (background, foreground, border_w, border_color) = match status {
@@ -1208,18 +1127,38 @@ pub fn btn_icon_muted(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn metadata_chip(theme: &Theme) -> container::Style {
+pub fn btn_icon_toggle(theme: &Theme, status: button::Status) -> button::Style {
     let p = palette_of(theme);
-    container::Style {
-        background: Some(p.overlay(0.05).into()),
-        border: Border {
-            color: p.border_subtle,
-            width: 1.0,
-            radius: 999.0.into(),
+    match status {
+        button::Status::Hovered => button::Style {
+            background: Some(p.overlay(0.08).into()),
+            text_color: p.text_primary,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
         },
-        text_color: Some(p.text_muted),
-        shadow: Shadow::default(),
-        ..Default::default()
+        button::Status::Pressed => button::Style {
+            background: Some(p.overlay(0.14).into()),
+            text_color: p.text_primary,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow::default(),
+            ..Default::default()
+        },
+        _ => button::Style {
+            background: Some(Color::TRANSPARENT.into()),
+            text_color: p.text_primary,
+            border: Border::default(),
+            shadow: Shadow::default(),
+            ..Default::default()
+        },
     }
 }
 
@@ -1267,6 +1206,40 @@ pub fn btn_context_menu_item(
             width: 0.0,
             radius: 7.0.into(),
         },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+
+pub fn toast_surface(theme: &Theme) -> container::Style {
+    let p = palette_of(theme);
+    container::Style {
+        background: Some(p.bg_elevated.into()),
+        border: Border {
+            color: p.border_strong,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        text_color: Some(p.text_primary),
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let text_color = if active {
+        p.accent
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    button::Style {
+        background: None,
+        text_color,
+        border: Border::default(),
         shadow: Shadow::default(),
         ..Default::default()
     }

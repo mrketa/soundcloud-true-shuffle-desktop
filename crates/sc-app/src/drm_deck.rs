@@ -1,9 +1,12 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static DRM_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use sc_model::CrossfadeCurve;
 use serde::{Deserialize, Serialize};
@@ -161,6 +164,8 @@ pub enum DrmEvent {
 struct SharedDrmState {
     ready: bool,
     telemetry: DrmTelemetry,
+    active_cue_gen: u64,
+    active_fade_out_gen: u64,
     cued: Option<(u64, f64)>,
     ended_gen: Option<u64>,
     fade_out_done_gen: Option<u64>,
@@ -183,6 +188,7 @@ pub fn serialize_drm_cmd(cmd: &DrmCmd<'_>) -> Result<String, String> {
 pub struct DrmDeck {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
+    reader_handle: Option<JoinHandle<()>>,
     user_data_dir: Option<PathBuf>,
     state: Arc<Mutex<SharedDrmState>>,
     last_gen: u64,
@@ -199,6 +205,7 @@ impl DrmDeck {
         Self {
             child: None,
             stdin: None,
+            reader_handle: None,
             user_data_dir: None,
             state: Arc::new(Mutex::new(SharedDrmState::default())),
             last_gen: 0,
@@ -214,7 +221,8 @@ impl DrmDeck {
             _ => {
                 self.child = None;
                 self.stdin = None;
-                self.cleanup_user_data_dir();
+                self.wait_briefly_for_reader();
+                self.cleanup_user_data_dir_async();
                 false
             }
         }
@@ -230,8 +238,9 @@ impl DrmDeck {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
+        let seq = DRM_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_dir = std::env::temp_dir().join(format!(
-            "sc-desktop-drm-wv2-{}-{stamp}",
+            "sc-desktop-drm-wv2-{}-{stamp}-{seq}",
             std::process::id()
         ));
         std::fs::create_dir_all(&temp_dir)
@@ -267,13 +276,10 @@ impl DrmDeck {
         let stdout = child.stdout.take();
 
         let shared = Arc::new(Mutex::new(SharedDrmState::default()));
-        self.state = Arc::clone(&shared);
-        self.child = Some(child);
-        self.stdin = stdin;
-        self.user_data_dir = Some(temp_dir);
+        let shared_t = Arc::clone(&shared);
 
-        if let Some(out) = stdout {
-            thread::Builder::new()
+        let reader_handle = if let Some(out) = stdout {
+            match thread::Builder::new()
                 .name("sc-drm-stdout".to_string())
                 .spawn(move || {
                     let reader = BufReader::new(out);
@@ -284,7 +290,7 @@ impl DrmDeck {
                         let Some(ev) = parse_drm_event(&line) else {
                             continue;
                         };
-                        if let Ok(mut guard) = shared.lock() {
+                        if let Ok(mut guard) = shared_t.lock() {
                             match ev {
                                 DrmEvent::Ready => {
                                     guard.ready = true;
@@ -293,7 +299,9 @@ impl DrmDeck {
                                     playback_gen,
                                     duration_secs,
                                 } => {
-                                    guard.cued = Some((playback_gen, duration_secs.max(0.0)));
+                                    if playback_gen > 0 && playback_gen == guard.active_cue_gen {
+                                        guard.cued = Some((playback_gen, duration_secs.max(0.0)));
+                                    }
                                 }
                                 DrmEvent::State {
                                     playback_gen,
@@ -320,7 +328,11 @@ impl DrmDeck {
                                     }
                                 }
                                 DrmEvent::FadeOutDone { playback_gen } => {
-                                    guard.fade_out_done_gen = Some(playback_gen);
+                                    if playback_gen > 0
+                                        && playback_gen == guard.active_fade_out_gen
+                                    {
+                                        guard.fade_out_done_gen = Some(playback_gen);
+                                    }
                                 }
                                 DrmEvent::Error {
                                     playback_gen,
@@ -336,13 +348,28 @@ impl DrmDeck {
                             }
                         }
                     }
-                    if let Ok(mut guard) = shared.lock() {
+                    if let Ok(mut guard) = shared_t.lock() {
                         guard.stdout_closed = true;
                     }
-                })
-                .map_err(|e| format!("failed to spawn DRM reader thread: {e}"))?;
-        }
+                }) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = remove_dir_with_retries(&temp_dir);
+                    return Err(format!("failed to spawn DRM reader thread: {e}"));
+                }
+            }
+        } else {
+            None
+        };
 
+        self.state = shared;
+        self.child = Some(child);
+        self.stdin = stdin;
+        self.reader_handle = reader_handle;
+        self.user_data_dir = Some(temp_dir);
         Ok(())
     }
 
@@ -363,6 +390,8 @@ impl DrmDeck {
                 duration_secs: 0.0,
                 buffering: true,
             };
+            guard.active_cue_gen = 0;
+            guard.active_fade_out_gen = 0;
             guard.cued = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
@@ -380,6 +409,7 @@ impl DrmDeck {
         self.ensure_warm()?;
         self.last_gen = playback_gen;
         if let Ok(mut guard) = self.state.lock() {
+            guard.active_cue_gen = playback_gen;
             guard.cued = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
@@ -405,6 +435,8 @@ impl DrmDeck {
                 duration_secs: guard.telemetry.duration_secs,
                 buffering: false,
             };
+            guard.active_cue_gen = 0;
+            guard.active_fade_out_gen = 0;
             guard.cued = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
@@ -425,6 +457,10 @@ impl DrmDeck {
         duration_secs: f32,
         curve: &CrossfadeCurve,
     ) -> Result<(), String> {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_fade_out_gen = playback_gen;
+            guard.fade_out_done_gen = None;
+        }
         self.send_cmd(&DrmCmd::FadeOut {
             playback_gen,
             duration_secs: duration_secs.max(0.05),
@@ -460,6 +496,8 @@ impl DrmDeck {
         self.last_gen = 0;
         if let Ok(mut guard) = self.state.lock() {
             guard.telemetry = DrmTelemetry::default();
+            guard.active_cue_gen = 0;
+            guard.active_fade_out_gen = 0;
             guard.cued = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
@@ -480,39 +518,59 @@ impl DrmDeck {
             }
             drop(stdin);
         }
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        exited = true;
-                        break;
+        let child = self.child.take();
+        let reader = self.reader_handle.take();
+        let dir = self.user_data_dir.take();
+        if child.is_some() || reader.is_some() || dir.is_some() {
+            let _ = thread::Builder::new()
+                .name("sc-drm-reaper".to_string())
+                .spawn(move || {
+                    if let Some(mut child) = child {
+                        let deadline = Instant::now() + Duration::from_millis(1500);
+                        let mut exited = false;
+                        while Instant::now() < deadline {
+                            match child.try_wait() {
+                                Ok(Some(_)) => {
+                                    exited = true;
+                                    break;
+                                }
+                                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                                Err(_) => break,
+                            }
+                        }
+                        if !exited {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                    Err(_) => break,
-                }
-            }
-            if !exited {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+                    if let Some(handle) = reader {
+                        let _ = handle.join();
+                    }
+                    if let Some(path) = dir {
+                        let _ = remove_dir_with_retries(&path);
+                    }
+                });
         }
         if active_gen > 0
             && let Ok(mut guard) = self.state.lock()
         {
             guard.telemetry = DrmTelemetry::default();
+            guard.active_cue_gen = 0;
+            guard.active_fade_out_gen = 0;
             guard.cued = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
             guard.error = None;
         }
-        self.cleanup_user_data_dir();
     }
 
     pub fn poll(&mut self) -> DrmPollResult {
         let was_running = self.child.is_some();
         let still_running = self.is_running();
+
+        if was_running && !still_running {
+            self.wait_briefly_for_reader();
+        }
 
         let mut out = if let Ok(mut guard) = self.state.lock() {
             let cued = guard.cued.take();
@@ -553,9 +611,31 @@ impl DrmDeck {
         Ok(())
     }
 
-    fn cleanup_user_data_dir(&mut self) {
+    fn wait_briefly_for_reader(&mut self) {
+        if let Some(handle) = self.reader_handle.take() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                let _ = thread::Builder::new()
+                    .name("sc-drm-reader-reap".to_string())
+                    .spawn(move || {
+                        let _ = handle.join();
+                    });
+            }
+        }
+    }
+
+    fn cleanup_user_data_dir_async(&mut self) {
         if let Some(dir) = self.user_data_dir.take() {
-            let _ = remove_dir_with_retries(&dir);
+            let _ = thread::Builder::new()
+                .name("sc-drm-dir-cleanup".to_string())
+                .spawn(move || {
+                    let _ = remove_dir_with_retries(&dir);
+                });
         }
     }
 }

@@ -197,6 +197,186 @@ impl DjArchetype {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DjVoiceId {
+    #[default]
+    Xavier,
+    Maya,
+    Bella,
+    Cole,
+    Puck,
+    Emma,
+    George,
+}
+
+impl DjVoiceId {
+    pub const fn all() -> &'static [DjVoiceId] {
+        &[
+            DjVoiceId::Xavier,
+            DjVoiceId::Maya,
+            DjVoiceId::Bella,
+            DjVoiceId::Cole,
+            DjVoiceId::Puck,
+            DjVoiceId::Emma,
+            DjVoiceId::George,
+        ]
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            DjVoiceId::Xavier => "am_michael",
+            DjVoiceId::Maya => "af_heart",
+            DjVoiceId::Bella => "af_bella",
+            DjVoiceId::Cole => "am_fenrir",
+            DjVoiceId::Puck => "am_puck",
+            DjVoiceId::Emma => "bf_emma",
+            DjVoiceId::George => "bm_george",
+        }
+    }
+
+    pub const fn host_name(self) -> &'static str {
+        match self {
+            DjVoiceId::Xavier => "Xavier",
+            DjVoiceId::Maya => "Maya",
+            DjVoiceId::Bella => "Bella",
+            DjVoiceId::Cole => "Cole",
+            DjVoiceId::Puck => "Puck",
+            DjVoiceId::Emma => "Emma",
+            DjVoiceId::George => "George",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            DjVoiceId::Xavier => "Xavier · US Laid-back Host",
+            DjVoiceId::Maya => "Maya · US Warm & Smooth",
+            DjVoiceId::Bella => "Bella · US Expressive",
+            DjVoiceId::Cole => "Cole · US Deep Studio",
+            DjVoiceId::Puck => "Puck · US Upbeat",
+            DjVoiceId::Emma => "Emma · UK Radio Host",
+            DjVoiceId::George => "George · UK Classic",
+        }
+    }
+
+    pub const fn is_british(self) -> bool {
+        matches!(self, DjVoiceId::Emma | DjVoiceId::George)
+    }
+
+    pub const fn kokoro_speed_prior(self) -> f32 {
+        match self {
+            DjVoiceId::Xavier | DjVoiceId::Cole | DjVoiceId::George => 1.08,
+            DjVoiceId::Maya => 1.06,
+            DjVoiceId::Bella | DjVoiceId::Puck | DjVoiceId::Emma => 1.05,
+        }
+    }
+
+    pub const fn lite_voice_key(self) -> &'static str {
+        match self {
+            DjVoiceId::Xavier => "expr-voice-2-m",
+            DjVoiceId::Maya => "expr-voice-3-f",
+            DjVoiceId::Bella => "expr-voice-2-f",
+            DjVoiceId::Cole => "expr-voice-3-m",
+            DjVoiceId::Puck => "expr-voice-4-m",
+            DjVoiceId::Emma => "expr-voice-4-f",
+            DjVoiceId::George => "expr-voice-5-m",
+        }
+    }
+
+    pub const fn lite_speed_prior(self) -> f32 {
+        match self {
+            DjVoiceId::Xavier | DjVoiceId::George => 1.14,
+            DjVoiceId::Cole => 1.13,
+            DjVoiceId::Maya | DjVoiceId::Bella | DjVoiceId::Puck | DjVoiceId::Emma => 1.12,
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim() {
+            "af_heart" => DjVoiceId::Maya,
+            "af_bella" => DjVoiceId::Bella,
+            "am_fenrir" => DjVoiceId::Cole,
+            "am_puck" => DjVoiceId::Puck,
+            "bf_emma" => DjVoiceId::Emma,
+            "bm_george" => DjVoiceId::George,
+            _ => DjVoiceId::Xavier,
+        }
+    }
+}
+
+impl std::fmt::Display for DjVoiceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DjVoiceModel {
+    #[default]
+    StudioHd,
+    FastLite,
+}
+
+impl DjVoiceModel {
+    pub const fn all() -> &'static [DjVoiceModel] {
+        &[DjVoiceModel::StudioHd, DjVoiceModel::FastLite]
+    }
+
+    pub const fn cli_arg(self) -> &'static str {
+        match self {
+            DjVoiceModel::StudioHd => "studio-hd",
+            DjVoiceModel::FastLite => "fast-lite",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            DjVoiceModel::StudioHd => "Studio HD (~88 MB)",
+            DjVoiceModel::FastLite => "Fast Lite (~26 MB)",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            DjVoiceModel::StudioHd => "Kokoro 82M · Local CPU",
+            DjVoiceModel::FastLite => "KittenTTS Nano · Low-Spec CPU",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DjTalkFrequency {
+    #[default]
+    EverySet,
+    Relaxed,
+    Minimal,
+}
+
+impl DjTalkFrequency {
+    pub const fn all() -> &'static [DjTalkFrequency] {
+        &[
+            DjTalkFrequency::EverySet,
+            DjTalkFrequency::Relaxed,
+            DjTalkFrequency::Minimal,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            DjTalkFrequency::EverySet => "Every set",
+            DjTalkFrequency::Relaxed => "Relaxed",
+            DjTalkFrequency::Minimal => "Minimal",
+        }
+    }
+
+    pub const fn tracks_per_announcement(&self) -> Option<usize> {
+        match self {
+            DjTalkFrequency::EverySet => Some(3),
+            DjTalkFrequency::Relaxed => Some(6),
+            DjTalkFrequency::Minimal => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AutoLevelStats {
     pub track_id: u64,

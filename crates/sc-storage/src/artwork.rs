@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::{Database, StorageError};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct ArtworkCache {
     dir: PathBuf,
@@ -33,16 +36,24 @@ impl ArtworkCache {
         bytes: &[u8],
         now_unix: u64,
     ) -> Result<PathBuf, StorageError> {
+        if bytes.len() as u64 > self.max_bytes {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "artwork exceeds cache max_bytes",
+            )));
+        }
         let hash = Self::hash_url(url);
         let file_name = format!("{hash}.img");
         let final_path = self.dir.join(&file_name);
-        let tmp_path = self.dir.join(format!("{hash}.tmp"));
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!("{hash}.{pid}.{seq}.tmp"));
 
         std::fs::write(&tmp_path, bytes)?;
-        if final_path.exists() {
-            let _ = std::fs::remove_file(&final_path);
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(StorageError::Io(err));
         }
-        std::fs::rename(&tmp_path, &final_path)?;
 
         db.conn().execute(
             "INSERT INTO artwork_cache (url_hash, url, file_name, size_bytes, last_accessed_at)
@@ -54,7 +65,7 @@ impl ArtworkCache {
             params![hash, url, file_name, bytes.len() as i64, now_unix as i64],
         )?;
 
-        self.evict_if_needed(db)?;
+        self.evict_if_needed(db, &hash)?;
         Ok(final_path)
     }
 
@@ -112,11 +123,20 @@ impl ArtworkCache {
         for name in names.flatten() {
             let _ = std::fs::remove_file(self.dir.join(name));
         }
+        drop(stmt);
         db.conn().execute("DELETE FROM artwork_cache", [])?;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         Ok(())
     }
 
-    fn evict_if_needed(&self, db: &Database) -> Result<(), StorageError> {
+    fn evict_if_needed(&self, db: &Database, keep_hash: &str) -> Result<(), StorageError> {
         let mut total = self.total_bytes(db)?;
         if total <= self.max_bytes {
             return Ok(());
@@ -124,9 +144,10 @@ impl ArtworkCache {
 
         let mut stmt = db.conn().prepare(
             "SELECT url_hash, file_name, size_bytes
-             FROM artwork_cache ORDER BY last_accessed_at ASC, url_hash ASC",
+             FROM artwork_cache WHERE url_hash != ?1
+             ORDER BY last_accessed_at ASC, url_hash ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![keep_hash], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -136,17 +157,25 @@ impl ArtworkCache {
         let candidates: Vec<_> = rows.filter_map(Result::ok).collect();
         drop(stmt);
 
+        let tx = db.conn().unchecked_transaction()?;
         for (hash, file_name, size) in candidates {
             if total <= self.max_bytes {
                 break;
             }
-            let _ = std::fs::remove_file(self.dir.join(file_name));
-            db.conn().execute(
-                "DELETE FROM artwork_cache WHERE url_hash = ?1",
-                params![hash],
-            )?;
-            total = total.saturating_sub(size);
+            let removed = match std::fs::remove_file(self.dir.join(file_name)) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if removed {
+                tx.execute(
+                    "DELETE FROM artwork_cache WHERE url_hash = ?1",
+                    params![hash],
+                )?;
+                total = total.saturating_sub(size);
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -180,8 +209,16 @@ mod tests {
         assert_eq!(cache.total_bytes(&db).unwrap(), 20);
         assert!(cache.get(&db, "https://i1.sndcdn.com/2.jpg", 50).unwrap().is_none());
 
+        // Oversize entries are rejected cleanly before writing or evicting existing items.
+        assert!(cache.put(&db, "https://i1.sndcdn.com/huge.jpg", &[9u8; 40], 60).is_err());
+        assert_eq!(cache.entry_count(&db).unwrap(), 2);
+
+        let orphan_tmp = temp_dir.join("orphan.123.0.tmp");
+        std::fs::write(&orphan_tmp, b"tmp").unwrap();
+
         cache.clear(&db).unwrap();
         assert_eq!(cache.entry_count(&db).unwrap(), 0);
+        assert!(!orphan_tmp.exists());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

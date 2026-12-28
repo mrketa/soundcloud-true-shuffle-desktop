@@ -14,6 +14,8 @@ pub const KEY_DATADOME_COOKIE: &str = "datadome_cookie";
 pub const KEY_SESSION_META: &str = "session_meta";
 pub const KEY_REFRESH_COOKIES: &str = "refresh_cookies";
 pub const MAX_SECRET_BLOB_BYTES: usize = 2000;
+/// Safe UTF-16 byte ceiling below Windows `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2560 bytes).
+pub const MAX_SECRET_BLOB_UTF16_BYTES: usize = 2400;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -210,6 +212,25 @@ impl CredentialStore for KeyringCredentialStore {
 
     fn save(&self, session: &AuthSession) -> Result<(), AuthError> {
         let meta_json = serde_json::to_string(&session.meta)?;
+        // Pre-validate all 4 blobs before writing any key so Credential Manager writes cannot tear.
+        if let Some(val) = session.oauth_token.as_deref().filter(|v| !v.trim().is_empty()) {
+            validate_blob_size(KEY_OAUTH_TOKEN, val)?;
+        }
+        if let Some(val) = session
+            .datadome_cookie
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            validate_blob_size(KEY_DATADOME_COOKIE, val)?;
+        }
+        validate_blob_size(KEY_SESSION_META, &meta_json)?;
+        if let Some(val) = session
+            .refresh_cookies
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            validate_blob_size(KEY_REFRESH_COOKIES, val)?;
+        }
         self.write_optional(KEY_OAUTH_TOKEN, session.oauth_token.as_deref())?;
         self.write_optional(KEY_DATADOME_COOKIE, session.datadome_cookie.as_deref())?;
         self.write_optional(KEY_SESSION_META, Some(&meta_json))?;
@@ -253,13 +274,21 @@ impl CredentialStore for MemoryCredentialStore {
     }
 
     fn save(&self, session: &AuthSession) -> Result<(), AuthError> {
-        if let Some(tok) = session.oauth_token.as_deref() {
+        if let Some(tok) = session.oauth_token.as_deref().filter(|v| !v.trim().is_empty()) {
             validate_blob_size(KEY_OAUTH_TOKEN, tok)?;
         }
-        if let Some(dd) = session.datadome_cookie.as_deref() {
+        if let Some(dd) = session
+            .datadome_cookie
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
             validate_blob_size(KEY_DATADOME_COOKIE, dd)?;
         }
-        if let Some(rc) = session.refresh_cookies.as_deref() {
+        if let Some(rc) = session
+            .refresh_cookies
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
             validate_blob_size(KEY_REFRESH_COOKIES, rc)?;
         }
         let meta_json = serde_json::to_string(&session.meta)?;
@@ -284,11 +313,12 @@ impl CredentialStore for MemoryCredentialStore {
 }
 
 pub fn validate_blob_size(key: &str, value: &str) -> Result<(), AuthError> {
-    if value.len() > MAX_SECRET_BLOB_BYTES {
+    let utf16_bytes = value.encode_utf16().count() * 2;
+    if utf16_bytes > MAX_SECRET_BLOB_UTF16_BYTES {
         return Err(AuthError::SecretTooLarge {
             key: key.to_string(),
-            len: value.len(),
-            max: MAX_SECRET_BLOB_BYTES,
+            len: utf16_bytes,
+            max: MAX_SECRET_BLOB_UTF16_BYTES,
         });
     }
     Ok(())
@@ -341,16 +371,39 @@ pub fn parse_set_cookie_pairs(headers: &reqwest::header::HeaderMap) -> Vec<(Stri
         let Ok(raw) = value.to_str() else {
             continue;
         };
-        let first = raw.split(';').next().unwrap_or("").trim();
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        let mut segments = raw.split(';');
+        let first = segments.next().unwrap_or("").trim();
         let Some((name, val)) = first.split_once('=') else {
             continue;
         };
         let clean_name = name.trim();
+        if clean_name.is_empty()
+            || clean_name
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b';')
+        {
+            continue;
+        }
         let mut clean_val = val.trim();
         if clean_val.len() >= 2 && clean_val.starts_with('"') && clean_val.ends_with('"') {
             clean_val = clean_val[1..clean_val.len() - 1].trim();
         }
-        if !clean_name.is_empty() && !clean_val.is_empty() {
+        let mut deleted = clean_val.is_empty();
+        for attr in segments {
+            if let Some((k, v)) = attr.trim().split_once('=')
+                && k.trim().eq_ignore_ascii_case("max-age")
+                && let Ok(secs) = v.trim().parse::<i64>()
+                && secs <= 0
+            {
+                deleted = true;
+            }
+        }
+        if deleted {
+            out.push((clean_name.to_string(), String::new()));
+        } else {
             out.push((clean_name.to_string(), clean_val.to_string()));
         }
     }
@@ -433,5 +486,40 @@ mod tests {
                 ("oauth_refresh_token".to_string(), "ref_2".to_string()),
             ]
         );
+
+        let mut del_headers = HeaderMap::new();
+        del_headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("oauth_refresh_token=old; Max-Age=0; Path=/"),
+        );
+        del_headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("sc_session=; Path=/"),
+        );
+        del_headers.append(
+            SET_COOKIE,
+            HeaderValue::from_bytes(b"bad_cookie=abc\tdef; Path=/").unwrap(),
+        );
+        assert!(HeaderValue::from_bytes(b"bad_cookie=abc\r\nInjected: 1").is_err());
+        assert_eq!(
+            parse_set_cookie_pairs(&del_headers),
+            vec![
+                ("oauth_refresh_token".to_string(), String::new()),
+                ("sc_session".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn blob_size_checks_utf16_bytes() {
+        assert!(validate_blob_size("k", &"a".repeat(1200)).is_ok());
+        assert!(matches!(
+            validate_blob_size("k", &"a".repeat(1201)),
+            Err(AuthError::SecretTooLarge { max: MAX_SECRET_BLOB_UTF16_BYTES, .. })
+        ));
+        assert!(matches!(
+            validate_blob_size("k", &"😀".repeat(601)),
+            Err(AuthError::SecretTooLarge { .. })
+        ));
     }
 }

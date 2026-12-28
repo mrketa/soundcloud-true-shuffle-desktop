@@ -17,6 +17,30 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --release --workspace
+      - name: Verify release binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($bin in @("sc-desktop-player.exe", "sc-login-helper.exe", "sc-dj-voice.exe")) {
+            $p = Join-Path "target/release" $bin
+            if (-not (Test-Path -LiteralPath $p) -or (Get-Item -LiteralPath $p).Length -le 0) {
+              throw "Missing or empty release binary: $p"
+            }
+            Write-Host "$bin OK ($((Get-Item -LiteralPath $p).Length) bytes)"
+          }
+          $dml = "target/release/DirectML.dll"
+          if (Test-Path -LiteralPath $dml) {
+            $item = Get-Item -LiteralPath $dml -Force
+            $target = if ($item.Target -is [array]) { $item.Target[0] } else { $item.Target }
+            $resolved = if ($item.LinkType -and $item.LinkType -ne "HardLink" -and $target) {
+              if ([System.IO.Path]::IsPathRooted($target)) { $target } else { [System.IO.Path]::GetFullPath((Join-Path $item.DirectoryName $target)) }
+            } else {
+              $item.FullName
+            }
+            $size = (Get-Item -LiteralPath $resolved).Length
+            if ($size -le 1MB) { throw "DirectML.dll target too small: $size bytes ($resolved)" }
+            Write-Host "DirectML.dll target OK ($size bytes)"
+          }
 
   cross-platform-core:
     strategy:

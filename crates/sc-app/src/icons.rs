@@ -13,6 +13,53 @@ pub fn brand_logo_handle() -> image::Handle {
         .clone()
 }
 
+/// Animated 3-bar equalizer indicator for the currently playing track row.
+pub struct PlayingBarsIcon {
+    pub color: Color,
+    pub phase: u64,
+}
+
+impl<M> Program<M> for PlayingBarsIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let bar_w = 2.2_f32;
+        let gap = 2.0_f32;
+        let total_w = bar_w * 3.0 + gap * 2.0;
+        let start_x = (w - total_w) * 0.5;
+        let offsets = [0.0_f32, 2.1_f32, 4.2_f32];
+        let base_y = h * 0.90;
+
+        for (i, off) in offsets.iter().enumerate() {
+            let norm = ((self.phase as f32 * 0.85 + off).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let frac = 0.26 + norm * 0.66;
+            let bar_h = (h * frac).max(bar_w);
+            let x = start_x + i as f32 * (bar_w + gap);
+            let y = (base_y - bar_h).max(0.0);
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x, y),
+                    Size::new(bar_w, bar_h),
+                    (bar_w * 0.5).into(),
+                ),
+                self.color,
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
     Play,
@@ -169,6 +216,7 @@ pub enum NavIconKind {
     Search,
     Queue,
     Mini,
+    Dj,
 }
 
 /// Clean hairline stroke navigation icons for static chrome (never used in virtualized rows).
@@ -313,6 +361,36 @@ impl<M> Program<M> for NavIcon {
                     self.color,
                 );
             }
+            NavIconKind::Dj => {
+                // Minimal headphones arc + two rounded earcups matching hairline stroke style.
+                let arc = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.34, cy + s * 0.04));
+                    b.bezier_curve_to(
+                        Point::new(cx - s * 0.34, cy - s * 0.44),
+                        Point::new(cx + s * 0.34, cy - s * 0.44),
+                        Point::new(cx + s * 0.34, cy + s * 0.04),
+                    );
+                });
+                frame.stroke(&arc, stroke);
+                let cup_w = (s * 0.18).max(2.4);
+                let cup_h = (s * 0.32).max(4.0);
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(cx - s * 0.38, cy + s * 0.02),
+                        Size::new(cup_w, cup_h),
+                        (cup_w * 0.45).into(),
+                    ),
+                    self.color,
+                );
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(cx + s * 0.38 - cup_w, cy + s * 0.02),
+                        Size::new(cup_w, cup_h),
+                        (cup_w * 0.45).into(),
+                    ),
+                    self.color,
+                );
+            }
         }
 
         vec![frame.into_geometry()]
@@ -344,6 +422,7 @@ pub enum UiIconKind {
     SidebarCollapse,
     SidebarExpand,
     Copy,
+    Filter,
 }
 
 /// Crisp hairline UI and window-chrome vector icons.
@@ -784,6 +863,29 @@ impl<M> Program<M> for UiIcon {
                     b.line_to(Point::new(cx + s * 0.12, cy - s * 0.20));
                 });
                 frame.stroke(&back, thin_stroke);
+            }
+            UiIconKind::Filter => {
+                frame.stroke(
+                    &Path::line(
+                        Point::new(cx - s * 0.34, cy - s * 0.22),
+                        Point::new(cx + s * 0.34, cy - s * 0.22),
+                    ),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(
+                        Point::new(cx - s * 0.22, cy),
+                        Point::new(cx + s * 0.22, cy),
+                    ),
+                    stroke,
+                );
+                frame.stroke(
+                    &Path::line(
+                        Point::new(cx - s * 0.10, cy + s * 0.22),
+                        Point::new(cx + s * 0.10, cy + s * 0.22),
+                    ),
+                    stroke,
+                );
             }
         }
 

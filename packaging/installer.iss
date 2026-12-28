@@ -2,6 +2,10 @@
   #define MyAppVersion "0.1.0"
 #endif
 
+#ifndef DirectMlPath
+  #define DirectMlPath "..\target\release\DirectML.dll"
+#endif
+
 [Setup]
 AppId={{8D6B5E3F-2D7E-4D6A-9E3B-45F6C2B8D104}
 AppName=SoundCloud True Shuffle Desktop
@@ -32,7 +36,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\target\release\sc-desktop-player.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\sc-login-helper.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\sc-dj-voice.exe"; DestDir: "{app}"; Flags: ignoreversion
+#if FileExists(DirectMlPath)
+Source: "{#DirectMlPath}"; DestDir: "{app}"; DestName: "DirectML.dll"; Flags: ignoreversion
+#endif
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+#if FileExists("..\THIRD_PARTY_NOTICES.md")
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

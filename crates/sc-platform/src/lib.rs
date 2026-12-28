@@ -96,38 +96,185 @@ pub fn default_hotkey_specs() -> Vec<HotkeyBindingSpec> {
 }
 
 pub fn validate_external_https_url(raw: &str) -> Result<String, PlatformError> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
     let trimmed = raw.trim();
-    if !trimmed.starts_with("https://") {
-        return Err(PlatformError::Os(
-            "external URL must start with https://".to_string(),
-        ));
+    if trimmed.is_empty() {
+        return Err(PlatformError::Os("external URL is empty".to_string()));
     }
     if trimmed
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return Err(PlatformError::Os(
-            "external URL must not contain whitespace or control characters".to_string(),
+            "external URL must not contain whitespace, control characters, or backslashes"
+                .to_string(),
         ));
     }
-    let rest = &trimmed["https://".len()..];
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(PlatformError::Os(
+            "external URL must start with https://".to_string(),
+        ));
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err(PlatformError::Os(
             "external URL has invalid host or embedded credentials".to_string(),
         ));
     }
-    let host = authority.split(':').next().unwrap_or("");
-    if host.is_empty()
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_str, port_part)) = after_open.split_once(']') else {
+            return Err(PlatformError::Os(
+                "external URL has malformed IPv6 host".to_string(),
+            ));
+        };
+        if !port_part.is_empty() {
+            let Some(port_str) = port_part.strip_prefix(':') else {
+                return Err(PlatformError::Os(
+                    "external URL has invalid IPv6 port separator".to_string(),
+                ));
+            };
+            validate_url_port(port_str)?;
+        }
+        let addr: Ipv6Addr = ipv6_str.parse().map_err(|_| {
+            PlatformError::Os("external URL has invalid IPv6 address".to_string())
+        })?;
+        if is_forbidden_ipv6(addr) {
+            return Err(PlatformError::Os(
+                "external URL must not target local or non-public IPv6 addresses".to_string(),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    let (host_raw, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return Err(PlatformError::Os(
+                    "external URL has invalid host/port syntax".to_string(),
+                ));
+            }
+            (h, Some(p))
+        }
+        None => (authority, None),
+    };
+    if let Some(port_str) = port_opt {
+        validate_url_port(port_str)?;
+    }
+
+    if host_raw.is_empty()
+        || !host_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return Err(PlatformError::Os(
             "external URL host contains invalid characters".to_string(),
         ));
     }
+    let host_check = host_raw.strip_suffix('.').unwrap_or(host_raw);
+    if host_check.is_empty() || host_check.contains("..") {
+        return Err(PlatformError::Os(
+            "external URL host is malformed".to_string(),
+        ));
+    }
+    let host_lower = host_check.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err(PlatformError::Os(
+            "external URL must not target localhost or local domains".to_string(),
+        ));
+    }
+
+    for label in host_lower.split('.') {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return Err(PlatformError::Os(
+                "external URL host contains invalid label".to_string(),
+            ));
+        }
+    }
+
+    if let Ok(ip) = host_lower.parse::<Ipv4Addr>() {
+        if is_forbidden_ipv4(ip) {
+            return Err(PlatformError::Os(
+                "external URL must not target local or non-public IPv4 addresses".to_string(),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    // Reject obfuscated numeric IPv4 forms (decimal 2130706433, hex 0x7f000001, octal 0177.0.0.1, shorthand 127.1).
+    let last_label = host_lower.rsplit('.').next().unwrap_or("");
+    if is_numeric_label(last_label) {
+        return Err(PlatformError::Os(
+            "external URL must not use numeric or obfuscated IP hosts".to_string(),
+        ));
+    }
+
     Ok(trimmed.to_string())
+}
+
+fn validate_url_port(port_str: &str) -> Result<u16, PlatformError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PlatformError::Os(
+            "external URL port must be numeric".to_string(),
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| PlatformError::Os("external URL port out of range".to_string()))?;
+    if port == 0 {
+        return Err(PlatformError::Os(
+            "external URL port must be in 1..=65535".to_string(),
+        ));
+    }
+    Ok(port)
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || oct[0] == 0
+        || (oct[0] == 100 && (64..=127).contains(&oct[1])) // CGNAT 100.64.0.0/10
+        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)) // Benchmarking 198.18.0.0/15
+        || oct[0] >= 240 // Reserved 240.0.0.0/4
+}
+
+fn is_forbidden_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(v4);
+    }
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        // ::, ::1, and deprecated IPv4-compatible addresses
+        return true;
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (seg[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
 }
 
 pub enum SingleInstanceOutcome {
@@ -167,5 +314,28 @@ mod tests {
         assert!(validate_external_https_url("javascript:alert(1)").is_err());
         assert!(validate_external_https_url("https://github.com/a b").is_err());
         assert!(validate_external_https_url("https://user:pass@github.com/repo").is_err());
+        assert!(validate_external_https_url("https://soundcloud.com:443/user").is_ok());
+        assert!(validate_external_https_url("https://1.1.1.1/").is_ok());
+        assert!(validate_external_https_url("https://localhost/").is_err());
+        assert!(validate_external_https_url("https://sub.localhost/").is_err());
+        assert!(validate_external_https_url("https://service.local/").is_err());
+        assert!(validate_external_https_url("https://127.0.0.1/").is_err());
+        assert!(validate_external_https_url("https://10.0.0.1/").is_err());
+        assert!(validate_external_https_url("https://172.16.0.1/").is_err());
+        assert!(validate_external_https_url("https://192.168.1.1/").is_err());
+        assert!(validate_external_https_url("https://169.254.169.254/").is_err());
+        assert!(validate_external_https_url("https://0.0.0.0/").is_err());
+        assert!(validate_external_https_url("https://2130706433/").is_err());
+        assert!(validate_external_https_url("https://0x7f000001/").is_err());
+        assert!(validate_external_https_url("https://0177.0.0.1/").is_err());
+        assert!(validate_external_https_url("https://127.1/").is_err());
+        assert!(validate_external_https_url("https://[::1]/").is_err());
+        assert!(validate_external_https_url("https://[fe80::1]/").is_err());
+        assert!(validate_external_https_url("https://[fc00::1]/").is_err());
+        assert!(validate_external_https_url("https://[::ffff:127.0.0.1]/").is_err());
+        assert!(validate_external_https_url("https://example.com:0/").is_err());
+        assert!(validate_external_https_url("https://example.com:99999/").is_err());
+        assert!(validate_external_https_url("https://example.com:abc/").is_err());
+        assert!(validate_external_https_url("https://evil.com\\@github.com").is_err());
     }
 }

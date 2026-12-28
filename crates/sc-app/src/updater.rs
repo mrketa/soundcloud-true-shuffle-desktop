@@ -23,16 +23,25 @@ pub enum UpdateCheckOutcome {
     UpdateAvailable(ReleaseInfo),
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw
         .trim()
         .strip_prefix('v')
         .or_else(|| raw.trim().strip_prefix('V'))
         .unwrap_or(raw.trim());
     let without_build = trimmed.split('+').next()?;
-    let (core, is_prerelease) = match without_build.split_once('-') {
-        Some((c, _pre)) => (c, true),
-        None => (without_build, false),
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
     };
     let mut parts = core.split('.');
     let major: u64 = parts.next()?.parse().ok()?;
@@ -41,16 +50,60 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch, is_prerelease))
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(xa), Some(xb)) => {
+                        if xa == xb {
+                            continue;
+                        }
+                        let ord = match (xa.parse::<u64>(), xb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => xa.cmp(xb),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let (Some((c_maj, c_min, c_pat, c_pre)), Some((l_maj, l_min, l_pat, l_pre))) =
-        (parse_semver(current), parse_semver(latest))
-    else {
+    let (Some(c), Some(l)) = (parse_semver(current), parse_semver(latest)) else {
         return false;
     };
-    (l_maj, l_min, l_pat, !l_pre) > (c_maj, c_min, c_pat, !c_pre)
+    match (l.major, l.minor, l.patch).cmp(&(c.major, c.minor, c.patch)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            compare_prerelease(l.prerelease.as_deref(), c.prerelease.as_deref())
+                == std::cmp::Ordering::Greater
+        }
+    }
 }
 
 pub fn parse_github_release_json(
@@ -138,14 +191,41 @@ mod tests {
 
     #[test]
     fn semver_parsing_and_comparison_handles_v_prefix_and_prerelease() {
-        assert_eq!(parse_semver("0.1.0"), Some((0, 1, 0, false)));
-        assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3, false)));
-        assert_eq!(parse_semver("V2.0.0-beta.1"), Some((2, 0, 0, true)));
+        assert_eq!(
+            parse_semver("0.1.0"),
+            Some(SemVer {
+                major: 0,
+                minor: 1,
+                patch: 0,
+                prerelease: None,
+            })
+        );
+        assert_eq!(
+            parse_semver("v1.2.3"),
+            Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 3,
+                prerelease: None,
+            })
+        );
+        assert_eq!(
+            parse_semver("V2.0.0-beta.1"),
+            Some(SemVer {
+                major: 2,
+                minor: 0,
+                patch: 0,
+                prerelease: Some("beta.1".to_string()),
+            })
+        );
         assert_eq!(parse_semver("bad"), None);
         assert_eq!(parse_semver("1.2"), None);
 
         assert!(is_newer_version("0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.1.0-alpha.1", "0.1.0"));
+        assert!(is_newer_version("0.2.0-alpha.1", "0.2.0-beta.1"));
+        assert!(is_newer_version("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(!is_newer_version("0.2.0-beta.1", "0.2.0-alpha.1"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
         assert!(!is_newer_version("0.1.0", "0.1.0-rc.1"));

@@ -5,8 +5,9 @@ pub mod track;
 pub mod user;
 
 pub use audio::{
-    AutoLevelStats, CrossfadeCurve, CrossfadePreset, DeckId, DjArchetype, EqSettings,
-    SavedEqPreset, builtin_crossfade_presets, builtin_eq_presets,
+    AutoLevelStats, CrossfadeCurve, CrossfadePreset, DeckId, DjArchetype, DjTalkFrequency,
+    DjVoiceId, DjVoiceModel, EqSettings, SavedEqPreset, builtin_crossfade_presets,
+    builtin_eq_presets,
 };
 pub use playlist::{
     CollectionPage, Playlist, PlaylistSharing, SourceKind, extract_secret_token,

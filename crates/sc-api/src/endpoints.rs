@@ -16,6 +16,9 @@ const TRACKS_BATCH_SIZE: usize = 50;
 
 impl<S: CredentialStore> ScClient<S> {
     pub async fn get_me(&mut self) -> Result<UserProfile, ApiError> {
+        if !self.session.is_logged_in() {
+            return Err(ApiError::Unauthorized);
+        }
         let raw = self
             .request_json(Method::GET, "/me", &[], true, true)
             .await?;
@@ -51,6 +54,7 @@ impl<S: CredentialStore> ScClient<S> {
     ) -> Result<Vec<Track>, ApiError> {
         let mut all = Vec::new();
         let mut seen = HashSet::new();
+        let mut seen_hrefs = HashSet::new();
         let mut next: Option<String> = None;
         for _ in 0..max_pages.max(1) {
             let page = self
@@ -62,7 +66,7 @@ impl<S: CredentialStore> ScClient<S> {
                 }
             }
             match page.next_href {
-                Some(n) if !n.is_empty() => next = Some(n),
+                Some(n) if !n.is_empty() && seen_hrefs.insert(n.clone()) => next = Some(n),
                 _ => break,
             }
         }
@@ -161,16 +165,22 @@ impl<S: CredentialStore> ScClient<S> {
     }
 
     async fn hydrate_playlist_stubs(&mut self, playlist: &mut Playlist) -> Result<(), ApiError> {
+        let mut seen_ids = HashSet::new();
         let stub_ids: Vec<u64> = playlist
             .tracks
             .iter()
-            .filter(|t| t.is_stub() && t.id > 0)
+            .filter(|t| t.is_stub() && t.id > 0 && seen_ids.insert(t.id))
             .map(|t| t.id)
             .collect();
         if stub_ids.is_empty() {
             return Ok(());
         }
-        let hydrated = self.fetch_tracks_batch(&stub_ids).await.unwrap_or_default();
+        let mut hydrated = Vec::new();
+        for chunk in stub_ids.chunks(TRACKS_BATCH_SIZE) {
+            if let Ok(batch) = self.fetch_tracks_batch(chunk).await {
+                hydrated.extend(batch);
+            }
+        }
         apply_hydrated_tracks(&mut playlist.tracks, hydrated);
         Ok(())
     }
@@ -180,6 +190,9 @@ impl<S: CredentialStore> ScClient<S> {
         next_href: Option<&str>,
         limit: usize,
     ) -> Result<CollectionPage<Track>, ApiError> {
+        if !self.session.is_logged_in() {
+            return Err(ApiError::Unauthorized);
+        }
         let target = next_href.unwrap_or("/stream");
         let query = if next_href.is_some() {
             vec![]
@@ -366,7 +379,15 @@ impl<S: CredentialStore> ScClient<S> {
             .into_iter()
             .flatten()
         {
-            if is_http_url(direct) {
+            if is_http_url(direct)
+                && preference_matches(
+                    pref,
+                    StreamEncryption::HlsPlain,
+                    "audio/mp4",
+                    "direct_aac",
+                    direct,
+                )
+            {
                 resolved.push(ResolvedStream {
                     url: direct.to_string(),
                     encryption: StreamEncryption::HlsPlain,
@@ -415,12 +436,25 @@ impl<S: CredentialStore> ScClient<S> {
             (u8::from(t.snipped), enc_rank, *prio)
         });
 
+        let mut last_err: Option<ApiError> = None;
         for (t, enc, prio) in candidates {
             let Ok(mut ep) = Url::parse(&t.url) else {
                 continue;
             };
+            let existing_pairs: Vec<(String, String)> = ep
+                .query_pairs()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("client_id")
+                        && !k.eq_ignore_ascii_case("track_authorization")
+                })
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            ep.set_query(None);
             {
                 let mut pairs = ep.query_pairs_mut();
+                for (k, v) in &existing_pairs {
+                    pairs.append_pair(k, v);
+                }
                 pairs.append_pair("client_id", &cid);
                 if !track.track_authorization.is_empty() {
                     pairs.append_pair("track_authorization", &track.track_authorization);
@@ -448,7 +482,10 @@ impl<S: CredentialStore> ScClient<S> {
                         challenge_url,
                     });
                 }
-                Err(_) => continue,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
             };
             let Ok(val) = serde_json::from_str::<Value>(&raw.body_text) else {
                 continue;
@@ -469,6 +506,11 @@ impl<S: CredentialStore> ScClient<S> {
             }
         }
 
+        if resolved.is_empty()
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
         if !resolved.is_empty() {
             self.stream_cache.insert(track.id, pref, resolved.clone());
         }
@@ -488,19 +530,26 @@ pub fn apply_hydrated_tracks(tracks: &mut [Track], hydrated: Vec<Track>) {
 }
 
 fn parse_track_collection_page(body_text: &str) -> Result<CollectionPage<Track>, ApiError> {
-    let val: Value = serde_json::from_str(body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let mut val: Value =
+        serde_json::from_str(body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
     let next_href = val
-        .get("next_href")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .get_mut("next_href")
+        .map(Value::take)
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        });
     let mut items = Vec::new();
-    if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
-        for entry in arr {
-            let candidate = entry.get("track").unwrap_or(entry);
+    if let Some(Value::Array(arr)) = val.get_mut("collection").map(Value::take) {
+        for mut entry in arr {
+            let candidate = match entry.get_mut("track") {
+                Some(inner) => inner.take(),
+                None => entry,
+            };
             if candidate.get("kind").and_then(|k| k.as_str()) == Some("playlist") {
                 continue;
             }
-            if let Ok(track) = serde_json::from_value::<Track>(candidate.clone())
+            if let Ok(track) = serde_json::from_value::<Track>(candidate)
                 && track.id > 0
                 && !track.title.is_empty()
             {
@@ -512,16 +561,23 @@ fn parse_track_collection_page(body_text: &str) -> Result<CollectionPage<Track>,
 }
 
 fn parse_playlist_collection_page(body_text: &str) -> Result<CollectionPage<Playlist>, ApiError> {
-    let val: Value = serde_json::from_str(body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
+    let mut val: Value =
+        serde_json::from_str(body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
     let next_href = val
-        .get("next_href")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .get_mut("next_href")
+        .map(Value::take)
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        });
     let mut items = Vec::new();
-    if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
-        for entry in arr {
-            let candidate = entry.get("playlist").unwrap_or(entry);
-            if let Ok(pl) = serde_json::from_value::<Playlist>(candidate.clone())
+    if let Some(Value::Array(arr)) = val.get_mut("collection").map(Value::take) {
+        for mut entry in arr {
+            let candidate = match entry.get_mut("playlist") {
+                Some(inner) => inner.take(),
+                None => entry,
+            };
+            if let Ok(pl) = serde_json::from_value::<Playlist>(candidate)
                 && pl.id > 0
             {
                 items.push(pl);

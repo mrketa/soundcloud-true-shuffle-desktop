@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use reqwest::Client;
 use reqwest::header::{ACCEPT, COOKIE, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 
-use crate::{AuthError, AuthSession, MAX_SECRET_BLOB_BYTES, extract_jwt_client_id, parse_set_cookie_pairs};
+use crate::{
+    AuthError, AuthSession, MAX_SECRET_BLOB_UTF16_BYTES, extract_jwt_client_id,
+    parse_set_cookie_pairs,
+};
 
 const REFRESH_ENDPOINT: &str = "https://soundcloud.com/n/api/refresh-token";
 
@@ -27,9 +30,10 @@ pub async fn refresh_oauth_token(
         .header(REFERER, "https://soundcloud.com/")
         .header(USER_AGENT, user_agent);
 
-    if let Some(cookie_header) = session.assembled_cookie_header()
-        && let Ok(val) = HeaderValue::from_str(&cookie_header)
-    {
+    if let Some(cookie_header) = session.assembled_cookie_header() {
+        let val = HeaderValue::from_str(&cookie_header).map_err(|_| {
+            AuthError::Http("assembled cookie header contains invalid characters".to_string())
+        })?;
         req = req.header(COOKIE, val);
     }
 
@@ -42,6 +46,8 @@ pub async fn refresh_oauth_token(
         .headers()
         .get("x-dd-b")
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
         .map(str::to_string);
     let set_cookies = parse_set_cookie_pairs(resp.headers());
     let body_text = resp.text().await.unwrap_or_default();
@@ -82,17 +88,21 @@ pub async fn refresh_oauth_token(
 
     for (name, val) in set_cookies {
         match name.as_str() {
-            "oauth_token" => updated.oauth_token = Some(val),
-            "datadome" => updated.datadome_cookie = Some(val),
+            "oauth_token" => updated.oauth_token = (!val.is_empty()).then_some(val),
+            "datadome" => updated.datadome_cookie = (!val.is_empty()).then_some(val),
             "oauth_refresh_token" | "sc_session" | "sc_session_id" | "sc_anonymous_id"
             | "sc_tracking_anonymous_id" => {
-                extra_cookies.insert(name, val);
+                if val.is_empty() {
+                    extra_cookies.remove(&name);
+                } else {
+                    extra_cookies.insert(name, val);
+                }
             }
             _ => {}
         }
     }
 
-    if updated.oauth_token == prev_token
+    if (updated.oauth_token.is_none() || updated.oauth_token == prev_token)
         && let Some(json) = body_json.as_ref()
         && let Some(tok) = json
             .get("access_token")
@@ -105,19 +115,20 @@ pub async fn refresh_oauth_token(
     }
 
     let mut rebuilt = String::new();
+    let mut rebuilt_utf16_bytes = 0usize;
     for (k, v) in extra_cookies {
         let pair = format!("{k}={v}");
-        let sep = if rebuilt.is_empty() { 0 } else { 2 };
-        if rebuilt.len() + sep + pair.len() <= MAX_SECRET_BLOB_BYTES {
+        let sep_bytes = if rebuilt.is_empty() { 0 } else { 4 }; // "; " in UTF-16
+        let pair_utf16_bytes = pair.encode_utf16().count() * 2;
+        if rebuilt_utf16_bytes + sep_bytes + pair_utf16_bytes <= MAX_SECRET_BLOB_UTF16_BYTES {
             if !rebuilt.is_empty() {
                 rebuilt.push_str("; ");
             }
             rebuilt.push_str(&pair);
+            rebuilt_utf16_bytes += sep_bytes + pair_utf16_bytes;
         }
     }
-    if !rebuilt.is_empty() {
-        updated.refresh_cookies = Some(rebuilt);
-    }
+    updated.refresh_cookies = (!rebuilt.is_empty()).then_some(rebuilt);
 
     if updated.meta.client_id.is_none()
         && let Some(tok) = updated.oauth_token.as_deref()

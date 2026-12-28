@@ -15,15 +15,15 @@ use thiserror::Error;
 
 pub use decoder::{AudioSource, DecodeReport, DecoderCommand, DecoderHandle, spawn_decoder_worker};
 pub use dsp::{
-    AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq, RunningLevelMeter, compute_auto_level_gain,
-    evaluate_crossfade_gains, perceptual_volume_gain, soft_clip,
+    AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq, RunningLevelMeter, clamp_finite,
+    compute_auto_level_gain, evaluate_crossfade_gains, perceptual_volume_gain, soft_clip,
 };
 pub use mixer::{DualDeckMixer, MixerCommand, MixerSharedTelemetry};
 pub use output::{OutputSupervisor, list_output_devices};
 
 const RING_SECONDS: usize = 4;
 const CMD_QUEUE_CAPACITY: usize = 64;
-const GARBAGE_QUEUE_CAPACITY: usize = 64;
+const GARBAGE_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -45,6 +45,7 @@ pub enum AudioError {
 pub struct EngineTelemetry {
     pub active_deck: DeckId,
     pub playing: bool,
+    pub voice_playing: bool,
     pub crossfade_active: bool,
     pub crossfade_progress: f32,
     pub active_position_secs: f64,
@@ -116,16 +117,16 @@ impl AudioEngine {
         out
     }
 
-    pub fn device_name(&self) -> &str {
-        &self.output.device_name
+    pub fn device_name(&self) -> String {
+        self.output.device_name()
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.output.sample_rate
+        self.output.sample_rate()
     }
 
     pub fn ring_capacity_samples(&self) -> usize {
-        self.output.sample_rate as usize * 2 * RING_SECONDS
+        self.output.sample_rate() as usize * 2 * RING_SECONDS
     }
 
     /// Drops retired `rtrb::Consumer<f32>` buffers on the control thread so the audio callback never frees heap memory.
@@ -189,7 +190,7 @@ impl AudioEngine {
             self.http.clone(),
             track_id,
             source,
-            self.output.sample_rate,
+            self.output.sample_rate(),
             cap,
             prod,
             Box::new(move |new_cons| {
@@ -235,7 +236,7 @@ impl AudioEngine {
             self.http.clone(),
             track_id,
             source,
-            self.output.sample_rate,
+            self.output.sample_rate(),
             cap,
             prod,
             Box::new(move |new_cons| {
@@ -344,6 +345,9 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, target_secs: f64) -> Result<(), AudioError> {
+        if !target_secs.is_finite() {
+            return Ok(());
+        }
         self.send_cmd(MixerCommand::BeginSeekFade)?;
         let active = match self.active_deck() {
             DeckId::A => self.deck_a.as_ref(),
@@ -370,12 +374,71 @@ impl AudioEngine {
         })
     }
 
+    /// Plays a mono DJ voice clip over the output bus while smoothly ducking active music.
+    pub fn play_voice_overlay(
+        &mut self,
+        mono_samples: &[f32],
+        src_sample_rate: u32,
+        voice_gain: f32,
+    ) -> Result<(), AudioError> {
+        self.reap_retired_consumers();
+        if mono_samples.is_empty() {
+            return Ok(());
+        }
+        let dst_sr = self.output.sample_rate().max(8_000);
+        let src_sr = src_sample_rate.max(8_000);
+        let resampled: std::borrow::Cow<'_, [f32]> = if src_sr == dst_sr {
+            std::borrow::Cow::Borrowed(mono_samples)
+        } else {
+            let ratio = src_sr as f64 / dst_sr as f64;
+            let out_len = ((mono_samples.len() as f64 / ratio).ceil() as usize).max(1);
+            let mut out = Vec::with_capacity(out_len);
+            for i in 0..out_len {
+                let pos = i as f64 * ratio;
+                let idx = pos.floor() as usize;
+                if idx + 1 < mono_samples.len() {
+                    let frac = (pos - idx as f64) as f32;
+                    out.push(mono_samples[idx] * (1.0 - frac) + mono_samples[idx + 1] * frac);
+                } else {
+                    out.push(*mono_samples.last().unwrap_or(&0.0));
+                }
+            }
+            std::borrow::Cow::Owned(out)
+        };
+        let (mut prod, cons) = RingBuffer::<f32>::new(resampled.len().max(64));
+        if let Ok(mut chunk) = prod.write_chunk(resampled.len()) {
+            let (s1, s2) = chunk.as_mut_slices();
+            s1.copy_from_slice(&resampled[..s1.len()]);
+            if !s2.is_empty() {
+                s2.copy_from_slice(&resampled[s1.len()..]);
+            }
+            chunk.commit_all();
+        }
+        self.send_cmd(MixerCommand::PlayVoiceOverlay {
+            consumer: cons,
+            voice_gain: clamp_finite(voice_gain, 0.0, 2.0, 0.95),
+            duck_gain: 0.24,
+            attack_secs: 0.24,
+            release_secs: 0.44,
+        })
+    }
+
+    pub fn cancel_voice_overlay(&mut self) -> Result<(), AudioError> {
+        self.reap_retired_consumers();
+        self.send_cmd(MixerCommand::CancelVoiceOverlay)
+    }
+
+    pub fn set_voice_gain(&self, voice_gain: f32) -> Result<(), AudioError> {
+        self.send_cmd(MixerCommand::SetVoiceGain(voice_gain))
+    }
+
     pub fn telemetry(&self) -> EngineTelemetry {
         let frames = self.telemetry.active_frames_played.load(Ordering::Relaxed);
-        let sr = self.output.sample_rate.max(1);
+        let sr = self.output.sample_rate().max(1);
         EngineTelemetry {
             active_deck: self.active_deck(),
             playing: self.telemetry.playing.load(Ordering::Relaxed),
+            voice_playing: self.telemetry.voice_playing.load(Ordering::Relaxed),
             crossfade_active: self.telemetry.crossfade_active.load(Ordering::Relaxed),
             crossfade_progress: f32::from_bits(
                 self.telemetry.crossfade_progress_bits.load(Ordering::Relaxed),

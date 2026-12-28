@@ -6,7 +6,9 @@ pub fn is_mpeg_ts(data: &[u8]) -> bool {
     if data.len() < TS_PACKET_SIZE || data[0] != 0x47 {
         return false;
     }
-    if data.len() >= TS_PACKET_SIZE * 2 {
+    if data.len() >= TS_PACKET_SIZE * 3 {
+        data[TS_PACKET_SIZE] == 0x47 && data[TS_PACKET_SIZE * 2] == 0x47
+    } else if data.len() >= TS_PACKET_SIZE * 2 {
         data[TS_PACKET_SIZE] == 0x47
     } else {
         true
@@ -34,6 +36,9 @@ pub fn extract_audio_pes(data: &[u8]) -> Vec<u8> {
         let pkt = &data[offset..offset + TS_PACKET_SIZE];
         offset += TS_PACKET_SIZE;
 
+        if (pkt[1] & 0x80) != 0 {
+            continue;
+        }
         let pusi = (pkt[1] & 0x40) != 0;
         let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
         let afc = (pkt[3] >> 4) & 0x03;

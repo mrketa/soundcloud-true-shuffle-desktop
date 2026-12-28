@@ -18,6 +18,35 @@ jobs:
       - name: Build release packages
         shell: pwsh
         run: ./packaging/build-release.ps1
+      - name: Verify release ZIP contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $expectDirectMl = Test-Path -LiteralPath "target/release/DirectML.dll"
+          $zips = @(
+            Get-ChildItem -Path "dist" -Filter "SoundCloud-True-Shuffle-Desktop-*-win64-portable.zip"
+            Get-ChildItem -Path "dist" -Filter "SoundCloud-True-Shuffle-Desktop-*-win64.zip"
+          )
+          if ($zips.Count -ne 2) {
+            throw "Expected 2 release zip files in dist/, found $($zips.Count)"
+          }
+          foreach ($zf in $zips) {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($zf.FullName)
+            try {
+              $entries = @{}
+              foreach ($e in $zip.Entries) { $entries[$e.FullName] = $e.Length }
+              if (-not $entries.ContainsKey("sc-dj-voice.exe") -or $entries["sc-dj-voice.exe"] -le 0) {
+                throw "$($zf.Name) is missing non-empty sc-dj-voice.exe"
+              }
+              if ($expectDirectMl -and (-not $entries.ContainsKey("DirectML.dll") -or $entries["DirectML.dll"] -le 0)) {
+                throw "$($zf.Name) is missing non-empty DirectML.dll"
+              }
+              Write-Host "$($zf.Name) verified (sc-dj-voice.exe=$($entries['sc-dj-voice.exe']) B, DirectML.dll=$($entries['DirectML.dll']) B)"
+            } finally {
+              $zip.Dispose()
+            }
+          }
       - name: Upload Draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

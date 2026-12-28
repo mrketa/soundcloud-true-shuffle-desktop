@@ -1,11 +1,17 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
 use crate::{AuthError, AuthSession, CredentialStore};
+
+const MAX_HELPER_STDOUT_BYTES: usize = 1024 * 1024;
+const WEBVIEW2_POLL_INTERVAL: Duration = Duration::from_millis(750);
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct HelperRunResult {
@@ -36,6 +42,11 @@ pub fn validate_soundcloud_action_url(raw: &str) -> Result<Url, AuthError> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AuthError::InvalidActionUrl(
             "URL must not contain embedded credentials".to_string(),
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err(AuthError::InvalidActionUrl(
+            "URL must not specify a non-default port".to_string(),
         ));
     }
     let host = parsed.host_str().unwrap_or("");
@@ -106,7 +117,9 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let temp_dir = std::env::temp_dir().join(format!("sc-desktop-wv2-{stamp}"));
+        let pid = std::process::id();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!("sc-desktop-wv2-{stamp}-{pid}-{seq}"));
         std::fs::create_dir_all(&temp_dir)
             .map_err(|e| AuthError::Helper(format!("failed to create temp profile: {e}")))?;
 
@@ -130,30 +143,61 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AuthError::Helper(format!("failed to spawn helper: {e}")))?;
-
-        let mut peak_new = 0usize;
-        let status = loop {
-            let current = list_webview2_pids();
-            let spawned = current.difference(&baseline).count();
-            if spawned > peak_new {
-                peak_new = spawned;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = remove_dir_with_retries(&temp_dir);
+                return Err(AuthError::Helper(format!("failed to spawn helper: {e}")));
             }
-            if let Some(exit) = child
-                .try_wait()
-                .map_err(|e| AuthError::Helper(format!("wait failed: {e}")))?
-            {
-                break exit;
-            }
-            std::thread::sleep(Duration::from_millis(250));
         };
 
-        let output = child
-            .wait_with_output()
-            .map_err(|e| AuthError::Helper(format!("failed to read helper stdout: {e}")))?;
-        let summary_json = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // Drain stdout concurrently with a bounded buffer to prevent pipe deadlocks.
+        let stdout_pipe = child.stdout.take();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut stdout) = stdout_pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < MAX_HELPER_STDOUT_BYTES {
+                                let remaining = MAX_HELPER_STDOUT_BYTES - buf.len();
+                                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        });
+
+        let mut peak_new = 0usize;
+        let mut last_poll: Option<Instant> = None;
+        let status = loop {
+            if last_poll.is_none_or(|t| t.elapsed() >= WEBVIEW2_POLL_INTERVAL) {
+                last_poll = Some(Instant::now());
+                let current = list_webview2_pids();
+                let spawned = current.difference(&baseline).count();
+                if spawned > peak_new {
+                    peak_new = spawned;
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(exit)) => break exit,
+                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+                Err(e) => {
+                    let _ = stdout_thread.join();
+                    let _ = remove_dir_with_retries(&temp_dir);
+                    return Err(AuthError::Helper(format!("wait failed: {e}")));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_thread
+            .join()
+            .map_err(|_| AuthError::Helper("helper stdout reader thread panicked".to_string()))?;
+        let summary_json = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut residual;
@@ -163,7 +207,7 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             if residual == 0 || Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(WEBVIEW2_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         }
 
         let profile_cleaned = remove_dir_with_retries(&temp_dir);
@@ -265,6 +309,7 @@ mod tests {
         assert!(validate_soundcloud_action_url("http://soundcloud.com/example-user").is_err());
         assert!(validate_soundcloud_action_url("https://evil.example/soundcloud.com").is_err());
         assert!(validate_soundcloud_action_url("https://user:pass@soundcloud.com/").is_err());
+        assert!(validate_soundcloud_action_url("https://soundcloud.com:8443/likes").is_err());
         assert!(validate_soundcloud_action_url("file:///C:/Windows/System32").is_err());
     }
 }

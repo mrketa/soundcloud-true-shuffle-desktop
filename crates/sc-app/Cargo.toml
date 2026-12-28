@@ -9,6 +9,7 @@ name = "sc-desktop-player"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 iced.workspace = true
 reqwest.workspace = true
 sc-api.workspace = true
@@ -21,6 +22,9 @@ sc-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+rtrb.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

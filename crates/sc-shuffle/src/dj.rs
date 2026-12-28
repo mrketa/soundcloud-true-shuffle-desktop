@@ -37,7 +37,7 @@ impl TrackMusicalProfile {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
+            .map(|s| s.to_lowercase());
         let key = parse_camelot_key(&track.title)
             .or_else(|| genre.as_deref().and_then(parse_camelot_key));
         let bpm = parse_bpm(&track.title).or_else(|| genre.as_deref().and_then(parse_bpm));
@@ -45,7 +45,7 @@ impl TrackMusicalProfile {
             key,
             bpm,
             genre,
-            artist: track.artist_name().trim().to_ascii_lowercase(),
+            artist: track.artist_name().trim().to_lowercase(),
         }
     }
 }
@@ -349,11 +349,19 @@ impl TrueShuffleQueue {
                 artist: String::new(),
             });
 
+        const LOOKAHEAD_THRESHOLD: usize = 512;
+        const LOOKAHEAD_WINDOW: usize = 256;
+
         let mut ordered = Vec::with_capacity(remaining.len());
         while !remaining.is_empty() {
+            let search_len = if remaining.len() > LOOKAHEAD_THRESHOLD {
+                LOOKAHEAD_WINDOW
+            } else {
+                remaining.len()
+            };
             let mut best_pos = 0usize;
             let mut best_score = f32::NEG_INFINITY;
-            for (pos, &cand_id) in remaining.iter().enumerate() {
+            for (pos, &cand_id) in remaining[..search_len].iter().enumerate() {
                 let s = profiles
                     .get(&cand_id)
                     .map(|p| transition_score(&prev_profile, p, archetype))
@@ -363,7 +371,7 @@ impl TrueShuffleQueue {
                     best_pos = pos;
                 }
             }
-            let chosen = remaining.remove(best_pos);
+            let chosen = remaining.swap_remove(best_pos);
             if let Some(p) = profiles.get(&chosen) {
                 prev_profile = p.clone();
             }
