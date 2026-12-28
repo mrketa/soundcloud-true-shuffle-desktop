@@ -15,6 +15,7 @@ sc-api.workspace = true
 sc-audio.workspace = true
 sc-auth.workspace = true
 sc-model.workspace = true
+sc-platform.workspace = true
 sc-shuffle.workspace = true
 sc-storage.workspace = true
 serde_json.workspace = true

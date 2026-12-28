@@ -1,0 +1,46 @@
+#[cfg(not(windows))]
+use tokio::sync::mpsc::UnboundedReceiver;
+
+#[cfg(not(windows))]
+use crate::{MediaNowPlaying, PlatformError, PlatformEvent, SingleInstanceOutcome};
+
+#[cfg(not(windows))]
+pub struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+pub fn acquire_single_instance() -> SingleInstanceOutcome {
+    SingleInstanceOutcome::Primary(SingleInstanceGuard)
+}
+
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct PlatformHandle;
+
+#[cfg(not(windows))]
+impl PlatformHandle {
+    pub fn update_now_playing(&self, _now: MediaNowPlaying) {}
+    pub fn set_hotkeys_enabled(&self, _enabled: bool) {}
+    pub fn set_discord_enabled(&self, _enabled: bool) {}
+    pub fn set_tray_tooltip(&self, _tooltip: &str) {}
+    pub fn shutdown(&self) {}
+}
+
+#[cfg(not(windows))]
+pub fn start_platform(
+    _single_instance: &SingleInstanceGuard,
+    _hotkeys_enabled: bool,
+    _discord_enabled: bool,
+) -> Result<(PlatformHandle, UnboundedReceiver<PlatformEvent>), PlatformError> {
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    Ok((PlatformHandle, rx))
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(_enabled: bool) -> Result<(), PlatformError> {
+    Err(PlatformError::Unsupported("autostart not implemented on this OS".to_string()))
+}
+
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}

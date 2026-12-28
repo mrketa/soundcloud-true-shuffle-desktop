@@ -26,6 +26,10 @@ impl Default for DrmPolicy {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -37,6 +41,12 @@ pub struct AppSettings {
     pub auto_level_enabled: bool,
     pub eq: EqSettings,
     pub tray_on_close: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default)]
+    pub discord_rpc_enabled: bool,
     pub preferred_output_device: Option<String>,
     pub artwork_cache_max_mb: u64,
 }
@@ -53,6 +63,9 @@ impl Default for AppSettings {
             auto_level_enabled: true,
             eq: EqSettings::default(),
             tray_on_close: true,
+            global_hotkeys_enabled: true,
+            autostart_enabled: false,
+            discord_rpc_enabled: false,
             preferred_output_device: None,
             artwork_cache_max_mb: 150,
         }

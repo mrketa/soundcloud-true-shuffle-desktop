@@ -2,15 +2,16 @@
 
 Native Pure-Rust SoundCloud Desktop Player (**Windows-first**, Gaming / Low-RAM, logged-in features, subtle True-Shuffle branding).
 
-## Workspace Crates (Phase 0 + Phase 1 + Phase 2 + Phase 3)
+## Workspace Crates (Phase 0 – Phase 4)
 
 - `sc-model` — Pure data types, transcoding classification, codec priority, signed URL expiry parser, secret-token / system-playlist URN helpers.
 - `sc-auth` — `CredentialStore` (`KeyringCredentialStore` split entries `<= 2,000` B + `MemoryCredentialStore`), JWT `client_id` extraction, `/n/api/refresh-token`, `InteractiveAuthLauncher` (ephemeral Sign-In + Option B visible action window).
 - `sc-api` — `api-v2` client (`reqwest 0.13` / Windows SChannel `native-tls`), bundle `client_id` discovery & `ClientIdPool`, strict DataDome `403` guard, bounded 4-attempt `401` recovery, `SignedStreamCache`, playlist stub hydration.
 - `sc-audio` — Lock-free zero-alloc Dual-Deck audio engine (`symphonia`, `rubato`, `rtrb`, `cpal` WASAPI, HLS/MP3/AES-128, Smooth/Clean/DJ/Custom-Bézier crossfade, 5-band biquad EQ, auto-level, soft-clipper, device-change recovery).
 - `sc-shuffle` — Fisher–Yates collection-wide shuffle, multi-source deduplicated merge, live-sync diffing, Play-Next FIFO, Direct-Slot-Move, history, DRM skip policy.
+- `sc-platform` — Windows single-instance lock, system tray icon & menu, Windows SMTC media controls, global hotkeys (`Ctrl+Alt+P/Left/Right/Up/Down/M/L`), autostart registry toggle, optional Discord Rich Presence.
 - `sc-storage` — Bundled SQLite (`rusqlite 0.44`, WAL, versioned migrations) + SHA-256 disk `ArtworkCache` with LRU eviction (default 150 MB).
-- `sc-app` (`sc-desktop-player.exe`) — Native `iced 0.14` (`tiny-skia`) desktop player UI with True-Shuffle Dark & SoundCloud Orange themes, virtualized lists, waveform scrubber, queue panel, EQ presets, and Option B integration.
+- `sc-app` (`sc-desktop-player.exe`) — Tray-first `iced::daemon` (`tiny-skia`) desktop player UI with Gaming Mode (0% GPU in tray), Always-on-Top Mini-Player, Settings view, True-Shuffle Dark & SoundCloud Orange themes, virtualized lists, waveform scrubber, queue panel, EQ presets, and Option B integration.
 - `sc-login-helper` — Ephemeral WebView2 subprocess for Google/Apple/email sign-in and Option B `--action-url` user-controlled SoundCloud actions (`0 MB` residual RAM after close).
 - `sc-spike` — CLI verification harness for audio, auth, API, and storage checks.
 
