@@ -14,6 +14,10 @@
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT" />
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/main-obsidian.png" alt="SoundCloud True Shuffle Desktop — Obsidian Main View" width="100%" />
+</p>
+
 ---
 
 ## Highlights
@@ -25,6 +29,31 @@
 - **True DJ + Opt-In Local AI DJ Voice** — Harmonic/energy transition optimizer (Camelot key, BPM, genre, artist spacing) with `/related` expansion and 1-click Dock/Queue **Vibe Switch** (Warmup, Peak Energy, Deep Flow, Discovery). Optionally enable local CPU-synthesized DJ voice announcements via `sc-dj-voice.exe` using **Kokoro 82M Studio HD** (~88 MB) or **KittenTTS Nano Fast Lite** (~26 MB) with **7 US/UK hosts** (Xavier, Maya, Bella, Cole, Puck, Emma, George), smooth music ducking, and **0 MB RAM when turned off**.
 - **On-Demand Low-RAM DRM Deck** — Plays SoundCloud Go+ Widevine tracks legally through a stripped, hidden WebView2 sidecar only when needed, with overlapping crossfade back to the native engine.
 - **Windows Integration** — Single-instance launch with wake signaling, Windows SMTC media keys & overlay, gaming-safe global hotkeys, Always-on-Top Mini-Player, autostart toggle, optional Discord Rich Presence (off by default), daily GitHub Releases update check, and Portable Mode (`portable.mode` / `portable.txt`).
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/audio-studio.png" alt="Audio Studio — Custom Bézier Crossfade and 5-Band Equalizer" width="100%" />
+  <br />
+  <sub><strong>Audio Studio</strong> — Custom Bézier crossfade editor (Linked/Split) and 5-band biquad equalizer</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/settings-catppuccin.png" alt="Settings — Catppuccin Mocha Theme" width="100%" />
+      <br />
+      <sub><strong>Settings</strong> — Catppuccin Mocha theme</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/light-now-playing.png" alt="Catppuccin Latte (Light) — Now Playing Showcase" width="100%" />
+      <br />
+      <sub><strong>Catppuccin Latte (Light)</strong> — Now Playing showcase</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 

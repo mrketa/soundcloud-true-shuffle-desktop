@@ -6936,11 +6936,7 @@ impl App {
             .spacing(12)
             .align_y(Alignment::Center),
             bezier_plot,
-            scrollable(xfade_builtins)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                ))
-                .style(theme::scrollable_style),
+            xfade_builtins.wrap().vertical_spacing(6.0),
         ]
         .spacing(12);
 
@@ -7071,11 +7067,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            scrollable(eq_presets_row)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                ))
-                .style(theme::scrollable_style),
+            eq_presets_row.wrap().vertical_spacing(6.0),
         ]
         .spacing(10);
 
