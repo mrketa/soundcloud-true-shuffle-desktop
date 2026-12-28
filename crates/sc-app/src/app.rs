@@ -49,8 +49,8 @@ use crate::waveform::{
     WAVEFORM_BARS, WaveformScrubber, default_waveform, parse_and_downsample_waveform,
 };
 
-const TRACK_ROW_HEIGHT: f32 = 64.0;
-const QUEUE_ROW_HEIGHT: f32 = 58.0;
+const TRACK_ROW_HEIGHT: f32 = 50.0;
+const QUEUE_ROW_HEIGHT: f32 = 50.0;
 const COLLAPSED_SIDEBAR_W: f32 = 68.0;
 const OVERSCAN_ROWS: usize = 6;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 620.0;
@@ -4513,24 +4513,22 @@ impl App {
         let h = self.window_size.height.max(560.0);
         let sidebar_t = self.sidebar_anim.value();
         let right_t = self.right_panel_anim.value();
-        let shell_gap = if w < 1040.0 { 10.0 } else { 12.0 };
         let expanded_sidebar_w = if w < 1040.0 {
             196.0
         } else if w < 1440.0 {
-            212.0
+            214.0
         } else {
             228.0
         };
         let sidebar_w = COLLAPSED_SIDEBAR_W + (expanded_sidebar_w - COLLAPSED_SIDEBAR_W) * sidebar_t;
         let right_panel_w: f32 = if w < 1080.0 {
-            256.0
+            238.0
         } else if w < 1440.0 {
-            276.0
+            252.0
         } else {
-            304.0
+            280.0
         };
-        let main_stage_w =
-            (w - sidebar_w - right_panel_w * right_t - shell_gap * (3.0 + right_t)).max(360.0);
+        let main_stage_w = (w - sidebar_w - right_panel_w * right_t - 2.0).max(360.0);
         let main_pad_x = if main_stage_w < 680.0 {
             20.0
         } else if main_stage_w < 920.0 {
@@ -4539,18 +4537,18 @@ impl App {
             32.0
         };
         let hero_cover_sz = if main_stage_w < 640.0 {
-            82.0
-        } else if main_stage_w < 860.0 {
             96.0
+        } else if main_stage_w < 860.0 {
+            116.0
         } else {
-            112.0
+            128.0
         };
-        let now_playing_art = (right_panel_w - 40.0)
-            .min((h - 360.0).max(150.0))
-            .clamp(150.0, 264.0);
-        let omnibar_w = (w * 0.25).clamp(170.0, 360.0);
+        let now_playing_art = (right_panel_w - 32.0)
+            .min((h - 340.0).max(150.0))
+            .clamp(150.0, 248.0);
+        let omnibar_w = (w * 0.23).clamp(180.0, 320.0);
         let show_titlebar_crumb = w >= 1040.0;
-        let dock_left_w = (w * 0.22).clamp(190.0, 290.0);
+        let dock_left_w = (w * 0.22).clamp(200.0, 286.0);
         let vol_slider_w = if w < 1040.0 {
             64.0
         } else if w < 1440.0 {
@@ -4568,14 +4566,13 @@ impl App {
             dock_left_w,
             vol_slider_w,
             hero_cover_sz,
-            shell_gap,
             main_pad_x,
-            track_text_px: (main_stage_w - main_pad_x * 2.0 - 186.0).max(150.0),
-            hero_text_px: (main_stage_w - main_pad_x * 2.0 - hero_cover_sz - 246.0).max(140.0),
-            sidebar_text_px: (expanded_sidebar_w - 40.0 - 44.0).max(88.0),
-            dock_text_px: (dock_left_w - 104.0).max(80.0),
-            queue_text_px: (right_panel_w - 134.0).max(104.0),
-            now_playing_text_px: (right_panel_w - 92.0).max(100.0),
+            track_text_px: (main_stage_w - main_pad_x * 2.0 - 166.0).max(150.0),
+            hero_text_px: (main_stage_w - main_pad_x * 2.0 - hero_cover_sz - 34.0).max(180.0),
+            sidebar_text_px: (expanded_sidebar_w - 38.0 - 40.0).max(88.0),
+            dock_text_px: (dock_left_w - 96.0).max(80.0),
+            queue_text_px: (right_panel_w - 118.0).max(96.0),
+            now_playing_text_px: (right_panel_w - 86.0).max(96.0),
         }
     }
 
@@ -4608,33 +4605,36 @@ impl App {
         } else {
             main_area
         };
-        let center_island = container(center_body)
+        let center_stage = container(center_body)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::floating_island);
+            .style(theme::main_stage_surface);
 
-        let mut upper = row![self.view_sidebar(), center_island].spacing(m.shell_gap);
+        let mut upper = row![
+            self.view_sidebar(),
+            container(Space::new().width(1).height(Length::Fill)).style(theme::hairline_divider),
+            center_stage,
+        ]
+        .spacing(0);
         let right_t = self.right_panel_anim.value();
         if right_t > 0.01 {
-            upper = upper.push(self.view_queue_panel(m.right_panel_w * right_t, right_t >= 0.25));
+            upper = upper
+                .push(
+                    container(Space::new().width(1).height(Length::Fill))
+                        .style(theme::hairline_divider),
+                )
+                .push(self.view_queue_panel(m.right_panel_w * right_t, right_t >= 0.25));
         }
 
         let dock_t = self.dock_anim.value();
         let mut shell_col = column![
             self.view_title_bar(),
-            container(upper)
-                .padding(iced::Padding {
-                    top: 6.0,
-                    right: m.shell_gap,
-                    bottom: if dock_t > 0.01 { 0.0 } else { m.shell_gap },
-                    left: m.shell_gap,
-                })
-                .width(Length::Fill)
-                .height(Length::Fill),
+            container(Space::new().height(1).width(Length::Fill)).style(theme::hairline_divider),
+            container(upper).width(Length::Fill).height(Length::Fill),
         ];
 
         if dock_t > 0.01 {
-            let dock_height = (86.0 * dock_t).max(1.0);
+            let dock_height = (72.0 * dock_t).max(1.0);
             let dock_content: Element<'_, Message> = if dock_t >= 0.45 {
                 self.view_player_bar(dock_height)
             } else {
@@ -4642,16 +4642,12 @@ impl App {
                     .style(theme::floating_dock)
                     .into()
             };
-            shell_col = shell_col.push(
-                container(dock_content)
-                    .padding(iced::Padding {
-                        top: 12.0 * dock_t,
-                        right: m.shell_gap,
-                        bottom: 14.0 * dock_t,
-                        left: m.shell_gap,
-                    })
-                    .width(Length::Fill),
-            );
+            shell_col = shell_col
+                .push(
+                    container(Space::new().height(1).width(Length::Fill))
+                        .style(theme::hairline_divider),
+                )
+                .push(dock_content);
         }
 
         let mode = self.settings.theme;
@@ -5174,12 +5170,12 @@ impl App {
 
         let mut brand_row = row![
             image(brand_logo_handle())
-                .width(22)
-                .height(22)
-                .border_radius(5.0)
+                .width(20)
+                .height(20)
+                .border_radius(4.0)
                 .content_fit(ContentFit::Contain),
             text("True Shuffle")
-                .size(13)
+                .size(12)
                 .font(FONT_SEMIBOLD)
                 .color(p.text_primary)
                 .wrapping(text::Wrapping::None),
@@ -5228,13 +5224,13 @@ impl App {
                     .on_submit(Message::OmnibarSubmitted)
                     .style(theme::omnibar_input)
                     .size(12)
-                    .padding([6, 8])
+                    .padding([4, 6])
                     .width(Length::Fixed(m.omnibar_w)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([4, 14])
+        .padding([2, 10])
         .style(theme::omnibar_container);
 
         let right_spacer = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
@@ -5446,11 +5442,15 @@ impl App {
             left: 8.0,
         });
 
-        row![left_drag, left_spacer, omnibar, right_spacer, right_controls]
-            .height(Length::Fixed(54.0))
-            .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .into()
+        container(
+            row![left_drag, left_spacer, omnibar, right_spacer, right_controls]
+                .height(Length::Fixed(42.0))
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .style(theme::titlebar_surface)
+        .into()
     }
 
     fn view_mini_player(&self) -> Element<'_, Message> {
@@ -5493,6 +5493,7 @@ impl App {
             bars: &self.current_waveform,
             progress,
             reveal: self.waveform_reveal_anim.value(),
+            edge_to_edge: false,
             on_seek: Message::SeekFraction,
         })
         .width(Length::Fill)
@@ -5518,7 +5519,7 @@ impl App {
                         } else {
                             IconKind::Play
                         },
-                        color: p.on_accent,
+                        color: p.play_cta_fg,
                     })
                     .width(Length::Fixed(13.0))
                     .height(Length::Fixed(13.0)),
@@ -5529,7 +5530,7 @@ impl App {
                 .align_y(Alignment::Center),
             )
             .on_press(Message::TogglePlayPause)
-            .style(theme::btn_pill_accent)
+            .style(theme::btn_play_primary)
             .padding(0)
             .width(Length::Fixed(28.0))
             .height(Length::Fixed(28.0)),
@@ -5621,7 +5622,7 @@ impl App {
             container(body)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(move |_| theme::obsidian_shell_window(mode, false)),
+                .style(move |_| theme::mini_window_surface(mode)),
         )
         .on_press(Message::DragMiniWindow)
         .into()
@@ -6541,11 +6542,12 @@ impl App {
             return container(rail)
                 .width(Length::Fixed(m.sidebar_w))
                 .height(Length::Fill)
+                .style(theme::sidebar_surface)
                 .clip(true)
                 .into();
         }
 
-        let pl_art_sz: f32 = 40.0;
+        let pl_art_sz: f32 = 32.0;
 
         let nav_item = |label: &'static str, icon_kind: NavIconKind, target: ActiveNav| {
             let active = self.active_nav == target;
@@ -6595,7 +6597,7 @@ impl App {
                 image(handle.clone())
                     .width(pl_art_sz)
                     .height(pl_art_sz)
-                    .border_radius(6.0)
+                    .border_radius(3.0)
                     .content_fit(ContentFit::Cover)
                     .into()
             } else {
@@ -6666,9 +6668,13 @@ impl App {
                     container(
                         column![
                             text(truncate_for_width(&pl.title, m.sidebar_text_px, 13.0))
-                                .size(13)
+                                .size(12)
                                 .font(if highlighted { FONT_SEMIBOLD } else { FONT_MEDIUM })
-                                .color(if highlighted { accent } else { p.text_primary })
+                                .color(if highlighted {
+                                    p.text_primary
+                                } else {
+                                    p.text_muted
+                                })
                                 .wrapping(text::Wrapping::None),
                             meta_row,
                         ]
@@ -6792,6 +6798,7 @@ impl App {
         container(content)
             .width(Length::Fixed(m.sidebar_w))
             .height(Length::Fill)
+            .style(theme::sidebar_surface)
             .clip(true)
             .into()
     }
@@ -7826,8 +7833,8 @@ impl App {
                     kind: IconKind::Heart,
                     color: p.on_accent,
                 })
-                .width(Length::Fixed(if m.hero_cover_sz < 80.0 { 28.0 } else { 34.0 }))
-                .height(Length::Fixed(if m.hero_cover_sz < 80.0 { 28.0 } else { 34.0 })),
+                .width(Length::Fixed(if m.hero_cover_sz < 104.0 { 28.0 } else { 36.0 }))
+                .height(Length::Fixed(if m.hero_cover_sz < 104.0 { 28.0 } else { 36.0 })),
             )
             .width(Length::Fixed(m.hero_cover_sz))
             .height(Length::Fixed(m.hero_cover_sz))
@@ -7844,13 +7851,13 @@ impl App {
             image(handle.clone())
                 .width(m.hero_cover_sz)
                 .height(m.hero_cover_sz)
-                .border_radius(12.0)
+                .border_radius(4.0)
                 .content_fit(ContentFit::Cover)
                 .into()
         } else {
             container(
                 text(artwork_monogram(&header_title))
-                    .size(if m.hero_cover_sz < 80.0 { 22 } else { 28 })
+                    .size(if m.hero_cover_sz < 104.0 { 22 } else { 28 })
                     .font(FONT_BOLD)
                     .color(p.text_muted),
             )
@@ -7869,7 +7876,169 @@ impl App {
             ActiveNav::PasteUrl => "SOUNDCLOUD URL",
             _ => "LIKED TRACKS",
         };
-        let hero_title_size: f32 = if m.hero_cover_sz < 92.0 { 24.0 } else { 28.0 };
+        let hero_title_size: f32 = if m.hero_cover_sz < 108.0 { 28.0 } else { 36.0 };
+        let hero_actions = row![
+            {
+                let playing_this_source = self.is_playing()
+                    && self.queue.active_sources().iter().any(|(s, _)| match &self.active_nav {
+                        ActiveNav::Likes => *s == SourceId::Likes,
+                        ActiveNav::Feed => *s == SourceId::Feed,
+                        ActiveNav::Playlist(pid) => *s == SourceId::Playlist(*pid),
+                        ActiveNav::Search => *s == SourceId::Search(self.search_query.clone()),
+                        ActiveNav::PasteUrl => *s == SourceId::Search(self.resolved_title.clone()),
+                        _ => false,
+                    });
+                let play_msg = if playing_this_source {
+                    Message::TogglePlayPause
+                } else {
+                    Message::PlayFromActiveSource(None, false)
+                };
+                icon_tooltip(
+                    button(
+                        container(
+                            canvas(TransportIcon {
+                                kind: if playing_this_source {
+                                    IconKind::Pause
+                                } else {
+                                    IconKind::Play
+                                },
+                                color: p.play_cta_fg,
+                            })
+                            .width(Length::Fixed(16.0))
+                            .height(Length::Fixed(16.0)),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(play_msg)
+                    .style(theme::btn_play_primary)
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0))
+                    .padding(0),
+                    if playing_this_source { "Pause" } else { "Play" },
+                    tooltip::Position::Bottom,
+                )
+            },
+            {
+                let shuffle_on = self.queue.shuffle_enabled();
+                icon_tooltip(
+                    button(
+                        canvas(TransportIcon {
+                            kind: IconKind::Shuffle,
+                            color: if shuffle_on { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(16.0))
+                        .height(Length::Fixed(16.0)),
+                    )
+                    .on_press(Message::ToggleShuffle)
+                    .style(theme::btn_icon_toggle)
+                    .padding([8, 9]),
+                    "True Shuffle",
+                    tooltip::Position::Bottom,
+                )
+            },
+            icon_tooltip(
+                mouse_area(
+                    button(
+                        canvas(NavIcon {
+                            kind: NavIconKind::Dj,
+                            color: if self.settings.true_dj_enabled {
+                                accent
+                            } else {
+                                p.text_muted
+                            },
+                        })
+                        .width(Length::Fixed(16.0))
+                        .height(Length::Fixed(16.0)),
+                    )
+                    .on_press(Message::DockDjPressed)
+                    .style(theme::btn_icon_toggle)
+                    .padding([8, 9]),
+                )
+                .on_right_press(Message::DockDjRightPressed),
+                if self.settings.true_dj_enabled {
+                    format!(
+                        "True DJ · {} — click to switch vibe, right-click to turn off",
+                        self.settings.dj_archetype.label()
+                    )
+                } else {
+                    "Enable True DJ".to_string()
+                },
+                tooltip::Position::Bottom,
+            ),
+            icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::Filter,
+                        color: if self.list_filter_open || !self.list_filter.is_empty() {
+                            accent
+                        } else {
+                            p.text_muted
+                        },
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0)),
+                )
+                .on_press(Message::ToggleListFilter)
+                .style(theme::btn_icon_toggle)
+                .padding([8, 9]),
+                "Filter list (Ctrl+F)",
+                tooltip::Position::Bottom,
+            ),
+            icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::Merge,
+                        color: p.text_muted,
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0)),
+                )
+                .on_press(Message::MergeActiveSource)
+                .style(theme::btn_icon_toggle)
+                .padding([8, 9]),
+                "Merge into queue",
+                tooltip::Position::Bottom,
+            ),
+            icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::Refresh,
+                        color: p.text_muted,
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0)),
+                )
+                .on_press(Message::RefreshActiveSource)
+                .style(theme::btn_icon_toggle)
+                .padding([8, 9]),
+                "Refresh",
+                tooltip::Position::Bottom,
+            ),
+            icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::ExternalLink,
+                        color: p.text_muted,
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0)),
+                )
+                .on_press(Message::OpenActionWindow(
+                    action_url,
+                    "SoundCloud True Shuffle — SoundCloud".to_string(),
+                ))
+                .style(theme::btn_icon_toggle)
+                .padding([8, 9]),
+                "Open on SoundCloud",
+                tooltip::Position::Bottom,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
         let hero = row![
             hero_cover,
             container(
@@ -7888,147 +8057,24 @@ impl App {
                         .size(12)
                         .color(p.text_muted)
                         .wrapping(text::Wrapping::None),
+                    Space::new().height(6),
+                    hero_actions,
                 ]
-                .spacing(4)
+                .spacing(3)
                 .width(Length::Fill),
             )
             .width(Length::Fill)
             .clip(true),
-            row![
-                {
-                    let shuffle_on = self.queue.shuffle_enabled();
-                    icon_tooltip(
-                        button(
-                            canvas(TransportIcon {
-                                kind: IconKind::Shuffle,
-                                color: if shuffle_on { accent } else { p.text_muted },
-                            })
-                            .width(Length::Fixed(16.0))
-                            .height(Length::Fixed(16.0)),
-                        )
-                        .on_press(Message::ToggleShuffle)
-                        .style(theme::btn_icon_toggle)
-                        .padding([8, 9]),
-                        "True Shuffle",
-                        tooltip::Position::Bottom,
-                    )
-                },
-                {
-                    let playing_this_source = self.is_playing()
-                        && self.queue.active_sources().iter().any(|(s, _)| match &self.active_nav {
-                            ActiveNav::Likes => *s == SourceId::Likes,
-                            ActiveNav::Feed => *s == SourceId::Feed,
-                            ActiveNav::Playlist(pid) => *s == SourceId::Playlist(*pid),
-                            ActiveNav::Search => *s == SourceId::Search(self.search_query.clone()),
-                            ActiveNav::PasteUrl => *s == SourceId::Search(self.resolved_title.clone()),
-                            _ => false,
-                        });
-                    let play_msg = if playing_this_source {
-                        Message::TogglePlayPause
-                    } else {
-                        Message::PlayFromActiveSource(None, false)
-                    };
-                    icon_tooltip(
-                        button(
-                            container(
-                                canvas(TransportIcon {
-                                    kind: if playing_this_source {
-                                        IconKind::Pause
-                                    } else {
-                                        IconKind::Play
-                                    },
-                                    color: p.on_accent,
-                                })
-                                .width(Length::Fixed(17.0))
-                                .height(Length::Fixed(17.0)),
-                            )
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .align_x(Alignment::Center)
-                            .align_y(Alignment::Center),
-                        )
-                        .on_press(play_msg)
-                        .style(theme::btn_pill_accent)
-                        .width(Length::Fixed(44.0))
-                        .height(Length::Fixed(44.0))
-                        .padding(0),
-                        if playing_this_source { "Pause" } else { "Play" },
-                        tooltip::Position::Bottom,
-                    )
-                },
-                icon_tooltip(
-                    button(
-                        canvas(UiIcon {
-                            kind: UiIconKind::Filter,
-                            color: if self.list_filter_open || !self.list_filter.is_empty() {
-                                accent
-                            } else {
-                                p.text_muted
-                            },
-                        })
-                        .width(Length::Fixed(15.0))
-                        .height(Length::Fixed(15.0)),
-                    )
-                    .on_press(Message::ToggleListFilter)
-                    .style(theme::btn_icon_toggle)
-                    .padding([8, 9]),
-                    "Filter list (Ctrl+F)",
-                    tooltip::Position::Bottom,
-                ),
-                icon_tooltip(
-                    button(
-                        canvas(UiIcon {
-                            kind: UiIconKind::Merge,
-                            color: p.text_muted,
-                        })
-                        .width(Length::Fixed(15.0))
-                        .height(Length::Fixed(15.0)),
-                    )
-                    .on_press(Message::MergeActiveSource)
-                    .style(theme::btn_icon_toggle)
-                    .padding([8, 9]),
-                    "Merge into queue",
-                    tooltip::Position::Bottom,
-                ),
-                icon_tooltip(
-                    button(
-                        canvas(UiIcon {
-                            kind: UiIconKind::Refresh,
-                            color: p.text_muted,
-                        })
-                        .width(Length::Fixed(15.0))
-                        .height(Length::Fixed(15.0)),
-                    )
-                    .on_press(Message::RefreshActiveSource)
-                    .style(theme::btn_icon_toggle)
-                    .padding([8, 9]),
-                    "Refresh",
-                    tooltip::Position::Bottom,
-                ),
-                icon_tooltip(
-                    button(
-                        canvas(UiIcon {
-                            kind: UiIconKind::ExternalLink,
-                            color: p.text_muted,
-                        })
-                        .width(Length::Fixed(15.0))
-                        .height(Length::Fixed(15.0)),
-                    )
-                    .on_press(Message::OpenActionWindow(
-                        action_url,
-                        "SoundCloud True Shuffle — SoundCloud".to_string(),
-                    ))
-                    .style(theme::btn_icon_toggle)
-                    .padding([8, 9]),
-                    "Open on SoundCloud",
-                    tooltip::Position::Bottom,
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
         ]
-        .spacing(22)
-        .align_y(Alignment::Center);
+        .spacing(20)
+        .align_y(Alignment::End);
+
+        let show_genre = m.track_text_px >= 340.0;
+        let row_title_px = if show_genre {
+            (m.track_text_px - 134.0).max(150.0)
+        } else {
+            m.track_text_px
+        };
 
         let title_sorted = matches!(self.track_sort, TrackSort::TitleAsc | TrackSort::TitleDesc);
         let dur_sorted = matches!(
@@ -8046,18 +8092,32 @@ impl App {
             _ => "TIME",
         };
 
-        let table_header = row![
+        let mut table_header_row = row![
             button(text("#").size(10).font(FONT_SEMIBOLD))
                 .on_press(Message::CycleTrackSort(TrackSortColumn::Default))
                 .style(move |t, s| theme::btn_table_header(t, false, s))
                 .padding(0)
-                .width(Length::Fixed(28.0)),
-            Space::new().width(Length::Fixed(44.0)),
+                .width(Length::Fixed(26.0)),
+            Space::new().width(Length::Fixed(34.0)),
             button(text(title_hdr).size(10).font(FONT_SEMIBOLD))
                 .on_press(Message::CycleTrackSort(TrackSortColumn::Title))
                 .style(move |t, s| theme::btn_table_header(t, title_sorted, s))
                 .padding(0)
                 .width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if show_genre {
+            table_header_row = table_header_row.push(
+                text("GENRE")
+                    .size(10)
+                    .font(FONT_SEMIBOLD)
+                    .color(p.text_muted)
+                    .width(Length::Fixed(120.0))
+                    .wrapping(text::Wrapping::None),
+            );
+        }
+        table_header_row = table_header_row.push(
             button(
                 container(text(dur_hdr).size(10).font(FONT_SEMIBOLD))
                     .width(Length::Fill)
@@ -8066,15 +8126,14 @@ impl App {
             .on_press(Message::CycleTrackSort(TrackSortColumn::Duration))
             .style(move |t, s| theme::btn_table_header(t, dur_sorted, s))
             .padding(0)
-            .width(Length::Fixed(52.0)),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .padding(iced::Padding {
+            .width(Length::Fixed(48.0)),
+        );
+
+        let table_header = table_header_row.padding(iced::Padding {
             top: 0.0,
-            right: 26.0,
+            right: 22.0,
             bottom: 0.0,
-            left: 14.0,
+            left: 10.0,
         });
 
         let mut top_section = column![hero].spacing(14);
@@ -8143,15 +8202,15 @@ impl App {
                 && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
             {
                 image(handle.clone())
-                    .width(44)
-                    .height(44)
-                    .border_radius(8.0)
+                    .width(34)
+                    .height(34)
+                    .border_radius(3.0)
                     .content_fit(ContentFit::Cover)
                     .into()
             } else {
-                container(text(artwork_monogram(&track.title)).size(12).color(p.text_muted))
-                    .width(Length::Fixed(44.0))
-                    .height(Length::Fixed(44.0))
+                container(text(artwork_monogram(&track.title)).size(11).color(p.text_muted))
+                    .width(Length::Fixed(34.0))
+                    .height(Length::Fixed(34.0))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
                     .style(theme::artwork_placeholder)
@@ -8165,10 +8224,10 @@ impl App {
                             color: accent,
                             phase: self.eq_anim_tick,
                         })
-                        .width(Length::Fixed(14.0))
-                        .height(Length::Fixed(14.0)),
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
                     )
-                    .width(Length::Fixed(28.0))
+                    .width(Length::Fixed(26.0))
                     .align_x(Alignment::Start)
                     .into()
                 } else {
@@ -8180,7 +8239,7 @@ impl App {
                         .width(Length::Fixed(10.0))
                         .height(Length::Fixed(10.0)),
                     )
-                    .width(Length::Fixed(28.0))
+                    .width(Length::Fixed(26.0))
                     .align_x(Alignment::Start)
                     .into()
                 }
@@ -8188,50 +8247,66 @@ impl App {
                 text(format!("{}", abs_idx + 1))
                     .size(12)
                     .color(p.text_muted)
-                    .width(Length::Fixed(28.0))
+                    .width(Length::Fixed(26.0))
                     .into()
             };
 
-            let row_btn = button(
-                row![
-                    index_cell,
-                    thumb,
-                    container(
-                        column![
-                            text(truncate_for_width(&track.title, m.track_text_px, 14.0))
-                                .size(14)
-                                .font(FONT_MEDIUM)
-                                .line_height(1.25)
-                                .color(if is_playing { accent } else { p.text_primary })
-                                .wrapping(text::Wrapping::None),
-                            text(truncate_for_width(track.artist_name(), m.track_text_px, 12.0))
-                                .size(12)
-                                .color(p.text_muted)
-                                .wrapping(text::Wrapping::None),
-                        ]
-                        .spacing(4)
-                        .width(Length::Fill),
-                    )
-                    .width(Length::Fill)
-                    .clip(true),
-                    container(
-                        text(format_duration_ms(track.duration))
-                            .size(12)
+            let mut row_content = row![
+                index_cell,
+                thumb,
+                container(
+                    column![
+                        text(truncate_for_width(&track.title, row_title_px, 13.0))
+                            .size(13)
+                            .font(FONT_MEDIUM)
+                            .line_height(1.2)
+                            .color(p.text_primary)
+                            .wrapping(text::Wrapping::None),
+                        text(truncate_for_width(track.artist_name(), row_title_px, 11.0))
+                            .size(11)
                             .color(p.text_muted)
                             .wrapping(text::Wrapping::None),
-                    )
-                    .width(Length::Fixed(48.0))
-                    .align_x(Alignment::End),
-                ]
-                .spacing(14)
-                .height(Length::Fill)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::PlayFromActiveSource(Some(track.id), false))
-            .style(move |t, s| theme::btn_track_row(t, is_playing, s))
-            .padding([0, 14])
-            .height(Length::Fixed(TRACK_ROW_HEIGHT - 4.0))
-            .width(Length::Fill);
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            ]
+            .spacing(12)
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+            if show_genre {
+                let genre = track.genre.as_deref().unwrap_or("");
+                row_content = row_content.push(
+                    text(truncate_for_width(genre, 116.0, 11.0))
+                        .size(11)
+                        .color(p.text_muted)
+                        .width(Length::Fixed(120.0))
+                        .wrapping(text::Wrapping::None),
+                );
+            }
+            row_content = row_content.push(
+                container(
+                    text(format_duration_ms(track.duration))
+                        .size(12)
+                        .color(if is_playing {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        })
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fixed(48.0))
+                .align_x(Alignment::End),
+            );
+
+            let row_btn = button(row_content)
+                .on_press(Message::PlayFromActiveSource(Some(track.id), false))
+                .style(move |t, s| theme::btn_track_row(t, is_playing, s))
+                .padding([0, 10])
+                .height(Length::Fixed(TRACK_ROW_HEIGHT - 2.0))
+                .width(Length::Fill);
 
             list_col = list_col.push(
                 container(
@@ -8239,7 +8314,7 @@ impl App {
                         ContextMenuTarget::Track(track.clone()),
                     )),
                 )
-                .padding([2, 0])
+                .padding([1, 0])
                 .height(Length::Fixed(TRACK_ROW_HEIGHT))
                 .width(Length::Fill),
             );
@@ -8268,15 +8343,15 @@ impl App {
         };
 
         let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
-        container(column![top_section, list_view].spacing(10).padding(iced::Padding {
-            top: 24.0 + enter_offset,
+        container(column![top_section, list_view].spacing(8).padding(iced::Padding {
+            top: 22.0 + enter_offset,
             right: m.main_pad_x,
-            bottom: 16.0,
+            bottom: 10.0,
             left: m.main_pad_x,
         }))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::panel_main)
+            .style(move |_| theme::main_hero_wash(mode))
             .into()
     }
 
@@ -8286,7 +8361,7 @@ impl App {
             return container(Space::new().width(panel_width).height(Length::Fill))
                 .width(Length::Fixed(panel_width))
                 .height(Length::Fill)
-                .style(theme::floating_island)
+                .style(theme::queue_rail_surface)
                 .into();
         }
         let m = self.layout_metrics();
@@ -8376,17 +8451,17 @@ impl App {
                         row![
                             button(
                                 row![
-                                    make_thumb(track, 44.0, 8.0),
+                                    make_thumb(track, 36.0, 3.0),
                                     container(
                                         column![
                                             text(truncate_for_width(
                                                 &track.title,
                                                 m.now_playing_text_px - 28.0,
-                                                13.0,
+                                                12.0,
                                             ))
-                                            .size(13)
+                                            .size(12)
                                             .font(FONT_SEMIBOLD)
-                                            .color(accent)
+                                            .color(p.text_primary)
                                             .wrapping(text::Wrapping::None),
                                             text(truncate_for_width(
                                                 track.artist_name(),
@@ -8639,21 +8714,21 @@ impl App {
 
                         let item_btn = button(
                             row![
-                                make_thumb(track, 40.0, 6.0),
+                                make_thumb(track, 34.0, 3.0),
                                 container(
                                     column![
                                         text(truncate_for_width(
                                             &track.title,
                                             m.queue_text_px,
-                                            13.0,
+                                            12.0,
                                         ))
-                                        .size(13)
+                                        .size(12)
                                         .font(if is_current {
                                             FONT_SEMIBOLD
                                         } else {
                                             FONT_MEDIUM
                                         })
-                                        .color(if is_current { accent } else { p.text_primary })
+                                        .color(p.text_primary)
                                         .wrapping(text::Wrapping::None),
                                         text(truncate_for_width(
                                             track.artist_name(),
@@ -8964,13 +9039,13 @@ impl App {
 
         let content = column![header, body]
             .spacing(12)
-            .padding(16)
+            .padding(14)
             .height(Length::Fill);
 
         container(content)
             .width(Length::Fixed(panel_width))
             .height(Length::Fill)
-            .style(theme::floating_island)
+            .style(theme::queue_rail_surface)
             .into()
     }
 
@@ -8997,9 +9072,9 @@ impl App {
             && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
         {
             image(handle.clone())
-                .width(52)
-                .height(52)
-                .border_radius(8.0)
+                .width(44)
+                .height(44)
+                .border_radius(3.0)
                 .content_fit(ContentFit::Cover)
                 .into()
         } else {
@@ -9008,9 +9083,9 @@ impl App {
                 .as_ref()
                 .map(|t| artwork_monogram(&t.title))
                 .unwrap_or_else(|| "SC".to_string());
-            container(text(label).size(14).font(FONT_SEMIBOLD).color(p.text_muted))
-                .width(Length::Fixed(52.0))
-                .height(Length::Fixed(52.0))
+            container(text(label).size(12).font(FONT_SEMIBOLD).color(p.text_muted))
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(44.0))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(theme::artwork_placeholder)
@@ -9090,6 +9165,10 @@ impl App {
         let shuffle_on = self.queue.shuffle_enabled();
 
         let transport = row![
+            text(format_duration_secs(pos_secs))
+                .size(11)
+                .color(p.text_muted)
+                .width(Length::Fixed(34.0)),
             icon_tooltip(
                 button(
                     canvas(TransportIcon {
@@ -9129,10 +9208,10 @@ impl App {
                             } else {
                                 IconKind::Play
                             },
-                            color: p.on_accent,
+                            color: p.play_cta_fg,
                         })
-                        .width(Length::Fixed(14.0))
-                        .height(Length::Fixed(14.0)),
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
                     )
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -9140,10 +9219,10 @@ impl App {
                     .align_y(Alignment::Center),
                 )
                 .on_press(Message::TogglePlayPause)
-                .style(theme::btn_pill_accent)
+                .style(theme::btn_play_primary)
                 .padding(0)
-                .width(Length::Fixed(38.0))
-                .height(Length::Fixed(38.0)),
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0)),
                 if playing { "Pause" } else { "Play" },
                 tooltip::Position::Top,
             ),
@@ -9162,39 +9241,27 @@ impl App {
                 "Next",
                 tooltip::Position::Top,
             ),
+            text(format_duration_secs(dur_secs))
+                .size(11)
+                .color(p.text_muted)
+                .width(Length::Fixed(34.0)),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
 
-        let wave = canvas(WaveformScrubber {
+        let top_scrubber = canvas(WaveformScrubber {
             bars: &self.current_waveform,
             progress,
             reveal: self.waveform_reveal_anim.value(),
+            edge_to_edge: true,
             on_seek: Message::SeekFraction,
         })
         .width(Length::Fill)
-        .height(Length::Fixed(18.0));
+        .height(Length::Fixed(10.0));
 
-        let center = column![
-            transport,
-            row![
-                text(format_duration_secs(pos_secs))
-                    .size(10)
-                    .color(p.text_muted)
-                    .width(Length::Fixed(34.0)),
-                wave,
-                text(format_duration_secs(dur_secs))
-                    .size(10)
-                    .color(p.text_muted)
-                    .width(Length::Fixed(34.0)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        ]
-        .spacing(6)
-        .align_x(Alignment::Center)
-        .width(Length::Fill);
+        let center = container(transport)
+            .width(Length::Fill)
+            .align_x(Alignment::Center);
 
         let mini_open = self.mini_window.is_some();
         let studio_active = self.active_nav == ActiveNav::Studio;
@@ -9317,11 +9384,17 @@ impl App {
             ));
 
         let bar = row![left, center, right.width(Length::Shrink)]
-            .spacing(22)
+            .spacing(18)
             .align_y(Alignment::Center)
-            .padding([12, 22]);
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 18.0,
+                bottom: 2.0,
+                left: 18.0,
+            });
 
-        container(bar)
+        container(column![top_scrubber, bar].width(Length::Fill).height(Length::Fill))
             .height(Length::Fixed(dock_height))
             .width(Length::Fill)
             .style(theme::floating_dock)
@@ -9471,7 +9544,6 @@ struct ResponsiveMetrics {
     dock_left_w: f32,
     vol_slider_w: f32,
     hero_cover_sz: f32,
-    shell_gap: f32,
     main_pad_x: f32,
     track_text_px: f32,
     hero_text_px: f32,

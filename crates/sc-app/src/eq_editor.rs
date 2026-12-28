@@ -236,14 +236,14 @@ impl<M> Program<M> for EqCurveEditor<M> {
             .add_stop(
                 0.0,
                 Color {
-                    a: 0.22 * alpha_mul,
+                    a: 0.14 * alpha_mul,
                     ..self.accent
                 },
             )
             .add_stop(
                 1.0,
                 Color {
-                    a: 0.02 * alpha_mul,
+                    a: 0.01 * alpha_mul,
                     ..self.accent
                 },
             );
@@ -254,7 +254,7 @@ impl<M> Program<M> for EqCurveEditor<M> {
                 a: if self.enabled { 1.0 } else { 0.38 },
                 ..self.accent
             })
-            .with_width(3.0)
+            .with_width(2.5)
             .with_line_cap(LineCap::Round)
             .with_line_join(LineJoin::Round);
         frame.stroke(&curve_path, curve_stroke);

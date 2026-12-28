@@ -44,6 +44,7 @@ pub struct WaveformScrubber<'a, M> {
     pub bars: &'a [f32],
     pub progress: f32,
     pub reveal: f32,
+    pub edge_to_edge: bool,
     pub on_seek: fn(f32) -> M,
 }
 
@@ -62,7 +63,7 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<M>> {
-        let pad_x = 6.0_f32;
+        let pad_x = if self.edge_to_edge { 0.0_f32 } else { 4.0_f32 };
         let track_w = (bounds.width - pad_x * 2.0).max(1.0);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -105,23 +106,27 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         let hovered = cursor.is_over(bounds);
         let active = state.dragging || hovered;
 
-        let pad_x = 6.0_f32;
+        let pad_x = if self.edge_to_edge { 0.0_f32 } else { 4.0_f32 };
         let track_w = (bounds.width - pad_x * 2.0).max(1.0);
-        let cy = bounds.height * 0.5;
         let reveal = self.reveal.clamp(0.0, 1.0);
-        let track_h = (if active { 5.5 } else { 4.0 }) * (0.55 + 0.45 * reveal);
-        let track_y = cy - track_h * 0.5;
-        let radius = track_h * 0.5;
+        let (track_h, track_y, radius, knob_cy) = if self.edge_to_edge {
+            let h = (if active { 4.5 } else { 2.5 }) * (0.55 + 0.45 * reveal);
+            (h, 0.0_f32, 0.0_f32, h * 0.5)
+        } else {
+            let cy = bounds.height * 0.5;
+            let h = (if active { 4.5 } else { 3.0 }) * (0.55 + 0.45 * reveal);
+            (h, cy - h * 0.5, h * 0.5, cy)
+        };
         let fill_w = track_w * self.progress.clamp(0.0, 1.0);
 
-        // Unplayed capsule rail
+        // Unplayed rail
         frame.fill(
             &Path::rounded_rectangle(
                 Point::new(pad_x, track_y),
                 Size::new(track_w, track_h),
                 radius.into(),
             ),
-            p.overlay(0.14),
+            p.overlay(if self.edge_to_edge { 0.12 } else { 0.14 }),
         );
 
         // Subtle hover preview segment ahead of playhead
@@ -142,7 +147,7 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
             }
         }
 
-        // Played accent capsule fill
+        // Played accent fill
         if fill_w > 0.5 {
             let played_color = if active {
                 Color {
@@ -166,9 +171,14 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
 
         // Circular thumb knob on hover/drag
         if active {
-            let knob_center = Point::new(pad_x + fill_w, cy);
-            frame.fill(&Path::circle(knob_center, 7.0), p.bg_base);
-            frame.fill(&Path::circle(knob_center, 5.5), p.text_primary);
+            let knob_x = if self.edge_to_edge {
+                (pad_x + fill_w).clamp(5.0, (bounds.width - 5.0).max(5.0))
+            } else {
+                pad_x + fill_w
+            };
+            let knob_center = Point::new(knob_x, knob_cy);
+            frame.fill(&Path::circle(knob_center, 5.5), p.bg_base);
+            frame.fill(&Path::circle(knob_center, 4.5), p.text_primary);
         }
 
         vec![frame.into_geometry()]

@@ -57,6 +57,8 @@ pub struct ThemePalette {
     pub text_muted: Color,
     pub accent: Color,
     pub on_accent: Color,
+    pub play_cta_bg: Color,
+    pub play_cta_fg: Color,
     pub success: Color,
     pub warning: Color,
     pub danger: Color,
@@ -79,38 +81,42 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
     match mode {
         ThemeMode::TrueShuffleDark => ThemePalette {
             is_light: false,
-            bg_base: rgb(0x090a0e),
-            bg_top_tint: rgb(0x181c2b),
-            bg_island: rgb(0x101219),
-            bg_surface: rgb(0x141720),
-            bg_elevated: rgb(0x1c202d),
-            bg_dock: rgb(0x131620),
+            bg_base: rgb(0x090909),
+            bg_top_tint: rgb(0x211915),
+            bg_island: rgb(0x111111),
+            bg_surface: rgb(0x0c0c0c),
+            bg_elevated: rgb(0x1c1c1c),
+            bg_dock: rgb(0x080808),
             border_subtle: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 },
             border_strong: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 },
-            text_primary: rgb(0xeef1f8),
-            text_muted: rgb(0x7c8499),
-            accent: rgb(0xaebaf3),
-            on_accent: rgb(0x090a0e),
+            text_primary: rgb(0xf5f5f5),
+            text_muted: rgb(0x888888),
+            accent: rgb(0xff5500),
+            on_accent: rgb(0xffffff),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x090909),
             success: rgb(0x6ee7b7),
             warning: rgb(0xfbbf24),
             danger: rgb(0xf87171),
             hover_rgb: (1.0, 1.0, 1.0),
-            likes_grad: (rgb(0x2e3b6b), rgb(0x181e36)),
+            likes_grad: (rgb(0x2c201a), rgb(0x141110)),
         },
         ThemeMode::SoundCloudOrange => ThemePalette {
             is_light: false,
-            bg_base: rgb(0x0b0908),
-            bg_top_tint: rgb(0x24120a),
-            bg_island: rgb(0x13100e),
+            bg_base: rgb(0x100c0a),
+            bg_top_tint: rgb(0x28130a),
+            bg_island: rgb(0x15110f),
             bg_surface: rgb(0x191412),
-            bg_elevated: rgb(0x231c18),
-            bg_dock: rgb(0x161210),
+            bg_elevated: rgb(0x241d19),
+            bg_dock: rgb(0x120e0c),
             border_subtle: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 },
             border_strong: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.15 },
             text_primary: rgb(0xf5f1ee),
             text_muted: rgb(0x998a82),
             accent: rgb(0xff5500),
             on_accent: rgb(0xffffff),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x100c0a),
             success: rgb(0x6ee7b7),
             warning: rgb(0xfbbf24),
             danger: rgb(0xf87171),
@@ -124,13 +130,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x181825),
             bg_surface: rgb(0x1e1e2e),
             bg_elevated: rgb(0x313244),
-            bg_dock: rgb(0x181825),
+            bg_dock: rgb(0x14141f),
             border_subtle: Color { r: 0.80, g: 0.84, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.80, g: 0.84, b: 0.96, a: 0.16 },
             text_primary: rgb(0xcdd6f4),
             text_muted: rgb(0xa6adc8),
             accent: rgb(0xcba6f7),
             on_accent: rgb(0x11111b),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x11111b),
             success: rgb(0xa6e3a1),
             warning: rgb(0xf9e2af),
             danger: rgb(0xf38ba8),
@@ -144,13 +152,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x1e2030),
             bg_surface: rgb(0x24273a),
             bg_elevated: rgb(0x363a4f),
-            bg_dock: rgb(0x1e2030),
+            bg_dock: rgb(0x1a1c2a),
             border_subtle: Color { r: 0.79, g: 0.83, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.79, g: 0.83, b: 0.96, a: 0.16 },
             text_primary: rgb(0xcad3f5),
             text_muted: rgb(0xa5adcb),
             accent: rgb(0xc6a0f6),
             on_accent: rgb(0x181926),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x181926),
             success: rgb(0xa6da95),
             warning: rgb(0xeed49f),
             danger: rgb(0xed8796),
@@ -164,7 +174,7 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0xeff1f5),
             bg_surface: rgb(0xe6e9ef),
             bg_elevated: rgb(0xf7f8fb),
-            bg_dock: rgb(0xeff1f5),
+            bg_dock: rgb(0xe6e9ef),
             border_subtle: Color {
                 r: 0x4c as f32 / 255.0,
                 g: 0x4f as f32 / 255.0,
@@ -181,6 +191,8 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             text_muted: rgb(0x55586e),
             accent: rgb(0x7c2ae8),
             on_accent: rgb(0xffffff),
+            play_cta_bg: rgb(0x18181b),
+            play_cta_fg: rgb(0xffffff),
             success: rgb(0x2d7a1e),
             warning: rgb(0x9a5d04),
             danger: rgb(0xb80e32),
@@ -194,13 +206,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x1a1b26),
             bg_surface: rgb(0x24283b),
             bg_elevated: rgb(0x2f3549),
-            bg_dock: rgb(0x1f2335),
+            bg_dock: rgb(0x14151e),
             border_subtle: Color { r: 0.75, g: 0.79, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.75, g: 0.79, b: 0.96, a: 0.16 },
             text_primary: rgb(0xc0caf5),
             text_muted: rgb(0x787c99),
             accent: rgb(0x7aa2f7),
             on_accent: rgb(0x16161e),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x16161e),
             success: rgb(0x9ece6a),
             warning: rgb(0xe0af68),
             danger: rgb(0xf7768e),
@@ -214,13 +228,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x282a36),
             bg_surface: rgb(0x313444),
             bg_elevated: rgb(0x44475a),
-            bg_dock: rgb(0x252734),
+            bg_dock: rgb(0x1e1f2b),
             border_subtle: Color { r: 0.97, g: 0.97, b: 0.95, a: 0.08 },
             border_strong: Color { r: 0.97, g: 0.97, b: 0.95, a: 0.16 },
             text_primary: rgb(0xf8f8f2),
             text_muted: rgb(0x929fc9),
             accent: rgb(0xbd93f9),
             on_accent: rgb(0x1d1e28),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x1d1e28),
             success: rgb(0x50fa7b),
             warning: rgb(0xf1fa8c),
             danger: rgb(0xff5555),
@@ -234,13 +250,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x2e3440),
             bg_surface: rgb(0x3b4252),
             bg_elevated: rgb(0x434c5e),
-            bg_dock: rgb(0x2b303b),
+            bg_dock: rgb(0x222730),
             border_subtle: Color { r: 0.93, g: 0.94, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.93, g: 0.94, b: 0.96, a: 0.16 },
             text_primary: rgb(0xeceff4),
             text_muted: rgb(0x9aa7bd),
             accent: rgb(0x88c0d0),
             on_accent: rgb(0x242933),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x242933),
             success: rgb(0xa3be8c),
             warning: rgb(0xebcb8b),
             danger: rgb(0xbf616a),
@@ -254,13 +272,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x282828),
             bg_surface: rgb(0x32302f),
             bg_elevated: rgb(0x3c3836),
-            bg_dock: rgb(0x262423),
+            bg_dock: rgb(0x1b1d1e),
             border_subtle: Color { r: 0.92, g: 0.86, b: 0.70, a: 0.09 },
             border_strong: Color { r: 0.92, g: 0.86, b: 0.70, a: 0.18 },
             text_primary: rgb(0xebdbb2),
             text_muted: rgb(0xa89984),
             accent: rgb(0xfe8019),
             on_accent: rgb(0x1d2021),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x1d2021),
             success: rgb(0xb8bb26),
             warning: rgb(0xfabd2f),
             danger: rgb(0xfb4934),
@@ -274,13 +294,15 @@ pub const fn palette(mode: ThemeMode) -> ThemePalette {
             bg_island: rgb(0x1f1d2e),
             bg_surface: rgb(0x26233a),
             bg_elevated: rgb(0x393552),
-            bg_dock: rgb(0x1f1d2e),
+            bg_dock: rgb(0x171520),
             border_subtle: Color { r: 0.88, g: 0.87, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.88, g: 0.87, b: 0.96, a: 0.16 },
             text_primary: rgb(0xe0def4),
             text_muted: rgb(0x908caa),
             accent: rgb(0xebbcba),
             on_accent: rgb(0x191724),
+            play_cta_bg: rgb(0xffffff),
+            play_cta_fg: rgb(0x191724),
             success: rgb(0x9ccfd8),
             warning: rgb(0xf6c177),
             danger: rgb(0xeb6f92),
@@ -344,17 +366,13 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
     )
 }
 
-/// Calm top-to-bottom ambient gradient shell (subtle top tint fading into base).
+/// Flush neutral Studio Matte shell window (no global gradient soup).
 pub fn obsidian_shell_window(mode: ThemeMode, is_maximized: bool) -> container::Style {
     let p = palette(mode);
-    let grad = Linear::new(Radians(std::f32::consts::PI))
-        .add_stop(0.0, p.bg_top_tint)
-        .add_stop(0.32, p.bg_base)
-        .add_stop(1.0, p.bg_base);
     container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(grad))),
+        background: Some(p.bg_base.into()),
         border: Border {
-            color: p.border_subtle,
+            color: p.border_strong,
             width: if is_maximized { 0.0 } else { 1.0 },
             radius: 0.0.into(),
         },
@@ -363,15 +381,50 @@ pub fn obsidian_shell_window(mode: ThemeMode, is_maximized: bool) -> container::
     }
 }
 
-pub fn floating_island(theme: &Theme) -> container::Style {
+pub fn titlebar_surface(theme: &Theme) -> container::Style {
+    let p = palette_of(theme);
+    container::Style {
+        background: Some(p.bg_base.into()),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn sidebar_surface(theme: &Theme) -> container::Style {
+    let p = palette_of(theme);
+    container::Style {
+        background: Some(p.bg_surface.into()),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn main_stage_surface(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
         background: Some(p.bg_island.into()),
-        border: Border {
-            color: p.border_subtle,
-            width: 1.0,
-            radius: 16.0.into(),
-        },
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn main_hero_wash(mode: ThemeMode) -> container::Style {
+    let p = palette(mode);
+    let grad = Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, p.bg_top_tint)
+        .add_stop(0.36, p.bg_island)
+        .add_stop(1.0, p.bg_island);
+    container::Style {
+        background: Some(Background::Gradient(Gradient::Linear(grad))),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn queue_rail_surface(theme: &Theme) -> container::Style {
+    let p = palette_of(theme);
+    container::Style {
+        background: Some(p.bg_surface.into()),
         text_color: Some(p.text_primary),
         ..Default::default()
     }
@@ -381,12 +434,21 @@ pub fn floating_dock(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
         background: Some(p.bg_dock.into()),
+        shadow: Shadow::default(),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn mini_window_surface(mode: ThemeMode) -> container::Style {
+    let p = palette(mode);
+    container::Style {
+        background: Some(p.bg_dock.into()),
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 18.0.into(),
+            radius: 8.0.into(),
         },
-        shadow: Shadow::default(),
         text_color: Some(p.text_primary),
         ..Default::default()
     }
@@ -403,7 +465,7 @@ pub fn likes_cover_art(mode: ThemeMode) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 12.0.into(),
+            radius: 4.0.into(),
         },
         text_color: Some(p.text_primary),
         ..Default::default()
@@ -423,6 +485,42 @@ pub fn panel_main(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Color::TRANSPARENT.into()),
         text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn btn_play_primary(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let bg = match status {
+        button::Status::Hovered => {
+            if p.is_light {
+                lighten(p.play_cta_bg, 0.14)
+            } else {
+                darken(p.play_cta_bg, 0.10)
+            }
+        }
+        button::Status::Pressed => {
+            if p.is_light {
+                lighten(p.play_cta_bg, 0.22)
+            } else {
+                darken(p.play_cta_bg, 0.18)
+            }
+        }
+        button::Status::Disabled => p.bg_elevated,
+        button::Status::Active => p.play_cta_bg,
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: if matches!(status, button::Status::Disabled) {
+            p.text_muted
+        } else {
+            p.play_cta_fg
+        },
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
         ..Default::default()
     }
 }
@@ -496,7 +594,7 @@ pub fn btn_subtle(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 5.0.into(),
         },
         ..Default::default()
     }
@@ -506,14 +604,14 @@ pub fn btn_nav(theme: &Theme, active: bool, status: button::Status) -> button::S
     let p = palette_of(theme);
     let (bg, border_color, border_w, text_color) = if active {
         match status {
-            button::Status::Hovered => (p.overlay(0.13), p.overlay(0.08), 1.0, p.text_primary),
-            button::Status::Pressed => (p.overlay(0.17), p.overlay(0.10), 1.0, p.text_primary),
-            _ => (p.overlay(0.09), Color::TRANSPARENT, 0.0, p.text_primary),
+            button::Status::Hovered => (p.overlay(0.11), Color::TRANSPARENT, 0.0, p.text_primary),
+            button::Status::Pressed => (p.overlay(0.15), Color::TRANSPARENT, 0.0, p.text_primary),
+            _ => (p.overlay(0.075), Color::TRANSPARENT, 0.0, p.text_primary),
         }
     } else {
         match status {
-            button::Status::Hovered => (p.overlay(0.08), Color::TRANSPARENT, 0.0, p.text_primary),
-            button::Status::Pressed => (p.overlay(0.12), Color::TRANSPARENT, 0.0, p.text_primary),
+            button::Status::Hovered => (p.overlay(0.055), Color::TRANSPARENT, 0.0, p.text_primary),
+            button::Status::Pressed => (p.overlay(0.095), Color::TRANSPARENT, 0.0, p.text_primary),
             _ => (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, p.text_muted),
         }
     };
@@ -523,7 +621,7 @@ pub fn btn_nav(theme: &Theme, active: bool, status: button::Status) -> button::S
         border: Border {
             color: border_color,
             width: border_w,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
         ..Default::default()
     }
@@ -533,30 +631,15 @@ pub fn btn_ghost(theme: &Theme, active: bool, status: button::Status) -> button:
     let p = palette_of(theme);
     let (bg, border_color, border_w, text_color) = if active {
         match status {
-            button::Status::Hovered => (
-                Color { a: 0.24, ..p.accent },
-                Color { a: 0.42, ..p.accent },
-                1.0,
-                p.accent,
-            ),
-            button::Status::Pressed => (
-                Color { a: 0.30, ..p.accent },
-                Color { a: 0.50, ..p.accent },
-                1.0,
-                p.accent,
-            ),
-            _ => (
-                Color { a: 0.15, ..p.accent },
-                Color { a: 0.24, ..p.accent },
-                1.0,
-                p.accent,
-            ),
+            button::Status::Hovered => (p.overlay(0.16), p.border_strong, 1.0, p.text_primary),
+            button::Status::Pressed => (p.overlay(0.20), p.border_strong, 1.0, p.text_primary),
+            _ => (p.overlay(0.11), p.border_strong, 1.0, p.text_primary),
         }
     } else {
         match status {
-            button::Status::Hovered => (p.overlay(0.10), p.overlay(0.08), 1.0, p.text_primary),
-            button::Status::Pressed => (p.overlay(0.15), p.overlay(0.14), 1.0, p.text_primary),
-            _ => (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, p.text_primary),
+            button::Status::Hovered => (p.overlay(0.07), p.border_subtle, 1.0, p.text_primary),
+            button::Status::Pressed => (p.overlay(0.11), p.border_strong, 1.0, p.text_primary),
+            _ => (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, p.text_muted),
         }
     };
     button::Style {
@@ -565,7 +648,7 @@ pub fn btn_ghost(theme: &Theme, active: bool, status: button::Status) -> button:
         border: Border {
             color: border_color,
             width: border_w,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
         ..Default::default()
     }
@@ -583,7 +666,7 @@ pub fn input_dark(theme: &Theme, status: text_input::Status) -> text_input::Styl
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
         icon: p.text_muted,
         placeholder: p.text_muted,
@@ -599,7 +682,7 @@ pub fn omnibar_container(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 20.0.into(),
+            radius: 5.0.into(),
         },
         text_color: Some(p.text_primary),
         ..Default::default()
@@ -629,7 +712,7 @@ pub fn artwork_placeholder(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
         text_color: Some(p.text_muted),
         ..Default::default()
@@ -639,14 +722,14 @@ pub fn artwork_placeholder(theme: &Theme) -> container::Style {
 pub fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
     let p = palette_of(theme);
     let (handle_r, handle_bg) = match status {
-        slider::Status::Dragged => (6.5, p.text_primary),
-        slider::Status::Hovered => (6.5, p.accent),
-        slider::Status::Active => (5.5, p.accent),
+        slider::Status::Dragged => (5.5, p.text_primary),
+        slider::Status::Hovered => (5.5, p.text_primary),
+        slider::Status::Active => (4.5, p.text_primary),
     };
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (p.accent.into(), p.bg_elevated.into()),
-            width: 3.5,
+            backgrounds: (p.text_primary.into(), p.overlay(0.16).into()),
+            width: 3.0,
             border: Border {
                 radius: 2.0.into(),
                 ..Default::default()
@@ -655,7 +738,7 @@ pub fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
         handle: slider::Handle {
             shape: slider::HandleShape::Circle { radius: handle_r },
             background: handle_bg.into(),
-            border_width: 1.5,
+            border_width: 1.0,
             border_color: p.bg_base,
         },
     }
@@ -768,7 +851,7 @@ pub fn btn_playlist_card(theme: &Theme, active: bool, status: button::Status) ->
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
         ..Default::default()
     }
@@ -807,14 +890,14 @@ pub fn btn_track_row(theme: &Theme, is_playing: bool, status: button::Status) ->
     let p = palette_of(theme);
     let bg = if is_playing {
         match status {
-            button::Status::Hovered => Color { a: 0.19, ..p.accent },
-            button::Status::Pressed => Color { a: 0.25, ..p.accent },
-            _ => Color { a: 0.12, ..p.accent },
+            button::Status::Hovered => p.overlay(0.095),
+            button::Status::Pressed => p.overlay(0.125),
+            _ => p.overlay(0.065),
         }
     } else {
         match status {
-            button::Status::Hovered => p.overlay(0.08),
-            button::Status::Pressed => p.overlay(0.13),
+            button::Status::Hovered => p.overlay(0.04),
+            button::Status::Pressed => p.overlay(0.075),
             _ => Color::TRANSPARENT,
         }
     };
@@ -824,7 +907,7 @@ pub fn btn_track_row(theme: &Theme, is_playing: bool, status: button::Status) ->
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 10.0.into(),
+            radius: 4.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -862,7 +945,7 @@ pub fn segmented_track(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 5.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -885,7 +968,7 @@ pub fn btn_segment(theme: &Theme, active: bool, status: button::Status) -> butto
             border: Border {
                 color: p.border_strong,
                 width: 1.0,
-                radius: 7.0.into(),
+                radius: 4.0.into(),
             },
             shadow: Shadow::default(),
             ..Default::default()
@@ -902,7 +985,7 @@ pub fn btn_segment(theme: &Theme, active: bool, status: button::Status) -> butto
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
-                radius: 7.0.into(),
+                radius: 4.0.into(),
             },
             shadow: Shadow::default(),
             ..Default::default()
@@ -917,7 +1000,7 @@ pub fn settings_group(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 14.0.into(),
+            radius: 6.0.into(),
         },
         text_color: Some(p.text_primary),
         shadow: Shadow::default(),
@@ -983,7 +1066,7 @@ pub fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::S
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
     }
 }
@@ -995,11 +1078,11 @@ pub fn pick_list_menu_style(theme: &Theme) -> menu::Style {
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 6.0.into(),
         },
         text_color: p.text_primary,
         selected_text_color: p.text_primary,
-        selected_background: Color { a: 0.20, ..p.accent }.into(),
+        selected_background: p.overlay(0.12).into(),
         shadow: Shadow::default(),
     }
 }
@@ -1011,7 +1094,7 @@ pub fn eq_graph_surface(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 4.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -1021,11 +1104,11 @@ pub fn eq_graph_surface(theme: &Theme) -> container::Style {
 pub fn queue_now_playing_card(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
-        background: Some(p.overlay(0.04).into()),
+        background: Some(p.overlay(0.045).into()),
         border: Border {
-            color: Color { a: 0.24, ..p.accent },
-            width: 1.0,
-            radius: 10.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 4.0.into(),
         },
         shadow: Shadow::default(),
         text_color: Some(p.text_primary),
@@ -1040,7 +1123,7 @@ pub fn queue_next_preview_card(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 4.0.into(),
         },
         shadow: Shadow::default(),
         text_color: Some(p.text_primary),
@@ -1060,7 +1143,7 @@ pub fn queue_search_input(theme: &Theme, status: text_input::Status) -> text_inp
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 4.0.into(),
         },
         icon: p.text_muted,
         placeholder: p.text_muted,
@@ -1169,7 +1252,7 @@ pub fn context_menu_surface(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 6.0.into(),
         },
         text_color: Some(p.text_primary),
         shadow: Shadow::default(),
@@ -1219,7 +1302,7 @@ pub fn toast_surface(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 6.0.into(),
         },
         text_color: Some(p.text_primary),
         shadow: Shadow::default(),
@@ -1242,5 +1325,30 @@ pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> 
         border: Border::default(),
         shadow: Shadow::default(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_of_roundtrips_all_themes() {
+        for &mode in ThemeMode::all() {
+            let expected = palette(mode);
+            let actual = palette_of(&build_theme(mode));
+            assert!(
+                color_approx_eq(expected.bg_base, actual.bg_base),
+                "bg_base mismatch for {mode:?}"
+            );
+            assert!(
+                color_approx_eq(expected.accent, actual.accent),
+                "accent mismatch for {mode:?}"
+            );
+            assert!(
+                color_approx_eq(expected.play_cta_bg, actual.play_cta_bg),
+                "play_cta_bg mismatch for {mode:?}"
+            );
+        }
     }
 }

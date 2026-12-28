@@ -7,7 +7,7 @@ use sc_model::CrossfadeCurve;
 use crate::theme::palette_of;
 
 pub const PLOT_PADDING: f32 = 18.0;
-pub const HANDLE_RADIUS: f32 = 7.0;
+pub const HANDLE_RADIUS: f32 = 4.5;
 pub const HIT_RADIUS: f32 = 14.0;
 const CURVE_SAMPLES: usize = 64;
 
@@ -183,12 +183,12 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         // Plot surface background
         frame.fill(
             &Path::rectangle(Point::ORIGIN, bounds.size()),
-            p_theme.bg_surface,
+            p_theme.bg_base,
         );
 
         // 4x4 grid lines
         let grid_stroke = Stroke::default()
-            .with_color(Color { a: 0.45, ..p_theme.border_subtle })
+            .with_color(p_theme.border_subtle)
             .with_width(1.0);
         for i in 0..=4 {
             let frac = i as f32 / 4.0;
@@ -213,10 +213,14 @@ impl<M> Program<M> for BezierEditor<'_, M> {
             size: 9.0.into(),
             ..Default::default()
         });
+        let out_color = Color {
+            a: 0.72,
+            ..p_theme.text_primary
+        };
         frame.fill_text(Text {
             content: "OUT".to_string(),
             position: Point::new(PLOT_PADDING + 4.0, PLOT_PADDING + 2.0),
-            color: p_theme.danger,
+            color: out_color,
             size: 9.0.into(),
             ..Default::default()
         });
@@ -262,11 +266,11 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         });
         frame.stroke(
             &out_path,
-            Stroke::default().with_color(p_theme.danger).with_width(2.2),
+            Stroke::default().with_color(out_color).with_width(2.0),
         );
         frame.stroke(
             &in_path,
-            Stroke::default().with_color(self.accent).with_width(2.2),
+            Stroke::default().with_color(self.accent).with_width(2.0),
         );
 
         // Draw tangent guides & draggable handles
@@ -278,7 +282,7 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         let in_p1_px = handle_to_screen(bounds.size(), 0, handles.in_p1);
         let in_p2_px = handle_to_screen(bounds.size(), 1, handles.in_p2);
         let in_guide = Stroke::default()
-            .with_color(Color { a: 0.45, ..self.accent })
+            .with_color(Color { a: 0.42, ..self.accent })
             .with_width(1.0);
         frame.stroke(&Path::line(to_pt(0.0, 0.0), in_p1_px), in_guide);
         frame.stroke(&Path::line(to_pt(1.0, 1.0), in_p2_px), in_guide);
@@ -289,25 +293,24 @@ impl<M> Program<M> for BezierEditor<'_, M> {
             let out_p1_px = handle_to_screen(bounds.size(), 2, handles.out_p1);
             let out_p2_px = handle_to_screen(bounds.size(), 3, handles.out_p2);
             let out_guide = Stroke::default()
-                .with_color(Color { a: 0.45, ..p_theme.danger })
+                .with_color(Color { a: 0.40, ..out_color })
                 .with_width(1.0);
             frame.stroke(&Path::line(to_pt(0.0, 1.0), out_p1_px), out_guide);
             frame.stroke(&Path::line(to_pt(1.0, 0.0), out_p2_px), out_guide);
-            draw_list.push((2usize, out_p1_px, p_theme.danger));
-            draw_list.push((3usize, out_p2_px, p_theme.danger));
+            draw_list.push((2usize, out_p1_px, out_color));
+            draw_list.push((3usize, out_p2_px, out_color));
         }
 
         for (idx, center, color) in draw_list {
             let active = state.dragging_handle == Some(idx) || hovered == Some(idx);
-            let r = if active { HANDLE_RADIUS + 2.0 } else { HANDLE_RADIUS };
-            frame.fill(&Path::circle(center, r), p_theme.bg_surface);
+            let r = if active { HANDLE_RADIUS + 1.5 } else { HANDLE_RADIUS };
+            frame.fill(&Path::circle(center, r), p_theme.bg_base);
             frame.stroke(
                 &Path::circle(center, r),
                 Stroke::default()
                     .with_color(if active { p_theme.text_primary } else { color })
-                    .with_width(if active { 2.5 } else { 2.0 }),
+                    .with_width(2.0),
             );
-            frame.fill(&Path::circle(center, 2.5), color);
         }
 
         vec![frame.into_geometry()]
