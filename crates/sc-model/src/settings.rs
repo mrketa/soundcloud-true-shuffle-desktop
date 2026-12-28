@@ -57,6 +57,10 @@ pub struct AppSettings {
     pub true_dj_enabled: bool,
     #[serde(default)]
     pub dj_archetype: DjArchetype,
+    #[serde(default = "default_true")]
+    pub update_check_enabled: bool,
+    #[serde(default)]
+    pub last_update_check_unix: u64,
     pub preferred_output_device: Option<String>,
     pub artwork_cache_max_mb: u64,
 }
@@ -81,6 +85,8 @@ impl Default for AppSettings {
             live_sync_enabled: true,
             true_dj_enabled: false,
             dj_archetype: DjArchetype::DeepFlow,
+            update_check_enabled: true,
+            last_update_check_unix: 0,
             preferred_output_device: None,
             artwork_cache_max_mb: 150,
         }
@@ -185,5 +191,7 @@ mod tests {
         assert_eq!(decoded.dj_archetype, DjArchetype::DeepFlow);
         assert!(decoded.custom_crossfade_presets.is_empty());
         assert!(decoded.custom_eq_presets.is_empty());
+        assert!(decoded.update_check_enabled);
+        assert_eq!(decoded.last_update_check_unix, 0);
     }
 }

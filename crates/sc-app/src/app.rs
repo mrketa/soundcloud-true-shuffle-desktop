@@ -6,7 +6,9 @@ use iced::widget::scrollable::Viewport;
 use iced::widget::{
     Space, button, canvas, column, container, image, row, scrollable, slider, text, text_input,
 };
-use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme, time, window};
+use iced::{
+    Alignment, Element, Length, Size, Subscription, Task, Theme, event, keyboard, time, window,
+};
 use sc_api::ScClient;
 use sc_audio::{AudioEngine, AudioSource};
 use sc_auth::KeyringCredentialStore;
@@ -22,9 +24,14 @@ use sc_storage::AppStorage;
 
 use crate::artwork::{ArtworkMemoryCache, thumbnail_url};
 use crate::bezier_editor::{BezierEditor, handles_for_curve};
+use crate::icons::{BrandMark, IconKind, TransportIcon};
 use crate::theme::{
     self, ACCENT_SC_ORANGE, ACCENT_TRUE_SHUFFLE, BORDER_SUBTLE, COLOR_DANGER, COLOR_SUCCESS,
     COLOR_WARNING, TEXT_MUTED, TEXT_PRIMARY,
+};
+use crate::updater::{
+    APP_VERSION, RELEASES_PAGE_URL, ReleaseInfo, UPDATE_CHECK_INTERVAL_SECS, UpdateCheckOutcome,
+    check_latest_release,
 };
 use crate::waveform::{
     WAVEFORM_BARS, WaveformScrubber, default_waveform, parse_and_downsample_waveform,
@@ -186,8 +193,18 @@ pub enum Message {
     StartSlotEdit(usize),
     SlotEditChanged(String),
     CommitSlotEdit,
+    CancelSlotEdit,
     MoveQueueItem(usize, usize),
     RemoveQueueItem(usize),
+    ExportQueuePermalinks,
+
+    // Shortcuts & Updates (Phase 6)
+    SeekRelative(f64),
+    VolumeStep(f32),
+    ToggleUpdateCheck,
+    CheckUpdatesNow,
+    UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
+    OpenExternalUrl(String),
 
     // Virtualization scroll offsets
     MainListScrolled(Viewport),
@@ -260,13 +277,61 @@ fn main_window_settings() -> window::Settings {
 fn mini_window_settings() -> window::Settings {
     let icon = window::icon::from_rgba(sc_platform::generate_tray_rgba_icon(32), 32, 32).ok();
     window::Settings {
-        size: Size::new(368.0, 122.0),
-        min_size: Some(Size::new(320.0, 112.0)),
+        size: Size::new(380.0, 128.0),
+        min_size: Some(Size::new(340.0, 118.0)),
         resizable: false,
         level: window::Level::AlwaysOnTop,
         exit_on_close_request: false,
         icon,
         ..Default::default()
+    }
+}
+
+fn handle_keyboard_event(
+    ev: iced::Event,
+    status: event::Status,
+    _window_id: window::Id,
+) -> Option<Message> {
+    if status != event::Status::Ignored {
+        return None;
+    }
+    let iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = ev else {
+        return None;
+    };
+    let ctrl = modifiers.control();
+    let alt = modifiers.alt();
+    match key {
+        keyboard::Key::Named(keyboard::key::Named::Space) if !ctrl && !alt => {
+            Some(Message::TogglePlayPause)
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowRight) if ctrl && !alt => {
+            Some(Message::NextPressed)
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowRight) if !alt => {
+            Some(Message::SeekRelative(5.0))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if ctrl && !alt => {
+            Some(Message::PrevPressed)
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if !alt => {
+            Some(Message::SeekRelative(-5.0))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowUp) if ctrl && !alt => {
+            Some(Message::VolumeStep(0.05))
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown) if ctrl && !alt => {
+            Some(Message::VolumeStep(-0.05))
+        }
+        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::CancelSlotEdit),
+        keyboard::Key::Character(ref c)
+            if ctrl && !alt && (c.eq_ignore_ascii_case("f") || c.eq_ignore_ascii_case("k")) =>
+        {
+            Some(Message::SelectNav(ActiveNav::Search))
+        }
+        keyboard::Key::Character(ref c) if !ctrl && !alt && c.eq_ignore_ascii_case("m") => {
+            Some(Message::ToggleMute)
+        }
+        _ => None,
     }
 }
 
@@ -347,6 +412,11 @@ pub struct App {
     stats_top_tracks: Vec<TopTrackStat>,
     current_auto_level: Option<AutoLevelStats>,
     last_dj_status: Option<String>,
+
+    // Phase 6 Updates
+    update_info: Option<ReleaseInfo>,
+    update_status: String,
+    update_checking: bool,
 }
 
 fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
@@ -443,6 +513,9 @@ impl App {
             stats_top_tracks: Vec::new(),
             current_auto_level: None,
             last_dj_status: None,
+            update_info: None,
+            update_status: format!("Running v{APP_VERSION}"),
+            update_checking: false,
         };
 
         let init_rt =
@@ -500,6 +573,7 @@ impl App {
         Subscription::batch([
             time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
+            event::listen_with(handle_keyboard_event),
             platform_event_subscription(),
         ])
     }
@@ -546,6 +620,12 @@ impl App {
                     Err(err) => {
                         self.status_line = format!("Audio init error: {err}");
                     }
+                }
+                if self.settings.update_check_enabled
+                    && now_unix().saturating_sub(self.settings.last_update_check_unix)
+                        >= UPDATE_CHECK_INTERVAL_SECS
+                {
+                    return self.start_update_check(false);
                 }
                 Task::none()
             }
@@ -1683,9 +1763,115 @@ impl App {
                     task.map(Message::MiniWindowOpened)
                 }
             }
+            Message::CancelSlotEdit => {
+                self.editing_slot = None;
+                self.slot_edit_value.clear();
+                Task::none()
+            }
+            Message::SeekRelative(delta_secs) => {
+                let Some(track) = &self.current_track else {
+                    return Task::none();
+                };
+                let dur_secs = track.duration as f64 / 1000.0;
+                if dur_secs <= 0.0 {
+                    return Task::none();
+                }
+                let cur_pos = self
+                    .engine
+                    .as_ref()
+                    .map(|e| self.current_position_secs(e.telemetry().active_position_secs))
+                    .unwrap_or(self.seek_base_secs);
+                let target = (cur_pos + delta_secs).clamp(0.0, dur_secs);
+                if let Some(engine) = &self.engine {
+                    let _ = engine.seek(target);
+                    self.seek_base_secs = target;
+                    self.engine_pos_at_seek = engine.telemetry().active_position_secs;
+                    self.push_platform_now_playing(true);
+                }
+                Task::none()
+            }
+            Message::VolumeStep(delta) => {
+                self.update(Message::VolumeChanged(self.settings.volume + delta))
+            }
+            Message::ExportQueuePermalinks => {
+                if self.queue.is_empty() {
+                    self.status_line = "Queue is empty — nothing to export".to_string();
+                    return Task::none();
+                }
+                let content = self.queue.export_permalink_list();
+                let base_dir = self
+                    .storage
+                    .as_ref()
+                    .and_then(|st| st.lock().ok().map(|g| g.base_dir().to_path_buf()))
+                    .unwrap_or_else(sc_storage::default_data_dir);
+                let exports_dir = base_dir.join("exports");
+                let out_path = exports_dir.join(format!("queue-{}.txt", now_unix()));
+                match std::fs::create_dir_all(&exports_dir)
+                    .and_then(|()| std::fs::write(&out_path, content))
+                {
+                    Ok(()) => {
+                        self.status_line = format!(
+                            "Exported {} tracks to {}",
+                            self.queue.len(),
+                            out_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_line = format!("Export failed: {err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleUpdateCheck => {
+                self.settings.update_check_enabled = !self.settings.update_check_enabled;
+                self.persist_settings();
+                Task::none()
+            }
+            Message::CheckUpdatesNow => self.start_update_check(true),
+            Message::UpdateCheckFinished(res) => {
+                self.update_checking = false;
+                self.settings.last_update_check_unix = now_unix();
+                self.persist_settings();
+                match res {
+                    Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                        self.update_info = None;
+                        self.update_status = format!("Up to date (v{current})");
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        self.update_status = format!("Update available: {}", info.tag_name);
+                        self.status_line = format!("New release available: {}", info.tag_name);
+                        self.update_info = Some(info);
+                    }
+                    Err(err) => {
+                        self.update_status = format!("Update check failed: {err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenExternalUrl(url) => {
+                if let Err(err) = sc_platform::open_external_url(&url) {
+                    self.status_line = format!("Could not open URL: {err}");
+                }
+                Task::none()
+            }
             Message::ShowMainFromMini => self.show_or_focus_main(),
             Message::QuitApp => self.shutdown_and_exit(),
         }
+    }
+
+    fn start_update_check(&mut self, manual: bool) -> Task<Message> {
+        if self.update_checking {
+            return Task::none();
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = "Checking GitHub Releases...".to_string();
+        }
+        let http = self.http.clone();
+        Task::perform(
+            async move { check_latest_release(&http).await },
+            Message::UpdateCheckFinished,
+        )
     }
 
     fn handle_platform_event(&mut self, ev: PlatformEvent) -> Task<Message> {
@@ -2282,14 +2468,24 @@ impl App {
             0.0
         };
 
+        let accent = theme::accent_color(self.settings.theme);
         let art: Element<'_, Message> = if let Some(track) = &self.current_track
             && let Some(raw) = track.artwork_url.as_deref()
             && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
         {
             image(handle.clone()).width(56).height(56).into()
         } else {
-            container(Space::new().width(56).height(56))
-                .style(|_| theme::card_surface(&Theme::Dark))
+            let label = self
+                .current_track
+                .as_ref()
+                .map(|t| artwork_monogram(&t.title))
+                .unwrap_or_else(|| "SC".to_string());
+            container(text(label).size(16).color(TEXT_MUTED))
+                .width(Length::Fixed(56.0))
+                .height(Length::Fixed(56.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(theme::artwork_placeholder)
                 .into()
         };
 
@@ -2302,46 +2498,83 @@ impl App {
         .height(Length::Fixed(18.0));
 
         let controls = row![
-            button(text("Prev").size(10))
-                .on_press(Message::PrevPressed)
-                .style(theme::btn_subtle)
-                .padding([4, 7]),
-            button(text(if playing { "Pause" } else { "Play" }).size(10))
-                .on_press(Message::TogglePlayPause)
-                .style(theme::btn_accent)
-                .padding([4, 10]),
-            button(text("Next").size(10))
-                .on_press(Message::NextPressed)
-                .style(theme::btn_subtle)
-                .padding([4, 7]),
+            button(
+                canvas(TransportIcon {
+                    kind: IconKind::Prev,
+                    color: TEXT_PRIMARY,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::PrevPressed)
+            .style(theme::btn_subtle)
+            .padding([5, 8]),
+            button(
+                canvas(TransportIcon {
+                    kind: if playing {
+                        IconKind::Pause
+                    } else {
+                        IconKind::Play
+                    },
+                    color: theme::BG_BASE,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::TogglePlayPause)
+            .style(theme::btn_accent)
+            .padding([5, 12]),
+            button(
+                canvas(TransportIcon {
+                    kind: IconKind::Next,
+                    color: TEXT_PRIMARY,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::NextPressed)
+            .style(theme::btn_subtle)
+            .padding([5, 8]),
             Space::new().width(Length::Fill),
+            container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                background: Some(
+                    (if self.standby_track_id.is_some() {
+                        COLOR_SUCCESS
+                    } else {
+                        accent
+                    })
+                    .into(),
+                ),
+                border: iced::Border {
+                    radius: 3.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             button(text("Full").size(10))
                 .on_press(Message::ShowMainFromMini)
                 .style(theme::btn_subtle)
-                .padding([4, 7]),
+                .padding([4, 8]),
         ]
-        .spacing(5)
+        .spacing(6)
         .align_y(Alignment::Center);
+
+        let mini_title = self
+            .current_track
+            .as_ref()
+            .map(|t| truncate_chars(&t.title, 28))
+            .unwrap_or_else(|| "Nothing playing".to_string());
+        let mini_artist = self
+            .current_track
+            .as_ref()
+            .map(|t| truncate_chars(t.artist_name(), 26))
+            .unwrap_or_else(|| "True Shuffle".to_string());
 
         let body = row![
             art,
             column![
-                text(
-                    self.current_track
-                        .as_ref()
-                        .map(|t| t.title.as_str())
-                        .unwrap_or("Nothing playing")
-                )
-                .size(12)
-                .color(TEXT_PRIMARY),
-                text(
-                    self.current_track
-                        .as_ref()
-                        .map(Track::artist_name)
-                        .unwrap_or("True Shuffle")
-                )
-                .size(10)
-                .color(TEXT_MUTED),
+                text(mini_title).size(12).color(TEXT_PRIMARY),
+                text(mini_artist).size(10).color(TEXT_MUTED),
                 wave,
                 controls,
             ]
@@ -2516,11 +2749,82 @@ impl App {
             .width(Length::Fill)
             .style(theme::card_surface),
             container(dev_col).padding(12).width(Length::Fill).style(theme::card_surface),
+            {
+                let storage_mode = if sc_storage::is_portable_mode() {
+                    "Portable (.\\data)"
+                } else {
+                    "AppData (%LOCALAPPDATA%)"
+                };
+                let upd_on = self.settings.update_check_enabled;
+                let mut about_col = column![
+                    row![
+                        column![
+                            text("About & Updates").size(13).color(TEXT_PRIMARY),
+                            text(format!("Version v{APP_VERSION} · Storage: {storage_mode}"))
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(if upd_on { "Auto: ON" } else { "Auto: OFF" }).size(10))
+                            .on_press(Message::ToggleUpdateCheck)
+                            .style(move |t, s| {
+                                if upd_on {
+                                    theme::btn_accent(t, s)
+                                } else {
+                                    theme::btn_subtle(t, s)
+                                }
+                            })
+                            .padding([5, 10]),
+                        button(
+                            text(if self.update_checking {
+                                "Checking..."
+                            } else {
+                                "Check Now"
+                            })
+                            .size(10),
+                        )
+                        .on_press(Message::CheckUpdatesNow)
+                        .style(theme::btn_subtle)
+                        .padding([5, 10]),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(&self.update_status).size(11).color(TEXT_MUTED),
+                ]
+                .spacing(6);
+
+                if let Some(info) = &self.update_info {
+                    if !info.body_preview.is_empty() {
+                        about_col = about_col.push(
+                            text(&info.body_preview).size(11).color(TEXT_PRIMARY),
+                        );
+                    }
+                    about_col = about_col.push(
+                        button(text(format!("Open Release Page ({})", info.tag_name)).size(11))
+                            .on_press(Message::OpenExternalUrl(info.html_url.clone()))
+                            .style(theme::btn_accent)
+                            .padding([5, 12]),
+                    );
+                } else {
+                    about_col = about_col.push(
+                        button(text("Open Releases on GitHub").size(10))
+                            .on_press(Message::OpenExternalUrl(RELEASES_PAGE_URL.to_string()))
+                            .style(theme::btn_subtle)
+                            .padding([4, 10]),
+                    );
+                }
+
+                container(about_col)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(theme::card_surface)
+            },
         ]
         .spacing(10)
         .padding(16);
 
-        container(scrollable(content).height(Length::Fill))
+        container(scrollable(content).height(Length::Fill).style(theme::scrollable_style))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::panel_main)
@@ -2530,14 +2834,9 @@ impl App {
     fn view_sidebar(&self) -> Element<'_, Message> {
         let accent = theme::accent_color(self.settings.theme);
         let brand = row![
-            container(Space::new().width(8).height(8)).style(move |_| container::Style {
-                background: Some(accent.into()),
-                border: iced::Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
+            canvas(BrandMark { accent })
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0)),
             text("True Shuffle").size(15).color(TEXT_PRIMARY),
         ]
         .spacing(8)
@@ -2575,11 +2874,11 @@ impl App {
         for pl in &self.playlists {
             let pid = pl.id;
             let active = self.active_nav == ActiveNav::Playlist(pid);
-            let mut label_row = row![text(&pl.title).size(12).color(if active {
-                accent
-            } else {
-                TEXT_PRIMARY
-            })]
+            let mut label_row = row![
+                text(truncate_chars(&pl.title, 22))
+                    .size(12)
+                    .color(if active { accent } else { TEXT_PRIMARY })
+            ]
             .spacing(6)
             .align_y(Alignment::Center);
             if pl.is_private() {
@@ -2631,7 +2930,9 @@ impl App {
             ]
             .spacing(3),
             text("PLAYLISTS").size(10).color(TEXT_MUTED),
-            scrollable(pl_col).height(Length::Fill),
+            scrollable(pl_col)
+                .height(Length::Fill)
+                .style(theme::scrollable_style),
             button(
                 row![
                     container(Space::new().width(8).height(8)).style(move |_| container::Style {
@@ -2651,7 +2952,22 @@ impl App {
             .style(theme::btn_subtle)
             .width(Length::Fill)
             .padding([6, 8]),
-            text(&self.status_line).size(10).color(TEXT_MUTED),
+            {
+                let footer: Element<'_, Message> = if let Some(info) = &self.update_info {
+                    button(text(format!("Update {}", info.tag_name)).size(10))
+                        .on_press(Message::OpenExternalUrl(info.html_url.clone()))
+                        .style(theme::btn_accent)
+                        .width(Length::Fill)
+                        .padding([5, 8])
+                        .into()
+                } else {
+                    Space::new().height(0).into()
+                };
+                footer
+            },
+            text(truncate_chars(&self.status_line, 48))
+                .size(10)
+                .color(TEXT_MUTED),
         ]
         .spacing(12)
         .padding(12)
@@ -2742,14 +3058,17 @@ impl App {
                         Message::CrossfadeDurationChanged,
                     )
                     .step(0.5_f32)
+                    .style(theme::slider_style)
                     .width(Length::Fill),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
                 bezier_plot,
-                scrollable(xfade_builtins).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                )),
+                scrollable(xfade_builtins)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default()
+                    ))
+                    .style(theme::scrollable_style),
                 row![
                     text_input("Custom curve name...", &self.xfade_preset_name)
                         .on_input(Message::CrossfadePresetNameChanged)
@@ -2768,9 +3087,11 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                scrollable(xfade_customs).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                )),
+                scrollable(xfade_customs)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default()
+                    ))
+                    .style(theme::scrollable_style),
             ]
             .spacing(10),
         )
@@ -2821,6 +3142,7 @@ impl App {
                         Message::EqBandChanged(idx, v)
                     })
                     .step(0.5_f32)
+                    .style(theme::slider_style)
                     .width(Length::Fill),
                     text(format!("{val:+.1} dB"))
                         .size(11)
@@ -2853,9 +3175,11 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                scrollable(eq_builtins).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                )),
+                scrollable(eq_builtins)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default()
+                    ))
+                    .style(theme::scrollable_style),
                 eq_sliders,
                 row![
                     text_input("Custom EQ preset name...", &self.eq_preset_name)
@@ -2875,9 +3199,11 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                scrollable(eq_customs).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                )),
+                scrollable(eq_customs)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::default()
+                    ))
+                    .style(theme::scrollable_style),
             ]
             .spacing(10),
         )
@@ -3033,7 +3359,7 @@ impl App {
         .spacing(12)
         .padding(16);
 
-        container(scrollable(content).height(Length::Fill))
+        container(scrollable(content).height(Length::Fill).style(theme::scrollable_style))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::panel_main)
@@ -3144,7 +3470,7 @@ impl App {
         .spacing(12)
         .padding(16);
 
-        container(scrollable(content).height(Length::Fill))
+        container(scrollable(content).height(Length::Fill).style(theme::scrollable_style))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::panel_main)
@@ -3258,6 +3584,7 @@ impl App {
         );
         let playing_id = self.current_track.as_ref().map(|t| t.id);
 
+        let accent = theme::accent_color(self.settings.theme);
         let mut list_col = column![Space::new().height(win.top_spacer)].spacing(0);
         for (idx, track) in tracks[win.start..win.end].iter().enumerate() {
             let abs_idx = win.start + idx;
@@ -3267,8 +3594,12 @@ impl App {
             {
                 image(handle.clone()).width(38).height(38).into()
             } else {
-                container(Space::new().width(38).height(38))
-                    .style(|_| theme::card_surface(&Theme::Dark))
+                container(text(artwork_monogram(&track.title)).size(12).color(TEXT_MUTED))
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::artwork_placeholder)
                     .into()
             };
 
@@ -3290,24 +3621,29 @@ impl App {
                 );
             }
 
+            let active_bar: Element<'_, Message> = if is_playing {
+                container(Space::new().width(3).height(34))
+                    .style(move |_| theme::active_bar_style(accent))
+                    .into()
+            } else {
+                Space::new().width(3).height(34).into()
+            };
+
             let row_content = row![
-                text(if is_playing {
-                    "▶".to_string()
-                } else {
-                    format!("{}", abs_idx + 1)
-                })
-                .size(12)
-                .color(if is_playing {
-                    theme::accent_color(self.settings.theme)
-                } else {
-                    TEXT_MUTED
-                })
-                .width(Length::Fixed(32.0)),
+                active_bar,
+                text(format!("{}", abs_idx + 1))
+                    .size(12)
+                    .color(if is_playing { accent } else { TEXT_MUTED })
+                    .width(Length::Fixed(28.0)),
                 thumb,
                 button(
                     column![
-                        text(&track.title).size(13).color(TEXT_PRIMARY),
-                        text(track.artist_name()).size(11).color(TEXT_MUTED),
+                        text(truncate_chars(&track.title, 58))
+                            .size(13)
+                            .color(if is_playing { accent } else { TEXT_PRIMARY }),
+                        text(truncate_chars(track.artist_name(), 42))
+                            .size(11)
+                            .color(TEXT_MUTED),
                     ]
                     .spacing(1),
                 )
@@ -3332,7 +3668,7 @@ impl App {
                     .style(theme::btn_subtle)
                     .padding([4, 7]),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center)
             .padding([6, 10]);
 
@@ -3360,6 +3696,7 @@ impl App {
         } else {
             scrollable(list_col)
                 .height(Length::Fill)
+                .style(theme::scrollable_style)
                 .on_scroll(Message::MainListScrolled)
                 .into()
         };
@@ -3454,13 +3791,26 @@ impl App {
 
                     let up_target = q_idx.saturating_sub(1);
                     let down_target = (q_idx + 1).min(self.queue.len().saturating_sub(1));
+                    let accent = theme::accent_color(self.settings.theme);
+                    let q_bar: Element<'_, Message> = if is_current {
+                        container(Space::new().width(3).height(28))
+                            .style(move |_| theme::active_bar_style(accent))
+                            .into()
+                    } else {
+                        Space::new().width(3).height(28).into()
+                    };
 
                     let item_row = row![
+                        q_bar,
                         slot_widget,
                         button(
                             column![
-                                text(&track.title).size(11).color(TEXT_PRIMARY),
-                                text(track.artist_name()).size(10).color(TEXT_MUTED),
+                                text(truncate_chars(&track.title, 28))
+                                    .size(11)
+                                    .color(if is_current { accent } else { TEXT_PRIMARY }),
+                                text(truncate_chars(track.artist_name(), 24))
+                                    .size(10)
+                                    .color(TEXT_MUTED),
                             ]
                             .spacing(1),
                         )
@@ -3481,7 +3831,7 @@ impl App {
                             .style(theme::btn_subtle)
                             .padding([2, 5]),
                     ]
-                    .spacing(4)
+                    .spacing(3)
                     .align_y(Alignment::Center)
                     .padding([4, 6]);
 
@@ -3495,6 +3845,7 @@ impl App {
                 col = col.push(Space::new().height(win.bottom_spacer));
                 scrollable(col)
                     .height(Length::Fill)
+                    .style(theme::scrollable_style)
                     .on_scroll(Message::QueueListScrolled)
                     .into()
             }
@@ -3505,8 +3856,12 @@ impl App {
                         col = col.push(
                             container(
                                 column![
-                                    text(&track.title).size(11).color(TEXT_PRIMARY),
-                                    text(track.artist_name()).size(10).color(TEXT_MUTED),
+                                    text(truncate_chars(&track.title, 30))
+                                        .size(11)
+                                        .color(TEXT_PRIMARY),
+                                    text(truncate_chars(track.artist_name(), 26))
+                                        .size(10)
+                                        .color(TEXT_MUTED),
                                 ]
                                 .spacing(1),
                             )
@@ -3516,7 +3871,10 @@ impl App {
                         );
                     }
                 }
-                scrollable(col).height(Length::Fill).into()
+                scrollable(col)
+                    .height(Length::Fill)
+                    .style(theme::scrollable_style)
+                    .into()
             }
         };
 
@@ -3529,14 +3887,21 @@ impl App {
                 .style(theme::input_dark)
                 .padding([6, 8]),
             list_body,
-            button(text("Save / Open on SoundCloud").size(11))
-                .on_press(Message::OpenActionWindow(
-                    "https://soundcloud.com/you/sets".to_string(),
-                    "SoundCloud True Shuffle — Playlists".to_string(),
-                ))
-                .style(theme::btn_subtle)
-                .width(Length::Fill)
-                .padding([6, 8]),
+            row![
+                button(text("Save on SC").size(11))
+                    .on_press(Message::OpenActionWindow(
+                        "https://soundcloud.com/you/sets".to_string(),
+                        "SoundCloud True Shuffle — Playlists".to_string(),
+                    ))
+                    .style(theme::btn_subtle)
+                    .width(Length::Fill)
+                    .padding([6, 8]),
+                button(text("Export").size(11))
+                    .on_press(Message::ExportQueuePermalinks)
+                    .style(theme::btn_subtle)
+                    .padding([6, 10]),
+            ]
+            .spacing(6),
         ]
         .spacing(8)
         .padding(12)
@@ -3566,49 +3931,63 @@ impl App {
             0.0
         };
 
+        let accent = theme::accent_color(self.settings.theme);
         let now_art: Element<'_, Message> = if let Some(track) = &self.current_track
             && let Some(raw) = track.artwork_url.as_deref()
             && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
         {
             image(handle.clone()).width(56).height(56).into()
         } else {
-            container(Space::new().width(56).height(56))
-                .style(|_| theme::card_surface(&Theme::Dark))
+            let label = self
+                .current_track
+                .as_ref()
+                .map(|t| artwork_monogram(&t.title))
+                .unwrap_or_else(|| "SC".to_string());
+            container(text(label).size(16).color(TEXT_MUTED))
+                .width(Length::Fixed(56.0))
+                .height(Length::Fixed(56.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(theme::artwork_placeholder)
                 .into()
         };
+
+        let bar_title = self
+            .current_track
+            .as_ref()
+            .map(|t| truncate_chars(&t.title, 26))
+            .unwrap_or_else(|| "Nothing playing".to_string());
+        let bar_artist = self
+            .current_track
+            .as_ref()
+            .map(|t| truncate_chars(t.artist_name(), 24))
+            .unwrap_or_else(|| "Select a track or playlist".to_string());
 
         let left = row![
             now_art,
             column![
-                text(
-                    self.current_track
-                        .as_ref()
-                        .map(|t| t.title.as_str())
-                        .unwrap_or("Nothing playing")
-                )
-                .size(13)
-                .color(TEXT_PRIMARY),
-                text(
-                    self.current_track
-                        .as_ref()
-                        .map(Track::artist_name)
-                        .unwrap_or("Select a track or playlist")
-                )
-                .size(11)
-                .color(TEXT_MUTED),
+                text(bar_title).size(13).color(TEXT_PRIMARY),
+                text(bar_artist).size(11).color(TEXT_MUTED),
             ]
             .spacing(2)
             .width(Length::Fixed(180.0)),
-            button(text("♡").size(13))
-                .on_press(Message::OpenActionWindow(
-                    self.current_track
-                        .as_ref()
-                        .map(safe_track_url)
-                        .unwrap_or_else(|| "https://soundcloud.com".to_string()),
-                    "SoundCloud True Shuffle — Like Track".to_string(),
-                ))
-                .style(theme::btn_subtle)
-                .padding([6, 8]),
+            button(
+                canvas(TransportIcon {
+                    kind: IconKind::Heart,
+                    color: TEXT_PRIMARY,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::OpenActionWindow(
+                self.current_track
+                    .as_ref()
+                    .map(safe_track_url)
+                    .unwrap_or_else(|| "https://soundcloud.com".to_string()),
+                "SoundCloud True Shuffle — Like Track".to_string(),
+            ))
+            .style(theme::btn_subtle)
+            .padding([7, 9]),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -3621,24 +4000,80 @@ impl App {
         };
         let shuffle_on = self.queue.shuffle_enabled();
         let xfade_on = self.settings.crossfade_enabled;
+        let standby_ready = self.standby_track_id.is_some();
+
+        let standby_pill: Element<'_, Message> = if standby_ready {
+            container(
+                row![
+                    container(Space::new().width(6).height(6)).style(|_| container::Style {
+                        background: Some(COLOR_SUCCESS.into()),
+                        border: iced::Border {
+                            radius: 3.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    text("Ready").size(9).color(COLOR_SUCCESS),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 6])
+            .style(|_| theme::badge_style(COLOR_SUCCESS))
+            .into()
+        } else {
+            Space::new().width(0).into()
+        };
 
         let transport = row![
-            button(text("Shuffle").size(10))
-                .on_press(Message::ToggleShuffle)
-                .style(move |t, s| theme::btn_ghost(t, shuffle_on, s))
-                .padding([4, 8]),
-            button(text("Prev").size(11))
-                .on_press(Message::PrevPressed)
-                .style(theme::btn_subtle)
-                .padding([6, 10]),
-            button(text(if playing { "Pause" } else { "Play" }).size(12))
-                .on_press(Message::TogglePlayPause)
-                .style(theme::btn_accent)
-                .padding([7, 16]),
-            button(text("Next").size(11))
-                .on_press(Message::NextPressed)
-                .style(theme::btn_subtle)
-                .padding([6, 10]),
+            button(
+                canvas(TransportIcon {
+                    kind: IconKind::Shuffle,
+                    color: if shuffle_on { accent } else { TEXT_MUTED },
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::ToggleShuffle)
+            .style(move |t, s| theme::btn_ghost(t, shuffle_on, s))
+            .padding([6, 8]),
+            button(
+                canvas(TransportIcon {
+                    kind: IconKind::Prev,
+                    color: TEXT_PRIMARY,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::PrevPressed)
+            .style(theme::btn_subtle)
+            .padding([6, 10]),
+            button(
+                canvas(TransportIcon {
+                    kind: if playing {
+                        IconKind::Pause
+                    } else {
+                        IconKind::Play
+                    },
+                    color: theme::BG_BASE,
+                })
+                .width(Length::Fixed(16.0))
+                .height(Length::Fixed(16.0)),
+            )
+            .on_press(Message::TogglePlayPause)
+            .style(theme::btn_accent)
+            .padding([7, 16]),
+            button(
+                canvas(TransportIcon {
+                    kind: IconKind::Next,
+                    color: TEXT_PRIMARY,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0)),
+            )
+            .on_press(Message::NextPressed)
+            .style(theme::btn_subtle)
+            .padding([6, 10]),
             button(text(if xfade_on { "Xfade ON" } else { "Xfade OFF" }).size(10))
                 .on_press(Message::ToggleCrossfade)
                 .style(move |t, s| theme::btn_ghost(t, xfade_on, s))
@@ -3647,6 +4082,7 @@ impl App {
                 .on_press(Message::CycleCrossfadeCurve)
                 .style(theme::btn_subtle)
                 .padding([4, 8]),
+            standby_pill,
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -3716,6 +4152,7 @@ impl App {
             .push(
                 slider(0.0..=1.0, self.settings.volume, Message::VolumeChanged)
                     .step(0.01_f32)
+                    .style(theme::slider_style)
                     .width(Length::Fixed(80.0)),
             )
             .push(
@@ -3906,6 +4343,26 @@ fn format_duration_secs(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn artwork_monogram(s: &str) -> String {
+    s.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "SC".to_string())
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3916,6 +4373,16 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncates_utf8_strings_safely() {
+        assert_eq!(truncate_chars("Hello", 10), "Hello");
+        assert_eq!(truncate_chars("Hello", 5), "Hello");
+        assert_eq!(truncate_chars("Hello World", 6), "Hello…");
+        assert_eq!(truncate_chars("Übermäßige Lautstärke", 6), "Überm…");
+        assert_eq!(truncate_chars("テスト曲名", 4), "テスト…");
+        assert_eq!(truncate_chars("abc", 0), "");
+    }
 
     #[test]
     fn virtualized_window_caps_rows_for_10000_tracks() {

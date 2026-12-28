@@ -44,3 +44,18 @@ pub fn set_autostart(_enabled: bool) -> Result<(), PlatformError> {
 pub fn is_autostart_enabled() -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn open_external_url(raw: &str) -> Result<(), PlatformError> {
+    let clean = crate::validate_external_https_url(raw)?;
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(cmd)
+        .arg(&clean)
+        .spawn()
+        .map_err(|e| PlatformError::Os(format!("failed to open browser URL: {e}")))?;
+    Ok(())
+}

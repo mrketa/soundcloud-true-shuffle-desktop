@@ -124,6 +124,11 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
         if let Some(t) = title {
             cmd.arg("--window-title").arg(t);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
 
         let mut child = cmd
             .spawn()

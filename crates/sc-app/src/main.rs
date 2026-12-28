@@ -1,7 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod artwork;
 mod bezier_editor;
+mod icons;
 mod theme;
+mod updater;
 mod waveform;
 
 use std::sync::{Mutex, OnceLock};

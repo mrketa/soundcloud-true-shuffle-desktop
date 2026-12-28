@@ -110,6 +110,15 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         let max_down = bounds.height * 0.24;
         let progress_x = bounds.width * self.progress.clamp(0.0, 1.0);
 
+        // Subtle center baseline hairline for visual crispness
+        frame.fill(
+            &Path::rectangle(
+                Point::new(0.0, mid_y),
+                Size::new(bounds.width, 1.0),
+            ),
+            Color { a: 0.35, ..BORDER_SUBTLE },
+        );
+
         for (i, &amp) in bars.iter().enumerate() {
             let x = i as f32 * step;
             let played = x <= progress_x;

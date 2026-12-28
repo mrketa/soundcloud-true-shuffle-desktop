@@ -570,6 +570,19 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+pub fn open_external_url(raw: &str) -> Result<(), PlatformError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let clean = crate::validate_external_https_url(raw)?;
+    Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &clean])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .map_err(|e| PlatformError::Os(format!("failed to open browser URL: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
