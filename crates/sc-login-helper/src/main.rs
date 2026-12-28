@@ -553,10 +553,31 @@ fn store_keyring_secret(key: &str, value: &str) -> Result<()> {
     })
 }
 
+fn is_soundcloud_cookie_domain(domain: &str) -> bool {
+    let norm = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    norm == "soundcloud.com" || norm.ends_with(".soundcloud.com")
+}
+
 fn collect_soundcloud_cookies(wv: &WebView) -> (BTreeMap<String, String>, String, String) {
     let mut cookie_map = BTreeMap::new();
     let mut latest_oauth = String::new();
     let mut datadome_cookie = String::new();
+
+    let mut ingest = |c: Cookie<'static>| {
+        let name = c.name().to_string();
+        let value = c.value().to_string();
+        if name == "oauth_token" {
+            let cleaned = clean_cookie_value(&value);
+            if !cleaned.is_empty() {
+                latest_oauth = cleaned;
+            }
+        } else if name == "datadome" && !value.trim().is_empty() {
+            datadome_cookie = value.trim().to_string();
+        }
+        if !value.is_empty() {
+            cookie_map.insert(name, value);
+        }
+    };
 
     for target in ["https://soundcloud.com", "https://api-v2.soundcloud.com"] {
         if Url::parse(target).is_err() {
@@ -564,19 +585,16 @@ fn collect_soundcloud_cookies(wv: &WebView) -> (BTreeMap<String, String>, String
         }
         if let Ok(cookies) = wv.cookies_for_url(target) {
             for c in cookies {
-                let name = c.name().to_string();
-                let value = c.value().to_string();
-                if name == "oauth_token" {
-                    let cleaned = clean_cookie_value(&value);
-                    if !cleaned.is_empty() {
-                        latest_oauth = cleaned;
-                    }
-                } else if name == "datadome" && !value.trim().is_empty() {
-                    datadome_cookie = value.trim().to_string();
-                }
-                if !value.is_empty() {
-                    cookie_map.insert(name, value);
-                }
+                ingest(c);
+            }
+        }
+    }
+
+    // wry's macOS WKWebView `cookies_for_url` uses strict domain equality, missing `.soundcloud.com`.
+    if let Ok(all_cookies) = wv.cookies() {
+        for c in all_cookies {
+            if c.domain().is_some_and(is_soundcloud_cookie_domain) {
+                ingest(c);
             }
         }
     }
@@ -1750,6 +1768,9 @@ fn run_drm_player(args: Args) -> Result<()> {
             }
         });
 
+    #[cfg(target_os = "macos")]
+    let builder = builder.with_incognito(true);
+
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
@@ -2096,6 +2117,9 @@ fn main() -> Result<()> {
                 }
             }
         });
+    #[cfg(target_os = "macos")]
+    let webview_builder = webview_builder.with_incognito(true);
+
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let webview = webview_builder
         .build(&window)
@@ -2259,4 +2283,22 @@ fn main() -> Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_soundcloud_cookie_domain;
+
+    #[test]
+    fn matches_soundcloud_cookie_domains() {
+        assert!(is_soundcloud_cookie_domain(".soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("api-v2.soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain(".api-v2.soundcloud.com"));
+        assert!(is_soundcloud_cookie_domain("  .SoundCloud.COM "));
+
+        assert!(!is_soundcloud_cookie_domain("evilsoundcloud.com"));
+        assert!(!is_soundcloud_cookie_domain("soundcloud.com.evil.test"));
+        assert!(!is_soundcloud_cookie_domain(""));
+    }
 }

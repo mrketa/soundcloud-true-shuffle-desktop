@@ -127,7 +127,7 @@ jobs:
           rm -rf dist
 
   macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -140,5 +140,7 @@ jobs:
         run: |
           bash packaging/build-macos.sh --skip-build
           test -d "dist/SoundCloud True Shuffle Desktop.app"
-          test -s dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-macos-arm64.dmg
+          dmg=$(ls dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-macos-*.dmg | head -n 1)
+          test -s "$dmg"
+          echo "macOS DMG verified: $dmg ($(wc -c < "$dmg" | tr -d ' ') bytes)"
           rm -rf dist
