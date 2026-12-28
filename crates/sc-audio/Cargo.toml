@@ -1,0 +1,20 @@
+[package]
+name = "sc-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+cpal.workspace = true
+hex.workspace = true
+m3u8-rs.workspace = true
+reqwest.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+sc-model.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

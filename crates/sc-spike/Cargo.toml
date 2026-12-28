@@ -20,6 +20,7 @@ reqwest.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 sc-api.workspace = true
+sc-audio.workspace = true
 sc-auth.workspace = true
 sc-model.workspace = true
 sc-storage.workspace = true

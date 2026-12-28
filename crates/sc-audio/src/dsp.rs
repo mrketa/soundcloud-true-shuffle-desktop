@@ -1,0 +1,428 @@
+use sc_model::{AutoLevelStats, CrossfadeCurve, EqSettings};
+
+pub const SOFT_CLIP_KNEE: f32 = 0.95;
+pub const DEFAULT_TARGET_LUFS: f32 = -14.0;
+pub const AUTO_LEVEL_MIN_DB: f32 = -12.0;
+pub const AUTO_LEVEL_MAX_DB: f32 = 9.0;
+pub const AUTO_LEVEL_HEADROOM_DB: f32 = -0.5;
+pub const EQ_BAND_FREQS_HZ: [f32; 5] = [80.0, 250.0, 1000.0, 4000.0, 12000.0];
+pub const EQ_MIN_DB: f32 = -12.0;
+pub const EQ_MAX_DB: f32 = 12.0;
+
+#[inline]
+pub fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+#[inline]
+pub fn linear_to_db(lin: f32) -> f32 {
+    if lin <= 1e-6 {
+        -120.0
+    } else {
+        20.0 * lin.log10()
+    }
+}
+
+/// Evaluate outgoing and incoming gains for normalized crossfade progress `t` in `[0.0, 1.0]`.
+/// Allocation-free and monotonic at boundaries (`t <= 0 => (1, 0)`, `t >= 1 => (0, 1)`).
+pub fn evaluate_crossfade_gains(curve: &CrossfadeCurve, t: f32) -> (f32, f32) {
+    if !t.is_finite() || t <= 0.0 {
+        return (1.0, 0.0);
+    }
+    if t >= 1.0 {
+        return (0.0, 1.0);
+    }
+    match *curve {
+        CrossfadeCurve::Smooth => {
+            let angle = t * std::f32::consts::FRAC_PI_2;
+            (angle.cos(), angle.sin())
+        }
+        CrossfadeCurve::Clean => {
+            let s = t * t * (3.0 - 2.0 * t);
+            (1.0 - s, s)
+        }
+        CrossfadeCurve::Dj => {
+            let out_angle = t.powf(1.5) * std::f32::consts::FRAC_PI_2;
+            let in_angle = t.powf(0.75) * std::f32::consts::FRAC_PI_2;
+            (out_angle.cos(), in_angle.sin())
+        }
+        CrossfadeCurve::CustomBezier {
+            linked,
+            out_p1,
+            out_p2,
+            in_p1,
+            in_p2,
+        } => {
+            let y_in = eval_cubic_bezier_y(t, in_p1, in_p2);
+            let y_out = if linked {
+                1.0 - y_in
+            } else {
+                1.0 - eval_cubic_bezier_y(t, out_p1, out_p2)
+            };
+            (y_out.clamp(0.0, 1.0), y_in.clamp(0.0, 1.0))
+        }
+    }
+}
+
+/// Solve cubic Bézier `(0,0) -> p1 -> p2 -> (1,1)` for `x(u) = t`, returning `y(u)`.
+fn eval_cubic_bezier_y(t: f32, p1: (f32, f32), p2: (f32, f32)) -> f32 {
+    let x1 = p1.0.clamp(0.0, 1.0);
+    let y1 = p1.1.clamp(0.0, 1.0);
+    let x2 = p2.0.clamp(0.0, 1.0);
+    let y2 = p2.1.clamp(0.0, 1.0);
+
+    let bez = |u: f32, c1: f32, c2: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * c1 + 3.0 * inv * u * u * c2 + u * u * u
+    };
+    let bez_deriv = |u: f32, c1: f32, c2: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * c1 + 6.0 * inv * u * (c2 - c1) + 3.0 * u * u * (1.0 - c2)
+    };
+
+    let mut u = t;
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..8 {
+        let x = bez(u, x1, x2);
+        let err = x - t;
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = bez_deriv(u, x1, x2);
+        if dx.abs() > 1e-5 {
+            let next = u - err / dx;
+            if next > lo && next < hi {
+                u = next;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
+    }
+    bez(u, y1, y2).clamp(0.0, 1.0)
+}
+
+/// Smooth soft-clipper: linear below 0.95, tanh saturation approaching +-1.0.
+#[inline]
+pub fn soft_clip(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= SOFT_CLIP_KNEE {
+        x
+    } else {
+        let excess = (ax - SOFT_CLIP_KNEE) / (1.0 - SOFT_CLIP_KNEE);
+        let shaped = SOFT_CLIP_KNEE + (1.0 - SOFT_CLIP_KNEE) * excess.tanh();
+        shaped.copysign(x)
+    }
+}
+
+/// Per-sample linear anti-click ramp (zero allocation).
+#[derive(Debug, Clone, Copy)]
+pub struct AntiClickRamp {
+    current: f32,
+    target: f32,
+    step: f32,
+    remaining: usize,
+}
+
+impl AntiClickRamp {
+    pub fn new(initial: f32) -> Self {
+        Self {
+            current: initial,
+            target: initial,
+            step: 0.0,
+            remaining: 0,
+        }
+    }
+
+    pub fn set_immediate(&mut self, value: f32) {
+        self.current = value;
+        self.target = value;
+        self.step = 0.0;
+        self.remaining = 0;
+    }
+
+    pub fn ramp_to(&mut self, target: f32, frames: usize) {
+        if frames == 0 || (target - self.current).abs() < 1e-6 {
+            self.set_immediate(target);
+            return;
+        }
+        self.target = target;
+        self.step = (target - self.current) / frames as f32;
+        self.remaining = frames;
+    }
+
+    #[inline]
+    pub fn next_value(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.current += self.step;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
+
+    #[inline]
+    pub fn current(&self) -> f32 {
+        self.current
+    }
+
+    #[inline]
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    #[inline]
+    pub fn is_ramping(&self) -> bool {
+        self.remaining > 0
+    }
+}
+
+/// Transposed Direct Form II stereo biquad filter (stack-only, zero allocation).
+#[derive(Debug, Clone, Copy, Default)]
+struct StereoBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1_l: f32,
+    z2_l: f32,
+    z1_r: f32,
+    z2_r: f32,
+}
+
+impl StereoBiquad {
+    fn reset_state(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+
+    fn set_identity(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    fn set_low_shelf(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
+        if gain_db.abs() < 0.05 || freq_hz >= sample_rate * 0.45 {
+            self.set_identity();
+            return;
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.assign_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_high_shelf(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
+        if gain_db.abs() < 0.05 || freq_hz >= sample_rate * 0.45 {
+            self.set_identity();
+            return;
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.assign_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_peaking(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
+        if gain_db.abs() < 0.05 || freq_hz >= sample_rate * 0.45 {
+            self.set_identity();
+            return;
+        }
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        self.assign_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    #[inline]
+    fn assign_normalized(&mut self, b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) {
+        let inv = 1.0 / a0;
+        self.b0 = b0 * inv;
+        self.b1 = b1 * inv;
+        self.b2 = b2 * inv;
+        self.a1 = a1 * inv;
+        self.a2 = a2 * inv;
+    }
+
+    #[inline]
+    fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let out_l = self.b0 * l + self.z1_l;
+        self.z1_l = self.b1 * l - self.a1 * out_l + self.z2_l;
+        self.z2_l = self.b2 * l - self.a2 * out_l;
+
+        let out_r = self.b0 * r + self.z1_r;
+        self.z1_r = self.b1 * r - self.a1 * out_r + self.z2_r;
+        self.z2_r = self.b2 * r - self.a2 * out_r;
+        (out_l, out_r)
+    }
+}
+
+/// 5-band stereo RBJ biquad EQ (80 / 250 / 1000 / 4000 / 12000 Hz), zero heap allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct FiveBandEq {
+    sample_rate: f32,
+    enabled: bool,
+    bypass: bool,
+    bands_db: [f32; 5],
+    filters: [StereoBiquad; 5],
+}
+
+impl FiveBandEq {
+    pub fn new(sample_rate: u32) -> Self {
+        let mut eq = Self {
+            sample_rate: sample_rate.max(8_000) as f32,
+            enabled: false,
+            bypass: true,
+            bands_db: [0.0; 5],
+            filters: [StereoBiquad::default(); 5],
+        };
+        eq.recompute();
+        eq
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate.max(8_000) as f32;
+        for f in &mut self.filters {
+            f.reset_state();
+        }
+        self.recompute();
+    }
+
+    pub fn apply_settings(&mut self, settings: &EqSettings) {
+        self.enabled = settings.enabled;
+        for i in 0..5 {
+            self.bands_db[i] = settings.bands_db[i].clamp(EQ_MIN_DB, EQ_MAX_DB);
+        }
+        self.recompute();
+    }
+
+    pub fn apply_raw(&mut self, enabled: bool, bands_db: [f32; 5]) {
+        self.enabled = enabled;
+        for i in 0..5 {
+            self.bands_db[i] = bands_db[i].clamp(EQ_MIN_DB, EQ_MAX_DB);
+        }
+        self.recompute();
+    }
+
+    fn recompute(&mut self) {
+        self.bypass = !self.enabled || self.bands_db.iter().all(|db| db.abs() < 0.05);
+        let sr = self.sample_rate;
+        self.filters[0].set_low_shelf(sr, EQ_BAND_FREQS_HZ[0], 0.707, self.bands_db[0]);
+        self.filters[1].set_peaking(sr, EQ_BAND_FREQS_HZ[1], 1.0, self.bands_db[1]);
+        self.filters[2].set_peaking(sr, EQ_BAND_FREQS_HZ[2], 1.0, self.bands_db[2]);
+        self.filters[3].set_peaking(sr, EQ_BAND_FREQS_HZ[3], 1.0, self.bands_db[3]);
+        self.filters[4].set_high_shelf(sr, EQ_BAND_FREQS_HZ[4], 0.707, self.bands_db[4]);
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
+        if self.bypass {
+            return (l, r);
+        }
+        for filter in &mut self.filters {
+            (l, r) = filter.process_stereo(l, r);
+        }
+        (l, r)
+    }
+}
+
+/// Compute linear auto-level gain from stored loudness stats with peak headroom protection.
+pub fn compute_auto_level_gain(stats: &AutoLevelStats, target_lufs: f32) -> f32 {
+    let ref_level = if stats.integrated_lufs.is_finite() && stats.integrated_lufs > -70.0 {
+        stats.integrated_lufs
+    } else if stats.rms_db.is_finite() && stats.rms_db > -70.0 {
+        stats.rms_db
+    } else {
+        return 1.0;
+    };
+    let mut gain_db = (target_lufs - ref_level).clamp(AUTO_LEVEL_MIN_DB, AUTO_LEVEL_MAX_DB);
+    if stats.peak_db.is_finite() && stats.peak_db > -60.0 {
+        let max_safe_db = AUTO_LEVEL_HEADROOM_DB - stats.peak_db;
+        if gain_db > max_safe_db {
+            gain_db = max_safe_db;
+        }
+    }
+    db_to_linear(gain_db)
+}
+
+/// Lightweight RMS/peak meter run on the decoder thread (never in the audio callback).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RunningLevelMeter {
+    sum_sq: f64,
+    samples: u64,
+    peak: f32,
+}
+
+impl RunningLevelMeter {
+    pub fn observe_stereo(&mut self, l: f32, r: f32) {
+        let lf = if l.is_finite() { l } else { 0.0 };
+        let rf = if r.is_finite() { r } else { 0.0 };
+        self.sum_sq += (lf as f64) * (lf as f64) + (rf as f64) * (rf as f64);
+        self.samples += 2;
+        let p = lf.abs().max(rf.abs());
+        if p > self.peak {
+            self.peak = p;
+        }
+    }
+
+    pub fn finalize(&self, track_id: u64, now_unix: u64) -> Option<AutoLevelStats> {
+        if self.samples == 0 {
+            return None;
+        }
+        let rms = (self.sum_sq / self.samples as f64).sqrt() as f32;
+        let rms_db = linear_to_db(rms);
+        let peak_db = linear_to_db(self.peak);
+        Some(AutoLevelStats {
+            track_id,
+            integrated_lufs: rms_db + 3.01,
+            rms_db,
+            peak_db,
+            updated_at_unix: now_unix,
+        })
+    }
+}

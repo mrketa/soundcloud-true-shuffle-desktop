@@ -2892,6 +2892,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "sc-audio"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "cbc",
+ "cpal",
+ "hex",
+ "m3u8-rs",
+ "reqwest",
+ "rtrb",
+ "rubato",
+ "sc-model",
+ "symphonia",
+ "thiserror 2.0.27",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "sc-auth"
 version = "0.1.0"
 dependencies = [
@@ -2950,6 +2969,7 @@ dependencies = [
  "rtrb",
  "rubato",
  "sc-api",
+ "sc-audio",
  "sc-auth",
  "sc-model",
  "sc-storage",

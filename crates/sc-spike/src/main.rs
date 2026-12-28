@@ -124,6 +124,11 @@ enum Commands {
     },
     /// Run a read-only Phase-1 integration smoke test for sc-api and sc-storage
     Phase1Smoke,
+    /// Exercise the production Phase-2 sc-audio::AudioEngine live against 2 SoundCloud tracks
+    EngineSmoke {
+        #[arg(long)]
+        mute: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -194,7 +199,96 @@ fn main() -> Result<()> {
             timeout_secs,
         } => cmd_open_action(&url, &title, timeout_secs),
         Commands::Phase1Smoke => rt.block_on(cmd_phase1_smoke()),
+        Commands::EngineSmoke { mute } => rt.block_on(cmd_engine_smoke(mute)),
     }
+}
+
+async fn cmd_engine_smoke(mute: bool) -> Result<()> {
+    use sc_audio::{AudioEngine, AudioSource};
+    use sc_model::{CrossfadeCurve, EqSettings, StreamPreference};
+
+    println!("=== Phase-2 AudioEngine Live Smoke Test ===");
+    let store = sc_auth::KeyringCredentialStore::default();
+    let mut client = sc_api::ScClient::new(store)?;
+    let me = client.get_me().await?;
+    let likes = client.fetch_likes_page(me.id, None, 10).await?;
+    let playable: Vec<_> = likes.items.into_iter().filter(|t| !t.is_preview()).take(2).collect();
+    if playable.len() < 2 {
+        bail!("Need at least 2 full liked tracks for engine-smoke");
+    }
+    let streams_a = client
+        .resolve_playable_streams(&playable[0], StreamPreference::Auto)
+        .await?;
+    let streams_b = client
+        .resolve_playable_streams(&playable[1], StreamPreference::Auto)
+        .await?;
+    let s_a = streams_a.into_iter().next().context("no stream for track A")?;
+    let s_b = streams_b.into_iter().next().context("no stream for track B")?;
+
+    let m_start = sample_process_metrics();
+    let t_start = Instant::now();
+    let rt_handle = tokio::runtime::Handle::current();
+    let mut engine = AudioEngine::start(rt_handle, client.http().clone(), 0.4, mute, None)?;
+    println!(
+        "Engine started: '{}' ({} Hz, mute={mute})",
+        engine.device_name(),
+        engine.sample_rate()
+    );
+    println!("Track A: {} — {}", playable[0].artist_name(), playable[0].title);
+    println!("Track B: {} — {}", playable[1].artist_name(), playable[1].title);
+
+    engine.load_active(playable[0].id, AudioSource::Resolved(s_a), None)?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Preload warm standby Deck B.
+    engine.preload_standby(playable[1].id, AudioSource::Resolved(s_b.clone()), None)?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Measure instant manual skip preempt latency.
+    let before_deck = engine.active_deck();
+    let skip_t0 = Instant::now();
+    engine.preempt_to_standby()?;
+    let skip_ms = loop {
+        if engine.active_deck() != before_deck {
+            break skip_t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        if skip_t0.elapsed() > Duration::from_secs(1) {
+            bail!("preempt_to_standby did not swap decks within 1s");
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    println!("preempt_to_standby latency: {skip_ms:.2} ms (budget < 50 ms)");
+
+    // Test pause/resume + EQ toggle + crossfade back to track B instance.
+    engine.set_eq(&EqSettings {
+        enabled: true,
+        bands_db: [2.0, 0.0, 0.0, 1.0, 0.0],
+        preset_name: "Smoke".to_string(),
+    })?;
+    engine.pause()?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    engine.resume()?;
+    engine.preload_standby(playable[1].id, AudioSource::Resolved(s_b), None)?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    engine.start_crossfade(2.0, CrossfadeCurve::Smooth)?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    engine.reap_retired_consumers();
+
+    let tel = engine.telemetry();
+    let wall_secs = t_start.elapsed().as_secs_f64();
+    let m_end = sample_process_metrics();
+    let cpu = compute_cpu_usage(m_start, m_end, wall_secs);
+    println!("\n=== Engine Smoke Report ===");
+    println!("Telemetry: {tel:?}");
+    println!(
+        "RAM: WorkingSet {:.2} -> {:.2} MB | Private {:.2} -> {:.2} MB",
+        m_start.working_set_mb, m_end.working_set_mb, m_start.private_bytes_mb, m_end.private_bytes_mb
+    );
+    println!(
+        "CPU: {:.2}% total system | {:.2}% single core (over {:.2}s)",
+        cpu.cpu_percent_total, cpu.cpu_percent_single_core, wall_secs
+    );
+    Ok(())
 }
 
 fn cmd_open_action(url: &str, title: &str, timeout_secs: u64) -> Result<()> {

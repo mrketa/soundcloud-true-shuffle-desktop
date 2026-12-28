@@ -3,6 +3,7 @@ members = [
     "crates/sc-model",
     "crates/sc-auth",
     "crates/sc-api",
+    "crates/sc-audio",
     "crates/sc-storage",
     "crates/sc-login-helper",
     "crates/sc-spike",
@@ -50,6 +51,7 @@ rtrb = "0.4"
 rubato = "0.16"
 rusqlite = { version = "0.44", features = ["bundled"] }
 sc-api = { path = "crates/sc-api" }
+sc-audio = { path = "crates/sc-audio" }
 sc-auth = { path = "crates/sc-auth" }
 sc-model = { path = "crates/sc-model" }
 sc-storage = { path = "crates/sc-storage" }
