@@ -41,6 +41,60 @@ jobs:
             if ($size -le 1MB) { throw "DirectML.dll target too small: $size bytes ($resolved)" }
             Write-Host "DirectML.dll target OK ($size bytes)"
           }
+      - name: Verify Inno Setup installer build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $isccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) {
+            $isccCmd.Source
+          } elseif (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } elseif (Test-Path -LiteralPath "C:\Program Files\Inno Setup 6\ISCC.exe") {
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          } else {
+            $null
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+            $iscc = if (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            } elseif (Test-Path -LiteralPath "C:\Program Files\Inno Setup 6\ISCC.exe") {
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            } else {
+              (Get-Command "ISCC.exe" -ErrorAction Stop).Source
+            }
+          }
+          $tmpDml = Join-Path $env:RUNNER_TEMP "sc-ci-directml"
+          New-Item -ItemType Directory -Path $tmpDml -Force | Out-Null
+          try {
+            $isccArgs = @("/DMyAppVersion=0.1.0")
+            $dml = "target/release/DirectML.dll"
+            if (Test-Path -LiteralPath $dml) {
+              $item = Get-Item -LiteralPath $dml -Force
+              $target = if ($item.Target -is [array]) { $item.Target[0] } else { $item.Target }
+              $resolved = if ($item.LinkType -and $item.LinkType -ne "HardLink" -and $target) {
+                if ([System.IO.Path]::IsPathRooted($target)) { $target } else { [System.IO.Path]::GetFullPath((Join-Path $item.DirectoryName $target)) }
+              } else {
+                $item.FullName
+              }
+              $staged = Join-Path $tmpDml "DirectML.dll"
+              [System.IO.File]::Copy($resolved, $staged, $true)
+              $isccArgs += "/DDirectMlPath=$staged"
+            }
+            $isccArgs += "packaging/installer.iss"
+            & $iscc @isccArgs
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+            $setup = "dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-win64-setup.exe"
+            if (-not (Test-Path -LiteralPath $setup) -or (Get-Item -LiteralPath $setup).Length -le 1MB) {
+              throw "Setup EXE missing or too small: $setup"
+            }
+            Write-Host "Installer build verified ($((Get-Item -LiteralPath $setup).Length) bytes)"
+          } finally {
+            Remove-Item -LiteralPath $tmpDml -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "dist" -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
   cross-platform-core:
     strategy:

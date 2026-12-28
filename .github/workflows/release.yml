@@ -15,10 +15,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Ensure Inno Setup (ISCC.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $found = (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -or
+            (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -or
+            (Test-Path -LiteralPath "C:\Program Files\Inno Setup 6\ISCC.exe")
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+          }
       - name: Build release packages
         shell: pwsh
-        run: ./packaging/build-release.ps1
-      - name: Verify release ZIP contents
+        run: ./packaging/build-release.ps1 -RequireInstaller
+      - name: Verify release ZIP and installer contents
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -47,6 +60,11 @@ jobs:
               $zip.Dispose()
             }
           }
+          $installers = @(Get-ChildItem -Path "dist" -Filter "SoundCloud-True-Shuffle-Desktop-*-win64-setup.exe")
+          if ($installers.Count -ne 1 -or $installers[0].Length -le 1MB) {
+            throw "Expected 1 Inno Setup installer (> 1 MB) in dist/, found $($installers.Count)"
+          }
+          Write-Host "$($installers[0].Name) verified ($($installers[0].Length) B)"
       - name: Upload Draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

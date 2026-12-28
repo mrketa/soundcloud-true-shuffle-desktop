@@ -1,5 +1,6 @@
 ﻿param(
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$RequireInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -195,6 +196,8 @@ Project & Updates:
             $IsccCmd.Source
         } elseif (Test-Path -LiteralPath "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+        } elseif (Test-Path -LiteralPath "C:\Program Files\Inno Setup 6\ISCC.exe") {
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
         } else {
             $null
         }
@@ -210,6 +213,13 @@ Project & Updates:
             if ($LASTEXITCODE -ne 0) {
                 throw "ISCC failed with exit code $LASTEXITCODE"
             }
+            $SetupExe = Join-Path $DistDir "SoundCloud-True-Shuffle-Desktop-v$Version-win64-setup.exe"
+            if (-not (Test-Path -LiteralPath $SetupExe) -or (Get-Item -LiteralPath $SetupExe).Length -le 1MB) {
+                throw "Expected installer executable missing or unexpectedly small: $SetupExe"
+            }
+            Write-Host ("Created and verified {0} ({1:N2} MB)" -f $SetupExe, ((Get-Item -LiteralPath $SetupExe).Length / 1MB))
+        } elseif ($RequireInstaller) {
+            throw "Inno Setup (ISCC.exe) or packaging\icon.ico not found, and -RequireInstaller was specified."
         } else {
             Write-Host "Inno Setup (ISCC.exe) not installed locally; skipping installer .exe."
         }
