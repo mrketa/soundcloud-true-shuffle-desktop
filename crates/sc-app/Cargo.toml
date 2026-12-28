@@ -1,0 +1,21 @@
+[package]
+name = "sc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sc-desktop-player"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+reqwest.workspace = true
+sc-api.workspace = true
+sc-audio.workspace = true
+sc-auth.workspace = true
+sc-model.workspace = true
+sc-shuffle.workspace = true
+sc-storage.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

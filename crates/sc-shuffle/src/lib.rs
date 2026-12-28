@@ -1,0 +1,733 @@
+use std::collections::{HashMap, HashSet};
+
+use rand::seq::SliceRandom;
+use sc_model::{DrmPolicy, QueueSnapshot, Track};
+use serde::{Deserialize, Serialize};
+
+const MAX_HISTORY: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceId {
+    Likes,
+    Playlist(u64),
+    SystemPlaylist(String),
+    Feed,
+    UserTracks(u64),
+    Reposts(u64),
+    Search(String),
+    SingleTrack(u64),
+}
+
+impl SourceId {
+    pub fn label(&self) -> String {
+        match self {
+            SourceId::Likes => "Likes".to_string(),
+            SourceId::Playlist(id) => format!("Playlist #{id}"),
+            SourceId::SystemPlaylist(urn) => format!("System: {urn}"),
+            SourceId::Feed => "Feed".to_string(),
+            SourceId::UserTracks(id) => format!("User #{id}"),
+            SourceId::Reposts(id) => format!("Reposts #{id}"),
+            SourceId::Search(q) => format!("Search: {q}"),
+            SourceId::SingleTrack(id) => format!("Track #{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncDiff {
+    pub added: usize,
+    pub removed: usize,
+    pub updated: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrueShuffleQueue {
+    tracks: HashMap<u64, Track>,
+    source_membership: HashMap<u64, HashSet<SourceId>>,
+    active_sources: Vec<(SourceId, String)>,
+    order: Vec<u64>,
+    current_index: Option<usize>,
+    play_next_count: usize,
+    history: Vec<u64>,
+    shuffle_enabled: bool,
+    round: u64,
+}
+
+impl Default for TrueShuffleQueue {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl TrueShuffleQueue {
+    pub fn new(shuffle_enabled: bool) -> Self {
+        Self {
+            tracks: HashMap::new(),
+            source_membership: HashMap::new(),
+            active_sources: Vec::new(),
+            order: Vec::new(),
+            current_index: None,
+            play_next_count: 0,
+            history: Vec::new(),
+            shuffle_enabled,
+            round: 1,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub fn round(&self) -> u64 {
+        self.round
+    }
+
+    pub fn shuffle_enabled(&self) -> bool {
+        self.shuffle_enabled
+    }
+
+    pub fn set_shuffle_enabled(&mut self, enabled: bool) {
+        self.shuffle_enabled = enabled;
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.current_index
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        let idx = self.current_index?;
+        let id = self.order.get(idx)?;
+        self.tracks.get(id)
+    }
+
+    pub fn track_at(&self, index: usize) -> Option<&Track> {
+        let id = self.order.get(index)?;
+        self.tracks.get(id)
+    }
+
+    pub fn order(&self) -> &[u64] {
+        &self.order
+    }
+
+    pub fn active_sources(&self) -> &[(SourceId, String)] {
+        &self.active_sources
+    }
+
+    pub fn history(&self) -> &[u64] {
+        &self.history
+    }
+
+    pub fn track_by_id(&self, id: u64) -> Option<&Track> {
+        self.tracks.get(&id)
+    }
+
+    pub fn replace_source(
+        &mut self,
+        source_id: SourceId,
+        label: impl Into<String>,
+        incoming: Vec<Track>,
+        start_track_id: Option<u64>,
+    ) {
+        self.tracks.clear();
+        self.source_membership.clear();
+        self.active_sources.clear();
+        self.order.clear();
+        self.current_index = None;
+        self.play_next_count = 0;
+        self.history.clear();
+        self.round = 1;
+
+        let mut seen = HashSet::new();
+        let mut ids = Vec::with_capacity(incoming.len());
+        for track in incoming {
+            if track.id == 0 || !seen.insert(track.id) {
+                continue;
+            }
+            let id = track.id;
+            self.tracks.insert(id, track);
+            self.source_membership
+                .entry(id)
+                .or_default()
+                .insert(source_id.clone());
+            ids.push(id);
+        }
+
+        if self.shuffle_enabled && ids.len() > 1 {
+            let mut rng = rand::rng();
+            ids.shuffle(&mut rng);
+        }
+
+        if let Some(start_id) = start_track_id
+            && let Some(pos) = ids.iter().position(|&id| id == start_id)
+        {
+            ids.remove(pos);
+            ids.insert(0, start_id);
+        }
+
+        self.active_sources.push((source_id, label.into()));
+        self.order = ids;
+        self.current_index = if self.order.is_empty() { None } else { Some(0) };
+    }
+
+    pub fn merge_source(
+        &mut self,
+        source_id: SourceId,
+        label: impl Into<String>,
+        incoming: Vec<Track>,
+    ) -> usize {
+        let label_str = label.into();
+        if let Some(existing) = self.active_sources.iter_mut().find(|(s, _)| s == &source_id) {
+            existing.1 = label_str;
+        } else {
+            self.active_sources.push((source_id.clone(), label_str));
+        }
+
+        let mut new_ids = Vec::new();
+        for track in incoming {
+            if track.id == 0 {
+                continue;
+            }
+            let id = track.id;
+            self.tracks.insert(id, track);
+            let set = self.source_membership.entry(id).or_default();
+            set.insert(source_id.clone());
+            if !self.order.contains(&id) {
+                new_ids.push(id);
+            }
+        }
+
+        let added = new_ids.len();
+        if !new_ids.is_empty() {
+            if self.shuffle_enabled && new_ids.len() > 1 {
+                let mut rng = rand::rng();
+                new_ids.shuffle(&mut rng);
+            }
+            let insert_at = self
+                .current_index
+                .map(|idx| (idx + 1 + self.play_next_count).min(self.order.len()))
+                .unwrap_or(self.order.len());
+            self.order.splice(insert_at..insert_at, new_ids);
+            if self.current_index.is_none() && !self.order.is_empty() {
+                self.current_index = Some(0);
+            }
+        }
+        added
+    }
+
+    pub fn remove_source(&mut self, source_id: &SourceId) -> usize {
+        self.active_sources.retain(|(s, _)| s != source_id);
+        let mut to_remove = HashSet::new();
+        for (&id, set) in &mut self.source_membership {
+            set.remove(source_id);
+            if set.is_empty() {
+                to_remove.insert(id);
+            }
+        }
+        let removed_count = to_remove.len();
+        if removed_count == 0 {
+            return 0;
+        }
+        for id in &to_remove {
+            self.source_membership.remove(id);
+            self.tracks.remove(id);
+        }
+        self.prune_removed_ids(&to_remove);
+        removed_count
+    }
+
+    pub fn sync_source(&mut self, source_id: &SourceId, latest: Vec<Track>) -> SyncDiff {
+        let mut diff = SyncDiff::default();
+        let mut latest_ids = HashSet::new();
+        let mut newly_added = Vec::new();
+
+        for track in latest {
+            if track.id == 0 || !latest_ids.insert(track.id) {
+                continue;
+            }
+            let id = track.id;
+            if self.tracks.contains_key(&id) {
+                self.tracks.insert(id, track);
+                diff.updated += 1;
+            } else {
+                self.tracks.insert(id, track);
+                newly_added.push(id);
+                diff.added += 1;
+            }
+            self.source_membership
+                .entry(id)
+                .or_default()
+                .insert(source_id.clone());
+        }
+
+        if !newly_added.is_empty() {
+            if self.shuffle_enabled && newly_added.len() > 1 {
+                let mut rng = rand::rng();
+                newly_added.shuffle(&mut rng);
+            }
+            let insert_at = self
+                .current_index
+                .map(|idx| (idx + 1 + self.play_next_count).min(self.order.len()))
+                .unwrap_or(self.order.len());
+            self.order.splice(insert_at..insert_at, newly_added);
+            if self.current_index.is_none() && !self.order.is_empty() {
+                self.current_index = Some(0);
+            }
+        }
+
+        let mut to_remove = HashSet::new();
+        for (&id, set) in &mut self.source_membership {
+            if set.contains(source_id) && !latest_ids.contains(&id) {
+                set.remove(source_id);
+                if set.is_empty() {
+                    to_remove.insert(id);
+                }
+            }
+        }
+        diff.removed = to_remove.len();
+        for id in &to_remove {
+            self.source_membership.remove(id);
+            self.tracks.remove(id);
+        }
+        if !to_remove.is_empty() {
+            self.prune_removed_ids(&to_remove);
+        }
+        diff
+    }
+
+    fn prune_removed_ids(&mut self, removed: &HashSet<u64>) {
+        let prev_cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
+        let prev_cur_idx = self.current_index.unwrap_or(0);
+        let mut removed_before_cur = 0usize;
+        let mut play_next_removed = 0usize;
+        let play_next_start = prev_cur_idx.saturating_add(1);
+        let play_next_end = play_next_start.saturating_add(self.play_next_count);
+
+        for (i, &id) in self.order.iter().enumerate() {
+            if removed.contains(&id) {
+                if i < prev_cur_idx {
+                    removed_before_cur += 1;
+                } else if i >= play_next_start && i < play_next_end {
+                    play_next_removed += 1;
+                }
+            }
+        }
+
+        self.order.retain(|id| !removed.contains(id));
+        self.play_next_count = self.play_next_count.saturating_sub(play_next_removed);
+
+        self.current_index = if self.order.is_empty() {
+            None
+        } else if let Some(cid) = prev_cur_id
+            && let Some(new_pos) = self.order.iter().position(|&id| id == cid)
+        {
+            Some(new_pos)
+        } else {
+            Some(prev_cur_idx.saturating_sub(removed_before_cur).min(self.order.len() - 1))
+        };
+    }
+
+    pub fn reshuffle(&mut self) {
+        if self.order.len() <= 1 {
+            return;
+        }
+        let mut rng = rand::rng();
+        if let Some(cur_idx) = self.current_index
+            && cur_idx < self.order.len()
+        {
+            let cur_id = self.order[cur_idx];
+            let mut rest: Vec<u64> = self
+                .order
+                .iter()
+                .copied()
+                .filter(|&id| id != cur_id)
+                .collect();
+            rest.shuffle(&mut rng);
+            let mut rebuilt = Vec::with_capacity(self.order.len());
+            rebuilt.push(cur_id);
+            rebuilt.extend(rest);
+            self.order = rebuilt;
+            self.current_index = Some(0);
+            self.play_next_count = 0;
+        } else {
+            self.order.shuffle(&mut rng);
+        }
+    }
+
+    fn is_playable(&self, track_id: u64, drm_policy: DrmPolicy) -> bool {
+        let Some(track) = self.tracks.get(&track_id) else {
+            return false;
+        };
+        if drm_policy == DrmPolicy::SkipInShuffle && self.shuffle_enabled {
+            let summary = track.transcoding_summary();
+            if !summary.has_native_playable && (summary.widevine_drm > 0 || summary.unsupported_drm > 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn peek_next_playable(&self, drm_policy: DrmPolicy) -> Option<&Track> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let start = self.current_index.map_or(0, |i| i + 1);
+        for offset in 0..self.order.len() {
+            let idx = (start + offset) % self.order.len();
+            let id = self.order[idx];
+            if self.is_playable(id, drm_policy) {
+                return self.tracks.get(&id);
+            }
+        }
+        None
+    }
+
+    pub fn advance_next(&mut self, drm_policy: DrmPolicy) -> Option<&Track> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let prev_id = self.current_index.and_then(|i| self.order.get(i).copied());
+        if let Some(pid) = prev_id {
+            self.push_history(pid);
+        }
+
+        let mut next_idx = self.current_index.map_or(0, |i| i + 1);
+        let mut attempts = 0usize;
+        while attempts <= self.order.len() {
+            if next_idx >= self.order.len() {
+                self.round += 1;
+                self.play_next_count = 0;
+                if self.shuffle_enabled && self.order.len() > 1 {
+                    let mut rng = rand::rng();
+                    self.order.shuffle(&mut rng);
+                    if let Some(pid) = prev_id
+                        && self.order[0] == pid
+                    {
+                        let last = self.order.len() - 1;
+                        self.order.swap(0, last);
+                    }
+                }
+                next_idx = 0;
+            }
+            let cand_id = self.order[next_idx];
+            if self.is_playable(cand_id, drm_policy) {
+                if self.play_next_count > 0 && Some(next_idx) == self.current_index.map(|i| i + 1) {
+                    self.play_next_count -= 1;
+                }
+                self.current_index = Some(next_idx);
+                return self.tracks.get(&cand_id);
+            }
+            next_idx += 1;
+            attempts += 1;
+        }
+        None
+    }
+
+    pub fn go_prev(&mut self) -> Option<&Track> {
+        let prev_id = self.history.pop()?;
+        if let Some(pos) = self.order.iter().position(|&id| id == prev_id) {
+            self.current_index = Some(pos);
+            return self.tracks.get(&prev_id);
+        }
+        self.tracks.get(&prev_id)
+    }
+
+    pub fn jump_to(&mut self, index: usize) -> Option<&Track> {
+        if index >= self.order.len() {
+            return None;
+        }
+        if let Some(cur_id) = self.current_index.and_then(|i| self.order.get(i).copied()) {
+            self.push_history(cur_id);
+        }
+        self.current_index = Some(index);
+        self.play_next_count = 0;
+        let id = self.order[index];
+        self.tracks.get(&id)
+    }
+
+    /// Queue a track to play immediately next, preserving FIFO order among multiple Play-Next items.
+    pub fn play_next(&mut self, track: Track) -> bool {
+        if track.id == 0 {
+            return false;
+        }
+        let id = track.id;
+        let insert_base = self.current_index.map_or(0, |i| i + 1);
+        let cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
+        if cur_id == Some(id) {
+            return false;
+        }
+
+        self.tracks.insert(id, track);
+        self.source_membership
+            .entry(id)
+            .or_default()
+            .insert(SourceId::SingleTrack(id));
+
+        if let Some(existing_pos) = self.order.iter().position(|&x| x == id) {
+            self.order.remove(existing_pos);
+            if let Some(cur) = self.current_index
+                && existing_pos < cur
+            {
+                self.current_index = Some(cur - 1);
+            }
+            let updated_base = self.current_index.map_or(0, |i| i + 1);
+            let target = (updated_base + self.play_next_count).min(self.order.len());
+            self.order.insert(target, id);
+        } else {
+            let target = (insert_base + self.play_next_count).min(self.order.len());
+            self.order.insert(target, id);
+        }
+        self.play_next_count += 1;
+        if self.current_index.is_none() {
+            self.current_index = Some(0);
+        }
+        true
+    }
+
+    /// Direct-Slot-Move: move item at `from` to `to` (both 0-indexed), keeping currently playing track pinned.
+    pub fn move_slot(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.order.len() || to >= self.order.len() || from == to {
+            return false;
+        }
+        let cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
+        let item = self.order.remove(from);
+        self.order.insert(to, item);
+        if let Some(cid) = cur_id {
+            self.current_index = self.order.iter().position(|&id| id == cid);
+        }
+        true
+    }
+
+    pub fn remove_at(&mut self, index: usize) -> Option<Track> {
+        if index >= self.order.len() {
+            return None;
+        }
+        let id = self.order.remove(index);
+        if let Some(cur) = self.current_index {
+            if self.order.is_empty() {
+                self.current_index = None;
+            } else if index < cur {
+                self.current_index = Some(cur - 1);
+            } else if index == cur {
+                self.current_index = Some(cur.min(self.order.len() - 1));
+            }
+        }
+        self.source_membership.remove(&id);
+        self.tracks.remove(&id)
+    }
+
+    pub fn filtered_indices(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.order.len()).collect();
+        }
+        self.order
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let t = self.tracks.get(id)?;
+                if t.title.to_ascii_lowercase().contains(&q)
+                    || t.artist_name().to_ascii_lowercase().contains(&q)
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn to_snapshot(&self, now_unix: u64) -> QueueSnapshot {
+        QueueSnapshot {
+            track_ids: self.order.clone(),
+            current_index: self.current_index.unwrap_or(0),
+            shuffle_enabled: self.shuffle_enabled,
+            history_ids: self.history.clone(),
+            updated_at_unix: now_unix,
+        }
+    }
+
+    pub fn export_permalink_list(&self) -> String {
+        self.order
+            .iter()
+            .filter_map(|id| self.tracks.get(id))
+            .filter(|t| !t.permalink_url.is_empty())
+            .map(|t| t.permalink_url.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn push_history(&mut self, id: u64) {
+        if self.history.last() == Some(&id) {
+            return;
+        }
+        self.history.push(id);
+        if self.history.len() > MAX_HISTORY {
+            let drain = self.history.len() - MAX_HISTORY;
+            self.history.drain(..drain);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sc_model::{TrackMedia, TrackUser, Transcoding, TranscodingFormat};
+
+    fn make_track(id: u64, title: &str, artist: &str) -> Track {
+        Track {
+            id,
+            title: title.to_string(),
+            duration: 180_000,
+            permalink_url: format!("https://soundcloud.com/{artist}/{id}"),
+            user: Some(TrackUser {
+                username: artist.to_string(),
+                ..Default::default()
+            }),
+            media: Some(TrackMedia {
+                transcodings: vec![Transcoding {
+                    url: "https://api-v2.soundcloud.com/t".to_string(),
+                    format: Some(TranscodingFormat {
+                        protocol: "hls".to_string(),
+                        mime_type: "audio/mp4".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn make_drm_track(id: u64) -> Track {
+        Track {
+            id,
+            title: format!("DRM {id}"),
+            media: Some(TrackMedia {
+                transcodings: vec![Transcoding {
+                    url: "https://api-v2.soundcloud.com/drm".to_string(),
+                    format: Some(TranscodingFormat {
+                        protocol: "ctr-encrypted-hls".to_string(),
+                        mime_type: "audio/mp4".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn round_wrap_increments_round_and_avoids_immediate_repeat() {
+        let mut q = TrueShuffleQueue::new(true);
+        let list: Vec<_> = (1..=5).map(|i| make_track(i, &format!("T{i}"), "A")).collect();
+        q.replace_source(SourceId::Likes, "Likes", list, None);
+        assert_eq!(q.round(), 1);
+
+        let mut last_id = q.current_track().unwrap().id;
+        for _ in 0..4 {
+            last_id = q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id;
+        }
+        let next_round_first = q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id;
+        assert_eq!(q.round(), 2);
+        assert_ne!(next_round_first, last_id);
+    }
+
+    #[test]
+    fn multi_source_merge_deduplicates_and_keeps_shared_tracks() {
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Playlist(1),
+            "P1",
+            vec![make_track(1, "Shared", "A"), make_track(2, "Only1", "A")],
+            None,
+        );
+        let added = q.merge_source(
+            SourceId::Playlist(2),
+            "P2",
+            vec![make_track(1, "Shared", "A"), make_track(3, "Only2", "B")],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(q.len(), 3);
+
+        // Removing P1 removes Only1, keeps Shared because P2 still holds it.
+        let removed = q.remove_source(&SourceId::Playlist(1));
+        assert_eq!(removed, 1);
+        assert!(q.track_by_id(1).is_some());
+        assert!(q.track_by_id(2).is_none());
+        assert!(q.track_by_id(3).is_some());
+
+        // Removing P2 removes both Shared and Only2.
+        assert_eq!(q.remove_source(&SourceId::Playlist(2)), 2);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn sync_source_adds_updates_and_removes_tracks() {
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![make_track(1, "Old Title", "A"), make_track(2, "Gone", "B")],
+            None,
+        );
+        let diff = q.sync_source(
+            &SourceId::Likes,
+            vec![make_track(1, "New Title", "A"), make_track(3, "Fresh", "C")],
+        );
+        assert_eq!(diff, SyncDiff { added: 1, removed: 1, updated: 1 });
+        assert_eq!(q.track_by_id(1).unwrap().title, "New Title");
+        assert!(q.track_by_id(2).is_none());
+        assert!(q.track_by_id(3).is_some());
+    }
+
+    #[test]
+    fn play_next_fifo_and_move_slot_preserve_current_track() {
+        let mut q = TrueShuffleQueue::new(false);
+        let tracks: Vec<_> = (1..=5).map(|i| make_track(i, &format!("T{i}"), "A")).collect();
+        q.replace_source(SourceId::Likes, "Likes", tracks, Some(1));
+        assert!(q.play_next(make_track(10, "N1", "A")));
+        assert!(q.play_next(make_track(11, "N2", "A")));
+        assert_eq!(q.order()[0..3], [1, 10, 11]);
+
+        assert!(q.move_slot(0, 4));
+        assert_eq!(q.current_track().unwrap().id, 1);
+        assert_eq!(q.current_index(), Some(4));
+    }
+
+    #[test]
+    fn skips_drm_only_tracks_when_skip_policy_active() {
+        let mut q = TrueShuffleQueue::new(true);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![make_track(1, "OK1", "A"), make_drm_track(2), make_track(3, "OK3", "B")],
+            Some(1),
+        );
+        for _ in 0..4 {
+            let t = q.advance_next(DrmPolicy::SkipInShuffle).unwrap();
+            assert_ne!(t.id, 2);
+        }
+    }
+
+    #[test]
+    fn history_prev_and_search_filter() {
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "Ambient Rain", "ArtistA"),
+                make_track(2, "Night Drive", "ArtistB"),
+            ],
+            Some(1),
+        );
+        assert_eq!(q.filtered_indices("drive"), vec![1]);
+        assert_eq!(q.filtered_indices("artista"), vec![0]);
+
+        assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 2);
+        assert_eq!(q.go_prev().unwrap().id, 1);
+    }
+}

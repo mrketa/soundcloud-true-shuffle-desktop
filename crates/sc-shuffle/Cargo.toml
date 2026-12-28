@@ -1,0 +1,10 @@
+[package]
+name = "sc-shuffle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand.workspace = true
+sc-model.workspace = true
+serde.workspace = true
