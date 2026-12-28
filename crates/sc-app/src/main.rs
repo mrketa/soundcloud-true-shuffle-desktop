@@ -20,14 +20,38 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app::App;
 
+#[cfg(not(target_os = "macos"))]
 static PLATFORM_HANDLE_CELL: OnceLock<Mutex<Option<PlatformHandle>>> = OnceLock::new();
 static PLATFORM_EVENTS_CELL: OnceLock<Mutex<Option<UnboundedReceiver<PlatformEvent>>>> =
     OnceLock::new();
+#[cfg(target_os = "macos")]
+static SINGLE_INSTANCE_GUARD_CELL: OnceLock<Mutex<Option<sc_platform::SingleInstanceGuard>>> =
+    OnceLock::new();
 
+#[cfg(not(target_os = "macos"))]
 pub fn take_platform_handle() -> Option<PlatformHandle> {
     PLATFORM_HANDLE_CELL
         .get()
         .and_then(|m| m.lock().ok()?.take())
+}
+
+#[cfg(target_os = "macos")]
+pub fn init_macos_platform(
+    hotkeys_enabled: bool,
+    discord_enabled: bool,
+) -> Option<PlatformHandle> {
+    let guard_mutex = SINGLE_INSTANCE_GUARD_CELL.get()?;
+    let guard = guard_mutex.lock().ok()?;
+    let si = guard.as_ref()?;
+    let (handle, rx) = sc_platform::start_platform(si, hotkeys_enabled, discord_enabled).ok()?;
+    if let Some(cell) = PLATFORM_EVENTS_CELL.get() {
+        if let Ok(mut slot) = cell.lock() {
+            *slot = Some(rx);
+        }
+    } else {
+        let _ = PLATFORM_EVENTS_CELL.set(Mutex::new(Some(rx)));
+    }
+    Some(handle)
 }
 
 pub fn take_platform_events() -> Option<UnboundedReceiver<PlatformEvent>> {
@@ -40,23 +64,32 @@ fn main() -> iced::Result {
     let instance_guard = match sc_platform::acquire_single_instance() {
         SingleInstanceOutcome::Primary(guard) => guard,
         SingleInstanceOutcome::AlreadyRunning => {
-            // Existing instance was signaled via WakeEvent to restore/focus its window.
+            // Existing instance was signaled via WakeEvent / Unix socket to restore/focus its window.
             return Ok(());
         }
     };
 
-    let settings = sc_storage::AppStorage::open_default()
-        .ok()
-        .and_then(|st| st.db.load_settings().ok())
-        .unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let settings = sc_storage::AppStorage::open_default()
+            .ok()
+            .and_then(|st| st.db.load_settings().ok())
+            .unwrap_or_default();
 
-    if let Ok((handle, rx)) = sc_platform::start_platform(
-        &instance_guard,
-        settings.global_hotkeys_enabled,
-        settings.discord_rpc_enabled,
-    ) {
-        let _ = PLATFORM_HANDLE_CELL.set(Mutex::new(Some(handle)));
-        let _ = PLATFORM_EVENTS_CELL.set(Mutex::new(Some(rx)));
+        if let Ok((handle, rx)) = sc_platform::start_platform(
+            &instance_guard,
+            settings.global_hotkeys_enabled,
+            settings.discord_rpc_enabled,
+        ) {
+            let _ = PLATFORM_HANDLE_CELL.set(Mutex::new(Some(handle)));
+            let _ = PLATFORM_EVENTS_CELL.set(Mutex::new(Some(rx)));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = SINGLE_INSTANCE_GUARD_CELL.set(Mutex::new(Some(instance_guard)));
+        let _ = PLATFORM_EVENTS_CELL.set(Mutex::new(None));
     }
 
     let result = iced::daemon(App::boot, App::update, App::view)
@@ -72,9 +105,18 @@ fn main() -> iced::Result {
         .run();
 
     // Ensure platform thread exits cleanly if still alive after daemon teardown.
-    if let Some(handle) = take_platform_handle() {
-        handle.shutdown();
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(handle) = take_platform_handle() {
+            handle.shutdown();
+        }
+        drop(instance_guard);
     }
-    drop(instance_guard);
+    #[cfg(target_os = "macos")]
+    if let Some(guard_mutex) = SINGLE_INSTANCE_GUARD_CELL.get()
+        && let Ok(mut slot) = guard_mutex.lock()
+    {
+        let _ = slot.take();
+    }
     result
 }

@@ -215,7 +215,7 @@ fn pick_output_device(
     } else {
         host.default_output_device()
     }
-    .ok_or_else(|| AudioError::Device("no Windows WASAPI output device found".to_string()))?;
+    .ok_or_else(|| AudioError::Device("no audio output device found".to_string()))?;
 
     let name = device
         .description()
@@ -300,7 +300,7 @@ fn build_stream(
             .map_err(|e| AudioError::Device(e.to_string()))?,
         other => {
             return Err(AudioError::Device(format!(
-                "unsupported WASAPI sample format: {other:?}"
+                "unsupported audio sample format: {other:?}"
             )));
         }
     };

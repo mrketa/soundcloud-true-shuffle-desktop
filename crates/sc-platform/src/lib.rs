@@ -1,17 +1,40 @@
 pub mod discord;
 pub mod icon;
 
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 mod windows;
-#[cfg(windows)]
+#[cfg(target_os = "windows")]
 pub use windows::{
     PlatformHandle, SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
     is_autostart_enabled, open_external_url, set_autostart, start_platform,
 };
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod unix_common;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{PlatformHandle, start_platform};
+#[cfg(target_os = "linux")]
+pub use unix_common::{
+    SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
+    is_autostart_enabled, open_external_url, set_autostart,
+};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{PlatformHandle, start_platform};
+#[cfg(target_os = "macos")]
+pub use unix_common::{
+    SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
+    is_autostart_enabled, open_external_url, set_autostart,
+};
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 mod fallback;
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 pub use fallback::{
     PlatformHandle, SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
     is_autostart_enabled, open_external_url, set_autostart, start_platform,
@@ -89,31 +112,59 @@ pub fn default_hotkey_specs() -> Vec<HotkeyBindingSpec> {
     vec![
         HotkeyBindingSpec {
             label: "Play / Pause",
-            shortcut_display: "Ctrl+Alt+P",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+P"
+            } else {
+                "Ctrl+Alt+P"
+            },
         },
         HotkeyBindingSpec {
             label: "Next Track",
-            shortcut_display: "Ctrl+Alt+Right",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+Right"
+            } else {
+                "Ctrl+Alt+Right"
+            },
         },
         HotkeyBindingSpec {
             label: "Previous Track",
-            shortcut_display: "Ctrl+Alt+Left",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+Left"
+            } else {
+                "Ctrl+Alt+Left"
+            },
         },
         HotkeyBindingSpec {
             label: "Volume Up",
-            shortcut_display: "Ctrl+Alt+Up",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+Up"
+            } else {
+                "Ctrl+Alt+Up"
+            },
         },
         HotkeyBindingSpec {
             label: "Volume Down",
-            shortcut_display: "Ctrl+Alt+Down",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+Down"
+            } else {
+                "Ctrl+Alt+Down"
+            },
         },
         HotkeyBindingSpec {
             label: "Toggle Mute",
-            shortcut_display: "Ctrl+Alt+M",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+M"
+            } else {
+                "Ctrl+Alt+M"
+            },
         },
         HotkeyBindingSpec {
             label: "Like / Open on SC",
-            shortcut_display: "Ctrl+Alt+L",
+            shortcut_display: if cfg!(target_os = "macos") {
+                "Ctrl+Opt+L"
+            } else {
+                "Ctrl+Alt+L"
+            },
         },
     ]
 }

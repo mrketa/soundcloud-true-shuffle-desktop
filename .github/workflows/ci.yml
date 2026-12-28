@@ -96,15 +96,49 @@ jobs:
             Remove-Item -LiteralPath "dist" -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-  cross-platform-core:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop & WebKitGTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libssl-dev \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Verify Linux .deb and .tar.gz packages
+        run: |
+          bash packaging/build-linux.sh --skip-build
+          test -s dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-linux-x86_64.deb
+          test -s dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-linux-x86_64.tar.gz
+          rm -rf dist
+
+  macos:
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test platform-independent core crates
-        run: cargo test -p sc-model -p sc-shuffle -p sc-storage -p sc-platform
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Verify macOS .app and .dmg packages
+        run: |
+          bash packaging/build-macos.sh --skip-build
+          test -d "dist/SoundCloud True Shuffle Desktop.app"
+          test -s dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-macos-arm64.dmg
+          rm -rf dist

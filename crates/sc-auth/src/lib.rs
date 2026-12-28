@@ -158,38 +158,58 @@ impl KeyringCredentialStore {
     }
 
     fn read_optional(&self, key: &str) -> Result<Option<String>, AuthError> {
-        let entry = keyring::Entry::new(&self.service, key).map_err(|e| AuthError::Keyring {
-            key: key.to_string(),
-            message: e.to_string(),
-        })?;
-        match entry.get_password() {
-            Ok(val) if !val.trim().is_empty() => Ok(Some(val)),
-            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(AuthError::Keyring {
+        match keyring::Entry::new(&self.service, key) {
+            Ok(entry) => match entry.get_password() {
+                Ok(val) if !val.trim().is_empty() => Ok(Some(val)),
+                Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+                #[cfg(target_os = "linux")]
+                Err(ref err) if is_keyring_unavailable(err) => Ok(read_linux_fallback_key(&self.service, key)),
+                Err(err) => Err(AuthError::Keyring {
+                    key: key.to_string(),
+                    message: err.to_string(),
+                }),
+            },
+            #[cfg(target_os = "linux")]
+            Err(ref err) if is_keyring_unavailable(err) => Ok(read_linux_fallback_key(&self.service, key)),
+            Err(e) => Err(AuthError::Keyring {
                 key: key.to_string(),
-                message: err.to_string(),
+                message: e.to_string(),
             }),
         }
     }
 
     fn write_optional(&self, key: &str, value: Option<&str>) -> Result<(), AuthError> {
-        let entry = keyring::Entry::new(&self.service, key).map_err(|e| AuthError::Keyring {
-            key: key.to_string(),
-            message: e.to_string(),
-        })?;
-        match value.filter(|v| !v.trim().is_empty()) {
-            Some(val) => {
-                validate_blob_size(key, val)?;
-                entry.set_password(val).map_err(|e| AuthError::Keyring {
-                    key: key.to_string(),
-                    message: e.to_string(),
-                })
-            }
-            None => {
-                let _ = entry.delete_credential();
-                Ok(())
-            }
+        let cleaned = value.filter(|v| !v.trim().is_empty());
+        if let Some(val) = cleaned {
+            validate_blob_size(key, val)?;
         }
+        let kr_err = match keyring::Entry::new(&self.service, key) {
+            Ok(entry) => match cleaned {
+                Some(val) => match entry.set_password(val) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => err,
+                },
+                None => {
+                    let _ = entry.delete_credential();
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = write_linux_fallback_key(&self.service, key, None);
+                    }
+                    return Ok(());
+                }
+            },
+            Err(err) => err,
+        };
+
+        #[cfg(target_os = "linux")]
+        if is_keyring_unavailable(&kr_err) {
+            return write_linux_fallback_key(&self.service, key, cleaned);
+        }
+
+        Err(AuthError::Keyring {
+            key: key.to_string(),
+            message: kr_err.to_string(),
+        })
     }
 }
 
@@ -410,6 +430,126 @@ pub fn parse_set_cookie_pairs(headers: &reqwest::header::HeaderMap) -> Vec<(Stri
     out
 }
 
+#[cfg(target_os = "linux")]
+fn is_keyring_unavailable(err: &keyring::Error) -> bool {
+    matches!(
+        err,
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_session_fallback_path(service: &str) -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            std::path::PathBuf::from(xdg)
+                .join(service)
+                .join("session.json"),
+        );
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| {
+            std::path::PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join(service)
+                .join("session.json")
+        })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_fallback_map_from_path(
+    path: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn write_fallback_map_to_path(
+    path: &std::path::Path,
+    map: &std::collections::BTreeMap<String, String>,
+    key_for_err: &str,
+) -> Result<(), AuthError> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or_else(|| AuthError::Keyring {
+        key: key_for_err.to_string(),
+        message: "session fallback path has no parent directory".to_string(),
+    })?;
+    std::fs::create_dir_all(parent).map_err(|e| AuthError::Keyring {
+        key: key_for_err.to_string(),
+        message: format!("failed to create session fallback dir: {e}"),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = path.with_file_name(format!("session.json.{}.tmp", std::process::id()));
+    let json = serde_json::to_vec_pretty(map)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| AuthError::Keyring {
+        key: key_for_err.to_string(),
+        message: format!("failed to open temp session fallback file: {e}"),
+    })?;
+    file.write_all(&json).map_err(|e| AuthError::Keyring {
+        key: key_for_err.to_string(),
+        message: format!("failed to write temp session fallback file: {e}"),
+    })?;
+    file.sync_all().map_err(|e| AuthError::Keyring {
+        key: key_for_err.to_string(),
+        message: format!("failed to sync temp session fallback file: {e}"),
+    })?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| AuthError::Keyring {
+        key: key_for_err.to_string(),
+        message: format!("failed to commit session fallback file: {e}"),
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_fallback_key(service: &str, key: &str) -> Option<String> {
+    let path = linux_session_fallback_path(service)?;
+    read_fallback_map_from_path(&path)
+        .get(key)
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_fallback_key(service: &str, key: &str, value: Option<&str>) -> Result<(), AuthError> {
+    let path = linux_session_fallback_path(service).ok_or_else(|| AuthError::Keyring {
+        key: key.to_string(),
+        message: "neither XDG_DATA_HOME nor HOME is set for session fallback".to_string(),
+    })?;
+    let mut map = read_fallback_map_from_path(&path);
+    match value {
+        Some(v) => {
+            map.insert(key.to_string(), v.to_string());
+        }
+        None => {
+            map.remove(key);
+        }
+    }
+    write_fallback_map_to_path(&path, &map, key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +661,31 @@ mod tests {
             validate_blob_size("k", &"😀".repeat(601)),
             Err(AuthError::SecretTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn linux_session_fallback_json_roundtrip_and_removal() {
+        let dir = std::env::temp_dir().join(format!(
+            "sc-auth-fallback-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("session.json");
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(KEY_OAUTH_TOKEN.to_string(), "tok_abc".to_string());
+        map.insert(KEY_DATADOME_COOKIE.to_string(), "dd_xyz".to_string());
+        write_fallback_map_to_path(&path, &map, KEY_OAUTH_TOKEN).unwrap();
+
+        let loaded = read_fallback_map_from_path(&path);
+        assert_eq!(loaded.get(KEY_OAUTH_TOKEN).map(String::as_str), Some("tok_abc"));
+        assert_eq!(loaded.get(KEY_DATADOME_COOKIE).map(String::as_str), Some("dd_xyz"));
+
+        let mut cleared = loaded;
+        cleared.remove(KEY_OAUTH_TOKEN);
+        write_fallback_map_to_path(&path, &cleared, KEY_OAUTH_TOKEN).unwrap();
+        let reloaded = read_fallback_map_from_path(&path);
+        assert!(reloaded.get(KEY_OAUTH_TOKEN).is_none());
+        assert_eq!(reloaded.get(KEY_DATADOME_COOKIE).map(String::as_str), Some("dd_xyz"));
+        assert!(linux_session_fallback_path(KEYRING_SERVICE).is_some() || (std::env::var_os("XDG_DATA_HOME").is_none() && std::env::var_os("HOME").is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

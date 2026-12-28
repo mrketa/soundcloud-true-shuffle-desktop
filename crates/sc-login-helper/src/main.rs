@@ -418,28 +418,139 @@ fn build_compact_refresh_cookies(all_cookies: &BTreeMap<String, String>) -> (Str
     (header, names)
 }
 
-fn read_keyring_optional(key: &str) -> Option<String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, key).ok()?;
-    match entry.get_password() {
-        Ok(val) if !val.trim().is_empty() => Some(val),
-        _ => None,
+#[cfg(target_os = "linux")]
+fn linux_session_fallback_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join(KEYRING_SERVICE).join("session.json"));
     }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join(KEYRING_SERVICE)
+                .join("session.json")
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_fallback_map() -> BTreeMap<String, String> {
+    let Some(path) = linux_session_fallback_path() else {
+        return BTreeMap::new();
+    };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_fallback_map(map: &BTreeMap<String, String>) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let path = linux_session_fallback_path()
+        .context("could not determine XDG_DATA_HOME or HOME for session fallback")?;
+    let parent = path
+        .parent()
+        .context("session fallback path has no parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    let tmp = path.with_file_name(format!("session.json.{}.tmp", std::process::id()));
+    let json = serde_json::to_vec_pretty(map)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("failed to open temp session file {}", tmp.display()))?;
+    file.write_all(&json)?;
+    file.sync_all()?;
+    drop(file);
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("failed to rename session file into {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_keyring_unavailable(err: &keyring::Error) -> bool {
+    matches!(
+        err,
+        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+    )
+}
+
+fn read_keyring_optional(key: &str) -> Option<String> {
+    match keyring::Entry::new(KEYRING_SERVICE, key) {
+        Ok(entry) => match entry.get_password() {
+            Ok(val) if !val.trim().is_empty() => return Some(val),
+            Ok(_) => {}
+            #[cfg(target_os = "linux")]
+            Err(ref err) if is_keyring_unavailable(err) => {
+                return read_linux_fallback_map()
+                    .get(key)
+                    .filter(|v| !v.trim().is_empty())
+                    .cloned();
+            }
+            Err(_) => {}
+        },
+        #[cfg(target_os = "linux")]
+        Err(ref err) if is_keyring_unavailable(err) => {
+            return read_linux_fallback_map()
+                .get(key)
+                .filter(|v| !v.trim().is_empty())
+                .cloned();
+        }
+        Err(_) => {}
+    }
+    None
 }
 
 fn store_keyring_secret(key: &str, value: &str) -> Result<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, key)
-        .with_context(|| format!("failed to open keyring entry '{key}'"))?;
-    if value.is_empty() {
-        let _ = entry.delete_credential();
-    } else {
-        entry.set_password(value).with_context(|| {
-            format!(
-                "failed to store keyring entry '{key}' ({} bytes)",
-                value.len()
-            )
-        })?;
+    let entry_res = keyring::Entry::new(KEYRING_SERVICE, key);
+    let kr_err = match entry_res {
+        Ok(entry) => {
+            if value.is_empty() {
+                let del_res = entry.delete_credential();
+                #[cfg(target_os = "linux")]
+                {
+                    let mut map = read_linux_fallback_map();
+                    if map.remove(key).is_some() {
+                        let _ = write_linux_fallback_map(&map);
+                    }
+                }
+                let _ = del_res;
+                return Ok(());
+            }
+            match entry.set_password(value) {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            }
+        }
+        Err(err) => err,
+    };
+
+    #[cfg(target_os = "linux")]
+    if is_keyring_unavailable(&kr_err) {
+        let mut map = read_linux_fallback_map();
+        if value.is_empty() {
+            map.remove(key);
+        } else {
+            map.insert(key.to_string(), value.to_string());
+        }
+        return write_linux_fallback_map(&map);
     }
-    Ok(())
+
+    Err(kr_err).with_context(|| {
+        format!(
+            "failed to store keyring entry '{key}' ({} bytes)",
+            value.len()
+        )
+    })
 }
 
 fn collect_soundcloud_cookies(wv: &WebView) -> (BTreeMap<String, String>, String, String) {
@@ -1645,9 +1756,21 @@ fn run_drm_player(args: Args) -> Result<()> {
         builder.with_additional_browser_args(DRM_BROWSER_ARGS)
     };
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let webview = builder
         .build(&window)
-        .context("failed to build stripped DRM WebView2 instance")?;
+        .context("failed to build stripped DRM WebView instance")?;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window
+            .default_vbox()
+            .context("GTK window missing default vbox container")?;
+        builder
+            .build_gtk(vbox)
+            .context("failed to build stripped DRM WebKitGTK instance")?
+    };
 
     #[cfg(windows)]
     {
@@ -1938,7 +2061,7 @@ fn main() -> Result<()> {
     };
 
     let mut web_context = WebContext::new(Some(user_data_dir.clone()));
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+    let webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(initial_url)
         .with_clipboard(true)
         .with_new_window_req_handler(|url, _features| {
@@ -1972,9 +2095,22 @@ fn main() -> Result<()> {
                     guard.href = update.href;
                 }
             }
-        })
+        });
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let webview = webview_builder
         .build(&window)
-        .context("failed to build WebView2 instance")?;
+        .context("failed to build WebView instance")?;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window
+            .default_vbox()
+            .context("GTK window missing default vbox container")?;
+        webview_builder
+            .build_gtk(vbox)
+            .context("failed to build WebKitGTK instance")?
+    };
 
     if let Some(target_url) = action_url {
         seed_session_cookies(&webview);

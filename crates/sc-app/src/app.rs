@@ -482,31 +482,35 @@ fn handle_app_event(
     else {
         return None;
     };
-    if modifiers.logo() {
+    if !cfg!(target_os = "macos") && modifiers.logo() {
         return None;
     }
-    let ctrl = modifiers.control();
+    let primary = if cfg!(target_os = "macos") {
+        modifiers.logo()
+    } else {
+        modifiers.control()
+    };
     let alt = modifiers.alt();
     match key {
-        keyboard::Key::Named(keyboard::key::Named::Space) if !ctrl && !alt && !repeat => {
+        keyboard::Key::Named(keyboard::key::Named::Space) if !primary && !alt && !repeat => {
             Some(Message::TogglePlayPause)
         }
-        keyboard::Key::Named(keyboard::key::Named::ArrowRight) if ctrl && !alt && !repeat => {
+        keyboard::Key::Named(keyboard::key::Named::ArrowRight) if primary && !alt && !repeat => {
             Some(Message::NextPressed)
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowRight) if !alt => {
             Some(Message::SeekRelative(5.0))
         }
-        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if ctrl && !alt && !repeat => {
+        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if primary && !alt && !repeat => {
             Some(Message::PrevPressed)
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if !alt => {
             Some(Message::SeekRelative(-5.0))
         }
-        keyboard::Key::Named(keyboard::key::Named::ArrowUp) if ctrl && !alt => {
+        keyboard::Key::Named(keyboard::key::Named::ArrowUp) if primary && !alt => {
             Some(Message::VolumeStep(0.05))
         }
-        keyboard::Key::Named(keyboard::key::Named::ArrowDown) if ctrl && !alt => {
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown) if primary && !alt => {
             Some(Message::VolumeStep(-0.05))
         }
         keyboard::Key::Named(keyboard::key::Named::Escape) => {
@@ -515,16 +519,16 @@ fn handle_app_event(
         keyboard::Key::Named(keyboard::key::Named::F11) if !repeat => {
             Some(Message::ToggleFullscreenWindow)
         }
-        keyboard::Key::Character(ref c) if ctrl && !alt && !repeat && c.eq_ignore_ascii_case("b") => {
+        keyboard::Key::Character(ref c) if primary && !alt && !repeat && c.eq_ignore_ascii_case("b") => {
             Some(Message::ToggleSidebar)
         }
-        keyboard::Key::Character(ref c) if ctrl && !alt && !repeat && c.eq_ignore_ascii_case("k") => {
+        keyboard::Key::Character(ref c) if primary && !alt && !repeat && c.eq_ignore_ascii_case("k") => {
             Some(Message::FocusOmnibar)
         }
-        keyboard::Key::Character(ref c) if ctrl && !alt && !repeat && c.eq_ignore_ascii_case("f") => {
+        keyboard::Key::Character(ref c) if primary && !alt && !repeat && c.eq_ignore_ascii_case("f") => {
             Some(Message::ToggleListFilter)
         }
-        keyboard::Key::Character(ref c) if !ctrl && !alt && !repeat && c.eq_ignore_ascii_case("m") => {
+        keyboard::Key::Character(ref c) if !primary && !alt && !repeat && c.eq_ignore_ascii_case("m") => {
             Some(Message::ToggleMute)
         }
         _ => None,
@@ -684,7 +688,7 @@ impl App {
             .unwrap_or((0, 0));
 
         let http = reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .user_agent(sc_api::DEFAULT_USER_AGENT)
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -720,10 +724,18 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        let platform = crate::init_macos_platform(
+            settings.global_hotkeys_enabled,
+            settings.discord_rpc_enabled,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let platform = crate::take_platform_handle();
+
         let app = Self {
             settings,
             storage,
-            platform: crate::take_platform_handle(),
+            platform,
             rt_handle: None,
             http,
             engine: None,
@@ -2765,9 +2777,9 @@ impl App {
                     Ok(()) => {
                         self.settings.autostart_enabled = next;
                         self.status_line = if next {
-                            "Enabled Start with Windows".to_string()
+                            "Enabled Launch at Login".to_string()
                         } else {
-                            "Disabled Start with Windows".to_string()
+                            "Disabled Launch at Login".to_string()
                         };
                         self.persist_settings();
                     }

@@ -148,7 +148,11 @@ fn locate_login_helper() -> Result<PathBuf> {
     let sibling = current
         .parent()
         .context("current executable has no parent directory")?
-        .join("sc-login-helper.exe");
+        .join(if cfg!(windows) {
+            "sc-login-helper.exe"
+        } else {
+            "sc-login-helper"
+        });
     if sibling.exists() {
         return Ok(sibling);
     }

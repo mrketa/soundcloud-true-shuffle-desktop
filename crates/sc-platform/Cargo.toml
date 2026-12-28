@@ -6,11 +6,14 @@ license.workspace = true
 
 [dependencies]
 discord-rich-presence.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-
-[target.'cfg(windows)'.dependencies]
 global-hotkey.workspace = true
 souvlaki.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
 tray-icon.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+dirs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows.workspace = true

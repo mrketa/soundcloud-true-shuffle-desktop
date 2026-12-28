@@ -129,6 +129,33 @@ impl DjVoiceClient {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(dir) = exe_path.parent() {
+            let var_name = if cfg!(target_os = "macos") {
+                "DYLD_LIBRARY_PATH"
+            } else {
+                "LD_LIBRARY_PATH"
+            };
+            let has_dylib = std::fs::read_dir(dir)
+                .ok()
+                .is_some_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                        name.ends_with(".so")
+                            || name.contains(".so.")
+                            || name.ends_with(".dylib")
+                    })
+                });
+            if has_dylib {
+                let mut paths = vec![dir.to_path_buf()];
+                if let Some(existing) = std::env::var_os(var_name) {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env(var_name, joined);
+                }
+            }
+        }
 
         let mut child = cmd
             .spawn()

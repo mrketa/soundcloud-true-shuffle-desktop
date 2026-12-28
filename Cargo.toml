@@ -48,7 +48,7 @@ iced = { version = "0.14", default-features = false, features = [
     "tokio",
     "advanced-shaping",
 ] }
-keyring = { version = "3.6", features = ["windows-native"] }
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
 m3u8-rs = "6.0"
 misaki-rs = { version = "0.12", default-features = false, features = ["silver", "gb"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs"] }
@@ -80,7 +80,7 @@ sc-storage = { path = "crates/sc-storage" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-souvlaki = "0.9"
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
 symphonia = { version = "0.5", default-features = false, features = [
     "aac",
     "mp3",
@@ -94,7 +94,7 @@ symphonia = { version = "0.5", default-features = false, features = [
 tao = { version = "0.38", features = ["rwh_06"] }
 thiserror = "2.0"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync"] }
-tray-icon = "0.29"
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 url = "2.5"
 windows = { version = "0.62", features = [
     "Win32_Foundation",

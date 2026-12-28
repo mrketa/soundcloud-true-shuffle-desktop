@@ -92,15 +92,20 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
         }
         let current = std::env::current_exe()
             .map_err(|e| AuthError::Helper(format!("failed to get current exe: {e}")))?;
+        let helper_name = if cfg!(windows) {
+            "sc-login-helper.exe"
+        } else {
+            "sc-login-helper"
+        };
         let sibling = current
             .parent()
             .ok_or_else(|| AuthError::Helper("current exe has no parent directory".to_string()))?
-            .join("sc-login-helper.exe");
+            .join(helper_name);
         if sibling.exists() {
             Ok(sibling)
         } else {
             Err(AuthError::Helper(format!(
-                "sibling sc-login-helper.exe not found at {}",
+                "sibling {helper_name} not found at {}",
                 sibling.display()
             )))
         }

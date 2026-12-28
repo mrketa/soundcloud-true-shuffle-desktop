@@ -29,4 +29,6 @@ serde_json.workspace = true
 symphonia.workspace = true
 tokio.workspace = true
 url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows.workspace = true

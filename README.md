@@ -5,12 +5,14 @@
 <h1 align="center">SoundCloud True Shuffle Desktop</h1>
 
 <p align="center">
-  A lightweight, native Rust SoundCloud player for Windows — built for true collection-wide shuffle, gapless dual-deck audio, low RAM while gaming, and optional local AI DJ transitions.
+  A lightweight, native Rust SoundCloud player for Windows, macOS, and Linux — built for true collection-wide shuffle, gapless dual-deck audio, low RAM while gaming, and optional local AI DJ transitions.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition_2024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024" />
-  <img src="https://img.shields.io/badge/Platform-Windows_x64-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/macOS-arm64%20%7C%20x64-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS arm64 and x64" />
+  <img src="https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x86_64" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT" />
 </p>
 
@@ -24,11 +26,11 @@
 
 - **Studio Matte Frameless UI, 10 Themes & 10 Languages** — Custom-drawn native `iced` interface with pure carbon surfaces, crisp `1px` hairline dividers, edge-to-edge top scrubber, collapsible sidebar, crisp Inter typography, virtualized 10,000+ track lists, **10 themes** (Obsidian, SoundCloud, Catppuccin Mocha/Macchiato/Latte, Tokyo Night, Dracula, Nord, Gruvbox Dark, Rosé Pine), and **10 languages + OS auto-detect** (`English`, `Deutsch`, `Español`, `Français`, `Português`, `Italiano`, `Polski`, `Русский`, `Türkçe`, `日本語`) with live UI & tray switching.
 - **Gaming / Low-RAM Tray Mode** — ~25–55 MB RAM during native playback and **0% GPU** when closed to the system tray (the render surface is torn down while audio, SMTC, and global hotkeys keep running).
-- **Lock-Free Dual-Deck WASAPI Audio** — Zero-alloc/zero-dealloc mixer built on `symphonia`, `rubato`, `rtrb`, and `cpal` WASAPI. Plays HLS AAC fMP4, Progressive/HLS MP3, and AES-128 streams with **Custom-Bézier Crossfade** (Linked/Split, 9 built-in + 20 custom presets), **5-Band biquad EQ** (6 built-in + 20 custom presets), **Auto-Level**, soft-clipping, **cubic perceptual volume** (`v³`), Sleep Timer, and automatic device-change recovery.
+- **Lock-Free Dual-Deck Audio** — Zero-alloc/zero-dealloc mixer built on `symphonia`, `rubato`, `rtrb`, and `cpal` (WASAPI / CoreAudio / ALSA-PulseAudio-PipeWire). Plays HLS AAC fMP4, Progressive/HLS MP3, and AES-128 streams with **Custom-Bézier Crossfade** (Linked/Split, 9 built-in + 20 custom presets), **5-Band biquad EQ** (6 built-in + 20 custom presets), **Auto-Level**, soft-clipping, **cubic perceptual volume** (`v³`), Sleep Timer, and automatic device-change recovery.
 - **True Shuffle & Queue Power** — Fisher–Yates collection-wide shuffle without repeat loops, multi-source deduplicated merge, background live-sync (`300 s`), Play-Next FIFO, Direct-Slot-Move, right-click context menus, History, Listening Stats (SQLite v2), and queue permalink export.
 - **True DJ + Opt-In Local AI DJ Voice** — Harmonic/energy transition optimizer (Camelot key, BPM, genre, artist spacing) with `/related` expansion and 1-click Dock/Queue **Vibe Switch** (Warmup, Peak Energy, Deep Flow, Discovery). Optionally enable local CPU-synthesized DJ voice announcements via `sc-dj-voice.exe` using **Kokoro 82M Studio HD** (~88 MB) or **KittenTTS Nano Fast Lite** (~26 MB) with **7 US/UK hosts** (Xavier, Maya, Bella, Cole, Puck, Emma, George), smooth music ducking, and **0 MB RAM when turned off**.
-- **On-Demand Low-RAM DRM Deck** — Plays SoundCloud Go+ Widevine tracks legally through a stripped, hidden WebView2 sidecar only when needed, with overlapping crossfade back to the native engine.
-- **Windows Integration** — Single-instance launch with wake signaling, Windows SMTC media keys & overlay, gaming-safe global hotkeys, Always-on-Top Mini-Player, autostart toggle, optional Discord Rich Presence (off by default), daily GitHub Releases update check, and Portable Mode (`portable.mode` / `portable.txt`).
+- **On-Demand Low-RAM DRM Deck** — Plays SoundCloud Go+ Widevine tracks legally through a stripped, hidden WebView sidecar only when needed (full WebView2 support on Windows; best-effort via WKWebView on macOS / WebKitGTK on Linux, depending on system CDM availability), with overlapping crossfade back to the native engine.
+- **Native Desktop Integration (Windows / macOS / Linux)** — Single-instance launch with wake signaling (Named Mutex/Event on Windows, Unix socket on macOS/Linux), system media controls (SMTC / Now Playing / MPRIS2), tray icon (`ksni` StatusNotifierItem on Linux, AppKit on macOS, Win32 on Windows), global hotkeys (best-effort on X11; pure Wayland restricts global grabs), Always-on-Top Mini-Player, Launch-at-Login toggle, optional Discord Rich Presence (off by default), daily GitHub Releases update check, and Portable Mode (`portable.mode` / `portable.txt`).
 
 ---
 
@@ -57,32 +59,45 @@
 
 ---
 
-## Quick Start & Build from Source
+## Installation & Build from Source
 
-### Prerequisites
+### Pre-Built Packages (on Releases)
 
-- **Windows 10/11 (x64)** with [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (preinstalled on modern Windows 10/11)
-- **Rust stable** (`x86_64-pc-windows-msvc`) — no `cmake`, `nasm`, `perl`, `clang`, or `ninja` required (`reqwest` uses Windows SChannel via `native-tls`, and `rusqlite` uses `bundled`)
-- Optional: **Inno Setup 6** (`ISCC.exe`) for building the `.exe` installer
-- Optional (on clean Windows machines): **Microsoft Visual C++ Redistributable (x64)** if a runtime DLL (`VCRUNTIME140.dll` / `MSVCP140.dll`) is reported missing
+- **Windows (x64):** `win64-setup.exe` (11-language Inno Setup installer), `win64-portable.zip`, or `win64.zip`.
+- **macOS (arm64 / x86_64):** `.dmg` disk image (drag into `/Applications`). Because builds are ad-hoc signed without an Apple Developer ID, run `xattr -cr "/Applications/SoundCloud True Shuffle Desktop.app"` once (or right-click → Open) if Gatekeeper blocks first launch.
+- **Linux (x86_64):** `.deb` (Debian/Ubuntu/Mint), `.AppImage`, or portable `.tar.gz`. Requires `libasound2`, `libgtk-3-0`, `libwebkit2gtk-4.1-0`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, and `libssl3`. On minimal window managers without a D-Bus Secret Service daemon, session tokens fall back to a `0600` file under `~/.local/share/sc-desktop-player/session.json`.
+
+> **DRM Note across OSes:** Non-DRM tracks (HLS AAC, MP3, AES-128) play natively on Windows, macOS, and Linux with full EQ/Crossfade/Auto-Level. Widevine-protected SoundCloud Go+ tracks rely on the host WebView's CDM: WebView2 works out of the box on Windows, whereas macOS (WKWebView) and Linux (WebKitGTK) vary by system codec/DRM support.
+
+### Build Prerequisites
+
+- **Windows 10/11 (x64):** [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (preinstalled on modern Windows 10/11), Rust stable (`x86_64-pc-windows-msvc`), optional **Inno Setup 6** (`ISCC.exe`).
+- **macOS 12+ (arm64 / x86_64):** Xcode Command Line Tools (`xcode-select --install`), Rust stable. Uses system WKWebView, Keychain, CoreAudio, and `sips`/`iconutil`/`hdiutil`.
+- **Linux (Ubuntu/Debian example):**
+  ```bash
+  sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+    libxdo-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libssl-dev pkg-config
+  ```
 
 ### Build, Test & Package
 
 ```powershell
-# Run workspace unit and regression tests
+# Windows: test, build & package
 cargo test --workspace
-
-# Build optimized release binaries
 cargo build --release --workspace
-
-# Optional: regenerate multi-resolution packaging/icon.ico (stdlib-only Python)
 python packaging\generate_icon.py
-
-# Build portable & standard ZIPs (+ Inno Setup installer if ISCC.exe is installed) and SHA256SUMS.txt
 powershell -ExecutionPolicy Bypass -File packaging\build-release.ps1
 ```
 
-> **Portable Mode:** Place an empty `portable.mode` (or `portable.txt`) file next to `sc-desktop-player.exe` to store settings, SQLite library, stats, exports, artwork cache, and optional AI DJ Voice models under `.\data\`. Otherwise data lives in `%LOCALAPPDATA%\sc-desktop-player\`.
+```bash
+# macOS: build .app + .dmg
+bash packaging/build-macos.sh
+
+# Linux: build .deb + .tar.gz (+ .AppImage if appimagetool is installed)
+bash packaging/build-linux.sh
+```
+
+> **Portable Mode:** Place an empty `portable.mode` (or `portable.txt`) file next to `sc-desktop-player` to store settings, SQLite library, stats, exports, artwork cache, and optional AI DJ Voice models under `./data/`.
 
 ---
 
@@ -117,7 +132,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build-release.ps1
 
 ## Privacy & Security
 
-- **Encrypted Credential Storage:** SoundCloud session tokens are stored exclusively in Windows Credential Manager (service: `sc-desktop-player`) split into `<= 2,000`-byte entries.
+- **Encrypted Credential Storage:** SoundCloud session tokens are stored in Windows Credential Manager, macOS Keychain, or Linux Secret Service (service: `sc-desktop-player`, split into `<= 2,000`-byte entries; minimal Linux WMs without Secret Service fall back to a `0600` JSON file).
 - **Transparent Option B Writes:** All reads and normal playback run natively in Rust. User-initiated write actions (Like/Unlike, Save Playlist, or verification prompts) open a visible, user-controlled WebView2 window seeded with your session on `soundcloud.com`. No hidden browser automation, no CAPTCHA or anti-bot bypass.
 - **Strict DataDome `403` Guard:** Any `403` anti-bot challenge halts immediately without retrying and lets the user resolve it directly.
 - **Zero Telemetry:** No analytics, tracking beacons, or external reporting.

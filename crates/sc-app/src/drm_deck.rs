@@ -647,17 +647,22 @@ impl Drop for DrmDeck {
 }
 
 fn resolve_helper_exe() -> Result<PathBuf, String> {
+    let helper_name = if cfg!(windows) {
+        "sc-login-helper.exe"
+    } else {
+        "sc-login-helper"
+    };
     let current =
         std::env::current_exe().map_err(|e| format!("failed to get current exe: {e}"))?;
     let sibling = current
         .parent()
         .ok_or_else(|| "current exe has no parent directory".to_string())?
-        .join("sc-login-helper.exe");
+        .join(helper_name);
     if sibling.exists() {
         Ok(sibling)
     } else {
         Err(format!(
-            "sibling sc-login-helper.exe not found at {}",
+            "sibling {helper_name} not found at {}",
             sibling.display()
         ))
     }
