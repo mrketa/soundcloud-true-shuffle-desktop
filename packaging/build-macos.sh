@@ -107,6 +107,12 @@ if [[ -f "$ROOT_DIR/packaging/logo.png" ]] && command -v sips >/dev/null 2>&1 &&
 fi
 rm -rf "$ICONSET_DIR"
 
+if [[ "$ARCH_LABEL" == "arm64" ]]; then
+  MIN_MACOS="13.4"
+else
+  MIN_MACOS="12.0"
+fi
+
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -133,7 +139,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>${MIN_MACOS}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSHumanReadableCopyright</key>
