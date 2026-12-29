@@ -120,7 +120,27 @@ fn process_memory_and_handles() -> (f64, u32) {
     (private_mb, handles)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn process_memory_and_handles() -> (f64, u32) {
+    let mut rss_anon_kb: Option<u64> = None;
+    let mut vm_rss_kb: Option<u64> = None;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                rss_anon_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                vm_rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            }
+        }
+    }
+    let kb = rss_anon_kb.or(vm_rss_kb).unwrap_or(0);
+    let handles = std::fs::read_dir("/proc/self/fd")
+        .map(|iter| iter.filter_map(Result::ok).count() as u32)
+        .unwrap_or(0);
+    (kb as f64 / 1024.0, handles)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_memory_and_handles() -> (f64, u32) {
     (0.0, 0)
 }
@@ -306,7 +326,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
     assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
     assert_eq!(total_rt_allocs, 0, "unexpected RT heap allocations");
     assert_eq!(total_rt_deallocs, 0, "unexpected RT heap deallocations");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         assert!(
             mem_delta_mb < 8.0,

@@ -289,6 +289,7 @@ Exec=\"{escaped}\"\n\
 Icon=soundcloud-true-shuffle-desktop\n\
 Terminal=false\n\
 Categories=AudioVideo;Audio;Player;\n\
+StartupWMClass=soundcloud-true-shuffle-desktop\n\
 X-GNOME-Autostart-enabled=true\n"
     )
 }
@@ -463,6 +464,7 @@ mod tests {
 
         let desktop = format_linux_desktop_entry("/usr/lib/sc/sc-desktop-player");
         assert!(desktop.contains("Exec=\"/usr/lib/sc/sc-desktop-player\""));
+        assert!(desktop.contains("StartupWMClass=soundcloud-true-shuffle-desktop"));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
     }
 

@@ -54,6 +54,7 @@ iced = { version = "0.14", default-features = false, features = [
     "wayland",
 ] }
 keyring = { version = "3.6", features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
+libc = "0.2"
 m3u8-rs = "6.0"
 misaki-rs = { version = "0.12", default-features = false, features = ["silver", "gb"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs"] }

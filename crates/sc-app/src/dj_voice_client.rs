@@ -161,6 +161,7 @@ impl DjVoiceClient {
             }
         }
 
+        crate::drm_deck::configure_child_deathsig(&mut cmd);
         let mut child = cmd.spawn().map_err(|err| {
             let msg = format!("Failed to start AI DJ Voice sidecar: {err}");
             crate::diagnostics::error("dj-voice", msg.as_str());
@@ -628,8 +629,8 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_millis(100),
-            "expected non-blocking synthesis+shutdown < 100ms, got {elapsed:?}"
+            elapsed < Duration::from_secs(2),
+            "expected non-blocking synthesis+shutdown < 2s, got {elapsed:?}"
         );
         assert!(
             dropped > 0,

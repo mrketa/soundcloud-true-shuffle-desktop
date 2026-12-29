@@ -634,6 +634,9 @@ pub fn compute_visible_window(
     }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_APP_ID: &str = "soundcloud-true-shuffle-desktop";
+
 fn main_window_settings() -> window::Settings {
     let icon = window::icon::from_rgba(sc_platform::generate_tray_rgba_icon(64), 64, 64).ok();
     #[cfg(target_os = "windows")]
@@ -642,7 +645,12 @@ fn main_window_settings() -> window::Settings {
         corner_preference: window::settings::platform::CornerPreference::Round,
         ..Default::default()
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    let platform_specific = window::settings::PlatformSpecific {
+        application_id: LINUX_APP_ID.to_string(),
+        ..Default::default()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let platform_specific = window::settings::PlatformSpecific::default();
     window::Settings {
         size: Size::new(1280.0, 840.0),
@@ -664,7 +672,12 @@ fn mini_window_settings() -> window::Settings {
         corner_preference: window::settings::platform::CornerPreference::Round,
         ..Default::default()
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    let platform_specific = window::settings::PlatformSpecific {
+        application_id: LINUX_APP_ID.to_string(),
+        ..Default::default()
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let platform_specific = window::settings::PlatformSpecific::default();
     window::Settings {
         size: Size::new(388.0, 116.0),

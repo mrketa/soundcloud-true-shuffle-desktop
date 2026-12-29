@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,7 @@ const STALE_DRM_DIR_MAX_AGE: Duration = Duration::from_secs(300);
 #[cfg(windows)]
 pub(crate) fn attach_child_to_kill_job(child: &Child) {
     use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -55,6 +56,28 @@ pub(crate) fn attach_child_to_kill_job(child: &Child) {
 
 #[cfg(not(windows))]
 pub(crate) fn attach_child_to_kill_job(_child: &Child) {}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_child_deathsig(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let parent_pid = unsafe { libc::getpid() };
+    // Safety: pre_exec only invokes async-signal-safe syscalls (prctl, getppid, raise).
+    // Callers (DrmDeck::ensure_warm, DjVoiceClient::ensure_started) run on the main UI thread.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_child_deathsig(_cmd: &mut Command) {}
 
 /// Best-effort cleanup of stale `sc-desktop-drm-wv2-*` profile directories left behind by crashes.
 pub fn sweep_stale_drm_temp_dirs() {
@@ -427,6 +450,7 @@ impl DrmDeck {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
 
+        configure_child_deathsig(&mut cmd);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {

@@ -131,7 +131,7 @@ Exec=${PKG_ID}
 Icon=${PKG_ID}
 Terminal=false
 Categories=AudioVideo;Audio;Player;
-StartupWMClass=sc-desktop-player
+StartupWMClass=${PKG_ID}
 EOF
 
 cp "$ICON_STAGE/128.png" "$DEB_STAGE/usr/share/icons/hicolor/128x128/apps/${PKG_ID}.png"
@@ -148,6 +148,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: mrketa <https://github.com/mrketa/soundcloud-true-shuffle-desktop>
 Depends: libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libssl3t64 | libssl3
+Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-alsa | gstreamer1.0-pulseaudio | pipewire-alsa
 Description: Native low-RAM SoundCloud desktop player with True Shuffle and True DJ
  Lightweight Rust SoundCloud client featuring native audio playback, 5-band EQ,
  Bezier crossfade curves, True Shuffle queueing, and opt-in local AI DJ voice.
@@ -186,6 +187,7 @@ Exec=sc-desktop-player
 Icon=${PKG_ID}
 Terminal=false
 Categories=AudioVideo;Audio;Player;
+StartupWMClass=${PKG_ID}
 EOF
   cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

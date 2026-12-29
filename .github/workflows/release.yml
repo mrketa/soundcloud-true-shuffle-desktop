@@ -74,12 +74,19 @@ jobs:
 
   build-linux:
     runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
     steps:
-      - uses: actions/checkout@v4
       - name: Install Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            ca-certificates \
+            git \
             libasound2-dev \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
@@ -89,15 +96,20 @@ jobs:
             libwayland-dev \
             libssl-dev \
             pkg-config \
-            curl \
             file \
             python3-pil \
             desktop-file-utils
+      - uses: actions/checkout@v4
+      - name: Install Rust stable toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Download appimagetool
         run: |
           curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x /tmp/appimagetool
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build Linux packages (.deb, .AppImage, .tar.gz)
         env:

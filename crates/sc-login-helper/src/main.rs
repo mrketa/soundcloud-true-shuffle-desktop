@@ -1937,6 +1937,24 @@ fn install_drm_resource_filter(_wv: &WebView) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_drm_webview(wv: &WebView) {
+    use webkit2gtk::{HardwareAccelerationPolicy, SettingsExt, WebViewExt};
+    use wry::WebViewExtUnix;
+
+    let gtk_wv = wv.webview();
+    if let Some(settings) = WebViewExt::settings(&gtk_wv) {
+        settings.set_auto_load_images(false);
+        settings.set_enable_page_cache(false);
+        settings.set_enable_webgl(false);
+        settings.set_media_playback_requires_user_gesture(false);
+        settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_linux_drm_webview(_wv: &WebView) {}
+
 fn run_drm_player(args: Args) -> Result<()> {
     use std::io::BufRead;
 
@@ -1976,6 +1994,7 @@ fn run_drm_player(args: Args) -> Result<()> {
     let mut web_context = WebContext::new(Some(user_data_dir.clone()));
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url("about:blank")
+        .with_autoplay(true)
         .with_clipboard(false)
         .with_devtools(false)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -2050,6 +2069,7 @@ fn run_drm_player(args: Args) -> Result<()> {
         let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
     }
 
+    configure_linux_drm_webview(&webview);
     if let Err(err) = install_drm_resource_filter(&webview) {
         eprintln!("Warning: DRM resource filter setup failed: {err:#}");
     }

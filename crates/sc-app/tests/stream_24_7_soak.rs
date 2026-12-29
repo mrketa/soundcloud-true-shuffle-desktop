@@ -93,7 +93,46 @@ fn sample_metrics() -> ProcMetrics {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_kb_and_threads(status: &str) -> (f64, u32) {
+    let mut rss_anon_kb: Option<u64> = None;
+    let mut vm_rss_kb: Option<u64> = None;
+    let mut threads: u32 = 0;
+
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("RssAnon:") {
+            rss_anon_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            vm_rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            threads = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+
+    let kb = rss_anon_kb.or(vm_rss_kb).unwrap_or(0);
+    (kb as f64 / 1024.0, threads)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_metrics() -> ProcMetrics {
+    let (private_mb, threads) = std::fs::read_to_string("/proc/self/status")
+        .map(|s| parse_proc_status_kb_and_threads(&s))
+        .unwrap_or((0.0, 0));
+    let handles = std::fs::read_dir("/proc/self/fd")
+        .map(|iter| iter.filter_map(Result::ok).count() as u32)
+        .unwrap_or(0);
+    ProcMetrics {
+        private_mb,
+        handles,
+        threads,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn sample_metrics() -> ProcMetrics {
     ProcMetrics {
         private_mb: 0.0,
@@ -849,4 +888,26 @@ sc.on("track_changed", () => {
         m_warm.threads,
         m_end.threads
     );
+}
+
+#[test]
+fn parses_linux_proc_self_status_metrics() {
+    let with_anon = "\
+Name:\tsc-test
+VmRSS:\t   40960 kB
+RssAnon:\t   12288 kB
+Threads:\t14
+";
+    let (mb, threads) = parse_proc_status_kb_and_threads(with_anon);
+    assert!((mb - 12.0).abs() < 1e-6);
+    assert_eq!(threads, 14);
+
+    let fallback_vmrss = "\
+Name:\tsc-test
+VmRSS:\t   20480 kB
+Threads:\t7
+";
+    let (mb2, threads2) = parse_proc_status_kb_and_threads(fallback_vmrss);
+    assert!((mb2 - 20.0).abs() < 1e-6);
+    assert_eq!(threads2, 7);
 }
