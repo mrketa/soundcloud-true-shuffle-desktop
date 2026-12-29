@@ -29,6 +29,25 @@ const MAX_REQUEST_STEPS: usize = 10;
 const MAX_BUNDLE_CANDIDATES: usize = 5;
 const TRANSIENT_BACKOFF_MS: [u64; 2] = [300, 1000];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRecoveryMode {
+    None,
+    OAuthOnly,
+    Full,
+}
+
+/// Strips query strings, fragments, and userinfo from a URL before including it in errors so
+/// `client_id`, `track_authorization`, `secret_token`, or signed params never leak.
+pub fn redact_url_for_error(raw: &str) -> String {
+    if let Ok(url) = Url::parse(raw) {
+        if let Some(host) = url.host_str() {
+            return format!("{}://{}{}", url.scheme(), host, url.path());
+        }
+        return url.path().to_string();
+    }
+    raw.split(['?', '#']).next().unwrap_or(raw).to_string()
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct TestEndpoints {
@@ -292,7 +311,6 @@ impl<S: CredentialStore> ScClient<S> {
         }
         if let Some((next_cid, next_av)) = self.client_ids.pop_next_candidate() {
             self.client_ids.set_active(next_cid.clone(), next_av);
-            self.persist_client_id_and_version(&next_cid);
             return Ok(next_cid);
         }
         let candidates = self.discover_candidates().await?;
@@ -301,7 +319,6 @@ impl<S: CredentialStore> ScClient<S> {
             return Err(ApiError::ClientIdMissing);
         };
         self.client_ids.set_active(cid.clone(), av);
-        self.persist_client_id_and_version(&cid);
         Ok(cid)
     }
 
@@ -349,11 +366,30 @@ impl<S: CredentialStore> ScClient<S> {
         include_auth: bool,
         global_auth_recovery: bool,
     ) -> Result<ApiRawResponse, ApiError> {
+        let recovery = if global_auth_recovery {
+            AuthRecoveryMode::Full
+        } else {
+            AuthRecoveryMode::None
+        };
+        self.request_json_with_recovery(method, path_or_url, extra_query, include_auth, recovery)
+            .await
+    }
+
+    pub async fn request_json_with_recovery(
+        &mut self,
+        method: Method,
+        path_or_url: &str,
+        extra_query: &[(&str, String)],
+        include_auth: bool,
+        recovery: AuthRecoveryMode,
+    ) -> Result<ApiRawResponse, ApiError> {
         let mut oauth_refreshed = false;
         let mut jwt_fallback_tried = false;
         let mut bundle_discovery_tried = false;
         let mut transient_retries = 0usize;
         let mut original_cid: Option<String> = None;
+        let mut original_app_version: Option<String> = None;
+        let mut newly_rejected: Vec<String> = Vec::new();
 
         for _attempt in 0..MAX_REQUEST_STEPS {
             let cid = self.ensure_client_id().await?;
@@ -409,7 +445,7 @@ impl<S: CredentialStore> ScClient<S> {
                 return Ok(raw);
             }
             if raw.status == 404 {
-                return Err(ApiError::NotFound(path_or_url.to_string()));
+                return Err(ApiError::NotFound(redact_url_for_error(path_or_url)));
             }
             if method == Method::GET
                 && (raw.status == 429 || (500..=504).contains(&raw.status))
@@ -422,7 +458,7 @@ impl<S: CredentialStore> ScClient<S> {
                 transient_retries += 1;
                 continue;
             }
-            if raw.status == 401 && global_auth_recovery {
+            if raw.status == 401 && recovery != AuthRecoveryMode::None {
                 // Refresh OAuth FIRST before blacklisting/rotating client_id.
                 if include_auth
                     && !oauth_refreshed
@@ -472,8 +508,16 @@ impl<S: CredentialStore> ScClient<S> {
                     }
                 }
 
+                if recovery == AuthRecoveryMode::OAuthOnly {
+                    return Err(ApiError::Unauthorized);
+                }
+
                 if original_cid.is_none() {
                     original_cid = Some(cid.clone());
+                    original_app_version = self.client_ids.app_version().map(str::to_string);
+                }
+                if !self.client_ids.rejected().contains(&cid) {
+                    newly_rejected.push(cid.clone());
                 }
                 self.client_ids.mark_global_failure(&cid, true);
 
@@ -499,9 +543,13 @@ impl<S: CredentialStore> ScClient<S> {
                         }
                     }
                 }
-                // Restore original client_id if rotation found nothing better.
+                // Restore original client_id/app_version and undo newly_rejected if exhausted.
                 if let Some(orig) = original_cid {
-                    self.client_ids.set_active(orig, None);
+                    self.client_ids.restore_after_exhaustion(
+                        orig,
+                        original_app_version,
+                        &newly_rejected,
+                    );
                 }
                 return Err(ApiError::Unauthorized);
             }
@@ -515,6 +563,10 @@ impl<S: CredentialStore> ScClient<S> {
             });
         }
 
+        if let Some(orig) = original_cid {
+            self.client_ids
+                .restore_after_exhaustion(orig, original_app_version, &newly_rejected);
+        }
         Err(ApiError::Unauthorized)
     }
 }
@@ -541,7 +593,7 @@ pub fn build_api_v2_url(
     {
         return Err(ApiError::InvalidUrl(format!(
             "refused non-api-v2 URL: {}",
-            url.as_str()
+            redact_url_for_error(url.as_str())
         )));
     }
 
@@ -627,7 +679,8 @@ fn build_test_url(
         path_or_url.to_string()
     } else if path_or_url.starts_with("https://") || path_or_url.starts_with("http://") {
         return Err(ApiError::InvalidUrl(format!(
-            "refused unexpected test URL: {path_or_url}"
+            "refused unexpected test URL: {}",
+            redact_url_for_error(path_or_url)
         )));
     } else {
         format!("{base}/{}", path_or_url.trim_start_matches('/'))
@@ -1003,10 +1056,11 @@ mod tests {
 
     #[tokio::test]
     async fn retries_get_on_503_and_never_retries_datadome_challenge() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
         let (base, seen) = spawn_mock_server(move |path, _, _| {
             if path.starts_with("/flaky") {
-                static HIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                if HIT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     return MockResp::json(503, "busy");
                 }
                 return MockResp::json(200, r#"{"recovered":true}"#);
@@ -1054,5 +1108,121 @@ mod tests {
             seen.lock().unwrap().iter().filter(|s| s.starts_with("/dd")).count(),
             1
         );
+    }
+
+    #[test]
+    fn redacts_query_fragments_and_userinfo_in_error_urls() {
+        assert_eq!(
+            redact_url_for_error(
+                "https://api-v2.soundcloud.com/media/1/stream/hls?client_id=SECRET&track_authorization=TOK#frag"
+            ),
+            "https://api-v2.soundcloud.com/media/1/stream/hls"
+        );
+        assert_eq!(
+            redact_url_for_error("https://user:pass@evil.example/me?secret_token=XYZ"),
+            "https://evil.example/me"
+        );
+        assert_eq!(
+            redact_url_for_error("/tracks?ids=123&token=ABC#top"),
+            "/tracks"
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_full_rotation_restores_original_client_id_and_app_version() {
+        let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_srv = Arc::clone(&base_slot);
+        let (base, _) = spawn_mock_server(move |path, _, _| {
+            let b = base_srv.lock().unwrap().clone();
+            if path.starts_with("/refresh") {
+                return MockResp::json(200, "{}");
+            }
+            if path.starts_with("/discover") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                    body: format!(
+                        r#"<script>__sc_version="777777"</script><script src="{b}/app.js"></script>"#
+                    ),
+                };
+            }
+            if path.starts_with("/app.js") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![("Content-Type".to_string(), "application/javascript".to_string())],
+                    body: r#"const cfg={client_id:"bundleClientId_CCCCCCCC"};"#.to_string(),
+                };
+            }
+            MockResp::json(401, "{}")
+        })
+        .await;
+        *base_slot.lock().unwrap() = base.clone();
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(fake_jwt(r#"{"client_id":"jwtClientId_BBBBBBBB"}"#)),
+            meta: SessionMeta {
+                client_id: Some("origClientId_AAAAAAAA".to_string()),
+                app_version: Some("111111".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store).unwrap().with_test_endpoints(TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        });
+
+        let err = client
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unauthorized));
+        assert_eq!(client.client_id(), Some("origClientId_AAAAAAAA"));
+        assert_eq!(client.app_version(), Some("111111"));
+        assert!(client.client_ids.rejected().is_empty());
+    }
+
+    #[tokio::test]
+    async fn not_found_and_invalid_url_errors_redact_sensitive_query_params() {
+        let (base, _) = spawn_mock_server(|_, _, _| MockResp::json(404, "{}")).await;
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            meta: SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store).unwrap().with_test_endpoints(TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        });
+
+        let nf = client
+            .request_json(
+                Method::GET,
+                &format!("{base}/media/1/hls?track_authorization=SUPER_SECRET&client_id=CID_SECRET#f"),
+                &[],
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        let nf_msg = nf.to_string();
+        assert!(!nf_msg.contains("SUPER_SECRET"));
+        assert!(!nf_msg.contains("CID_SECRET"));
+        assert!(nf_msg.contains("/media/1/hls"));
+
+        let inv = build_api_v2_url(
+            "https://evil.example/x?secret_token=TOP_SECRET",
+            "cid12345",
+            None,
+            "en",
+            &[],
+        )
+        .unwrap_err();
+        assert!(!inv.to_string().contains("TOP_SECRET"));
+        assert!(inv.to_string().contains("https://evil.example/x"));
     }
 }

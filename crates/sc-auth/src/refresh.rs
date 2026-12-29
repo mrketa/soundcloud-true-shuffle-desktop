@@ -49,7 +49,7 @@ pub async fn refresh_oauth_token_at(
     let resp = req
         .send()
         .await
-        .map_err(|e| AuthError::Http(e.to_string()))?;
+        .map_err(|e| AuthError::Http(e.without_url().to_string()))?;
     let status = resp.status().as_u16();
     let x_dd_b = resp
         .headers()
@@ -265,10 +265,12 @@ mod tests {
             "session",
             "__Host-session",
             "csrf_token",
+            "xsrf-token",
             "sc_anonymous_id",
             "sc_tracking_anonymous_id",
             "sc_auth",
             "sc_auth_xyz",
+            "SC_AUTH_UPPER",
         ] {
             assert!(is_refresh_cookie_name(name), "expected match for {name}");
         }

@@ -168,6 +168,23 @@ impl ClientIdPool {
         }
         None
     }
+
+    /// Restores the original `(client_id, app_version)` and un-rejects any IDs added during a
+    /// failed full-rotation attempt so transient/account-level 401s do not poison valid IDs.
+    pub fn restore_after_exhaustion(
+        &mut self,
+        original_cid: String,
+        original_app_version: Option<String>,
+        newly_rejected: &[String],
+    ) {
+        for cid in newly_rejected {
+            self.rejected.remove(cid);
+        }
+        if sc_auth::is_valid_client_id(&original_cid) {
+            self.active = Some(original_cid);
+        }
+        self.app_version = original_app_version.filter(|s| !s.trim().is_empty());
+    }
 }
 
 pub fn extract_sc_version_from_html(html: &str) -> Option<String> {

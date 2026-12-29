@@ -11,7 +11,7 @@ use sc_model::{
 use serde_json::Value;
 use url::Url;
 
-use crate::{ApiError, ScClient};
+use crate::{ApiError, AuthRecoveryMode, ScClient, redact_url_for_error};
 
 const TRACKS_BATCH_SIZE: usize = 50;
 
@@ -121,8 +121,12 @@ impl<S: CredentialStore> ScClient<S> {
     }
 
     pub async fn fetch_system_playlist(&mut self, urn_or_url: &str) -> Result<Playlist, ApiError> {
-        let urn = extract_system_playlist_urn(urn_or_url)
-            .ok_or_else(|| ApiError::InvalidUrl(format!("not a system playlist: {urn_or_url}")))?;
+        let urn = extract_system_playlist_urn(urn_or_url).ok_or_else(|| {
+            ApiError::InvalidUrl(format!(
+                "not a system playlist: {}",
+                redact_url_for_error(urn_or_url)
+            ))
+        })?;
         let raw = self
             .request_json(
                 Method::GET,
@@ -473,7 +477,12 @@ impl<S: CredentialStore> ScClient<S> {
             {
                 remaining
                     .iter()
-                    .position(|(_, enc, _)| *enc == StreamEncryption::Progressive)
+                    .position(|(t, enc, _)| !t.snipped && *enc == StreamEncryption::Progressive)
+                    .or_else(|| {
+                        remaining
+                            .iter()
+                            .position(|(_, enc, _)| *enc == StreamEncryption::Progressive)
+                    })
                     .unwrap_or(0)
             } else if resolved.len() == 1
                 && pref == StreamPreference::Auto
@@ -482,7 +491,12 @@ impl<S: CredentialStore> ScClient<S> {
             {
                 remaining
                     .iter()
-                    .position(|(_, enc, _)| *enc == StreamEncryption::HlsPlain)
+                    .position(|(t, enc, _)| !t.snipped && *enc == StreamEncryption::HlsPlain)
+                    .or_else(|| {
+                        remaining
+                            .iter()
+                            .position(|(_, enc, _)| *enc == StreamEncryption::HlsPlain)
+                    })
                     .unwrap_or(0)
             } else {
                 0
@@ -511,8 +525,13 @@ impl<S: CredentialStore> ScClient<S> {
                 }
             }
             let include_auth = self.session.is_logged_in();
+            let recovery = if include_auth {
+                AuthRecoveryMode::OAuthOnly
+            } else {
+                AuthRecoveryMode::None
+            };
             let attempt = self
-                .request_json(Method::GET, ep.as_str(), &[], include_auth, true)
+                .request_json_with_recovery(Method::GET, ep.as_str(), &[], include_auth, recovery)
                 .await;
             let raw = match attempt {
                 Ok(r) => r,
@@ -1008,5 +1027,150 @@ mod tests {
             store.load().unwrap().oauth_token.as_deref(),
             Some(new_tok.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn per_track_401_does_not_blacklist_client_id_or_scrape_bundles() {
+        let (base, seen) = crate::tests::spawn_mock_server(move |path, _, _| {
+            if path.starts_with("/refresh") {
+                return crate::tests::MockResp::json(200, "{}");
+            }
+            if path.starts_with("/discover") {
+                panic!("per-track 401 must not trigger bundle discovery");
+            }
+            crate::tests::MockResp::json(401, "{}")
+        })
+        .await;
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            oauth_token: Some(crate::tests::fake_jwt(r#"{"client_id":"validClientId_123456"}"#)),
+            refresh_cookies: Some("oauth_refresh_token=r1".to_string()),
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let track = Track {
+            id: 11,
+            title: "Private Track".to_string(),
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![sc_model::Transcoding {
+                    url: format!("{base}/media/11/stream/hls"),
+                    preset: "aac_160k".to_string(),
+                    format: Some(sc_model::TranscodingFormat {
+                        protocol: "hls".to_string(),
+                        mime_type: "audio/mp4".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let err = client
+            .resolve_playable_streams(&track, StreamPreference::Auto)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unauthorized));
+        assert_eq!(client.client_id(), Some("validClientId_123456"));
+        assert!(client.client_ids.rejected().is_empty());
+        assert!(seen.lock().unwrap().iter().any(|s| s.starts_with("/refresh")));
+        assert!(!seen.lock().unwrap().iter().any(|s| s.starts_with("/discover")));
+    }
+
+    #[tokio::test]
+    async fn backup_selection_prefers_non_snipped_progressive_over_snipped() {
+        let (base, seen) = crate::tests::spawn_mock_server(|path, _, _| {
+            if path.starts_with("/media/12/hls") {
+                return crate::tests::MockResp::json(
+                    200,
+                    r#"{"url":"https://cf.sndcdn.com/hls_full.m3u8"}"#,
+                );
+            }
+            if path.starts_with("/media/12/prog_full") {
+                return crate::tests::MockResp::json(
+                    200,
+                    r#"{"url":"https://cf.sndcdn.com/prog_full.mp3"}"#,
+                );
+            }
+            if path.starts_with("/media/12/prog_snip") {
+                panic!("should prefer non-snipped progressive fallback over snipped");
+            }
+            crate::tests::MockResp::json(404, "{}")
+        })
+        .await;
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let track = Track {
+            id: 12,
+            title: "Snip Backup Test".to_string(),
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/12/hls"),
+                        preset: "aac_160k".to_string(),
+                        snipped: false,
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "hls".to_string(),
+                            mime_type: "audio/mp4".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/12/prog_snip"),
+                        preset: "mp3_1_0".to_string(),
+                        snipped: true,
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "progressive".to_string(),
+                            mime_type: "audio/mpeg".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/12/prog_full"),
+                        preset: "mp3_1_0".to_string(),
+                        snipped: false,
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "progressive".to_string(),
+                            mime_type: "audio/mpeg".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+
+        let streams = client
+            .resolve_playable_streams(&track, StreamPreference::Auto)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].url, "https://cf.sndcdn.com/hls_full.m3u8");
+        assert_eq!(streams[1].url, "https://cf.sndcdn.com/prog_full.mp3");
+        assert!(!seen.lock().unwrap().iter().any(|s| s.starts_with("/media/12/prog_snip")));
     }
 }

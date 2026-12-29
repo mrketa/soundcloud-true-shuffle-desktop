@@ -351,19 +351,21 @@ pub fn is_valid_client_id(s: &str) -> bool {
 }
 
 pub fn is_refresh_cookie_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         "oauth_refresh_token"
             | "sc_refresh_token"
             | "refresh_token"
             | "sc_session"
             | "sc_session_id"
             | "session"
-            | "__Host-session"
+            | "__host-session"
             | "csrf_token"
+            | "xsrf-token"
             | "sc_anonymous_id"
             | "sc_tracking_anonymous_id"
-    ) || name.starts_with("sc_auth")
+    ) || lower.starts_with("sc_auth")
 }
 
 pub fn mask_secret(secret: &str) -> String {
