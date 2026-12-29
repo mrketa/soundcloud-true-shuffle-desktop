@@ -2619,9 +2619,11 @@ mod tests {
             .build()
             .unwrap();
         let http = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
-        let wav = make_wav_bytes(48_000, 9_600);
+        let wav = make_wav_bytes(48_000, 48_000);
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_s = Arc::clone(&hits);
+        let seek_release = Arc::new(tokio::sync::Notify::new());
+        let seek_release_accept = Arc::clone(&seek_release);
 
         let (addr, _srv) = rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2633,13 +2635,13 @@ mod tests {
                     };
                     let wav = wav.clone();
                     let hits_s = Arc::clone(&hits_s);
+                    let seek_release_s = Arc::clone(&seek_release_accept);
                     tokio::spawn(async move {
                         let mut req_buf = [0u8; 512];
                         let _ = sock.read(&mut req_buf).await;
-                        let hit = hits_s.fetch_add(1, Ordering::Relaxed);
+                        let hit = hits_s.fetch_add(1, Ordering::AcqRel);
                         if hit >= 1 {
-                            // Simulate slow seek response before body starts.
-                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            seek_release_s.notified().await;
                         }
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2653,7 +2655,8 @@ mod tests {
             (addr, task)
         });
 
-        let (prod, cons) = rtrb::RingBuffer::<f32>::new(48_000 * 2);
+        const RING_CAP: usize = 16_384;
+        let (prod, cons) = rtrb::RingBuffer::<f32>::new(RING_CAP);
         let swapped = Arc::new(Mutex::new(Vec::<usize>::new()));
         let swapped_cb = Arc::clone(&swapped);
         let handle = spawn_decoder_worker(
@@ -2670,7 +2673,7 @@ mod tests {
                 priority: 0,
             }),
             48_000,
-            48_000 * 2,
+            RING_CAP,
             prod,
             Box::new(move |new_c| {
                 swapped_cb.lock().unwrap().push(new_c.slots());
@@ -2684,6 +2687,21 @@ mod tests {
         }
         assert!(cons.slots() > 0);
         assert!(handle.request_seek(0.05));
+
+        let seek_req_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while hits.load(Ordering::Acquire) < 2 && std::time::Instant::now() < seek_req_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(hits.load(Ordering::Acquire) >= 2);
+        assert!(
+            swapped.lock().unwrap().is_empty(),
+            "on_seek_swap must not fire before seek response delivers audio frames"
+        );
+        assert!(
+            !cons.is_abandoned(),
+            "old producer must stay alive while seek response is pending"
+        );
+        seek_release.notify_one();
 
         let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
         while swapped.lock().unwrap().is_empty() && std::time::Instant::now() < deadline2 {
