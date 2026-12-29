@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ScriptPermission {
     PlaybackRead,
     PlaybackControl,
@@ -19,6 +19,33 @@ pub enum ScriptPermission {
     UiActions,
     Storage,
     NetFetch,
+}
+
+impl Serialize for ScriptPermission {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_key())
+    }
+}
+
+impl<'de> Deserialize<'de> for ScriptPermission {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PermissionVisitor;
+
+        impl Visitor<'_> for PermissionVisitor {
+            type Value = ScriptPermission;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a valid script permission key such as \"playback:read\"")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                ScriptPermission::parse_key(value)
+                    .ok_or_else(|| E::custom(format!("unknown script permission: {value}")))
+            }
+        }
+
+        deserializer.deserialize_str(PermissionVisitor)
+    }
 }
 
 impl ScriptPermission {
@@ -156,6 +183,13 @@ pub fn validate_connect_domain(raw: &str) -> Option<String> {
         if !label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
+        // Reject hex-octet IPv4 literals such as "0x7f.0x0.0x0.0x1".
+        if let Some(hex_part) = label.strip_prefix("0x")
+            && !hex_part.is_empty()
+            && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return None;
         }
@@ -683,6 +717,7 @@ sc.log("loaded");
             "127.0.0.1",
             "192.168.1.1",
             "127.1",
+            "0x7f.0x0.0x0.0x1",
             "[::1]",
             "::1",
             "-bad.example.com",
@@ -828,7 +863,12 @@ sc.log("loaded");
         for perm in all {
             assert_eq!(ScriptPermission::parse_key(perm.as_key()), Some(perm));
             assert!(!perm.display_label().is_empty());
+            let json = serde_json::to_string(&perm).unwrap();
+            assert_eq!(json, format!("\"{}\"", perm.as_key()));
+            let decoded: ScriptPermission = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, perm);
         }
         assert_eq!(ScriptPermission::parse_key("invalid"), None);
+        assert!(serde_json::from_str::<ScriptPermission>("\"invalid\"").is_err());
     }
 }

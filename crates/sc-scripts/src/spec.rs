@@ -268,7 +268,7 @@ declare const sc: {
       key: string,
       label: string,
       kind: ScriptSettingKind,
-      defaultValue: boolean | number | string,
+      defaultValue?: boolean | number | string | null,
     ): void;
     getSetting(key: string): boolean | number | string | null;
     toast(message: string): void;
@@ -333,6 +333,8 @@ Every endpoint except `/api/v1/health` requires the bearer token configured in S
 ```
 Authorization: Bearer <token>
 ```
+
+WebSocket upgrades (`/api/v1/ws`) also accept `?token=<token>` for browser and OBS clients that cannot send custom headers.
 
 ## Endpoints
 
