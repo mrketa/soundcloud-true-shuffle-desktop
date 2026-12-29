@@ -421,10 +421,14 @@ impl FiveBandEq {
 
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         self.sample_rate = sample_rate.max(8_000) as f32;
+        self.reset_state();
+        self.recompute();
+    }
+
+    pub fn reset_state(&mut self) {
         for f in &mut self.filters {
             f.reset_state();
         }
-        self.recompute();
     }
 
     pub fn apply_settings(&mut self, settings: &EqSettings) {
@@ -489,11 +493,21 @@ pub fn cubic_hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     if out.is_finite() { out } else { y1 }
 }
 
-const REVERB_MAX_SAMPLE_RATE: usize = 96_000;
+const REVERB_MAX_SAMPLE_RATE: usize = 384_000;
 const REVERB_REF_SAMPLE_RATE: f32 = 44_100.0;
 const REVERB_COMB_BASE: [usize; 4] = [1116, 1188, 1277, 1356];
 const REVERB_ALLPASS_BASE: [usize; 2] = [556, 441];
 const REVERB_STEREO_SPREAD_BASE: usize = 23;
+
+#[inline]
+fn scale_damp_for_sample_rate(damp_44k: f32, sample_rate: u32) -> f32 {
+    let base = clamp_finite(damp_44k, 0.0, 0.99, 0.28);
+    if base <= 0.0 {
+        0.0
+    } else {
+        base.powf(REVERB_REF_SAMPLE_RATE / sample_rate.max(8_000) as f32)
+    }
+}
 
 struct CombFilter {
     buf: Vec<f32>,
@@ -520,11 +534,13 @@ impl CombFilter {
             as usize)
             .clamp(16, self.buf.len());
         self.active_len = scaled;
-        self.clear();
+        self.buf.fill(0.0);
+        self.idx = 0;
+        self.filter_store = 0.0;
     }
 
     fn clear(&mut self) {
-        self.buf.fill(0.0);
+        self.buf[..self.active_len].fill(0.0);
         self.idx = 0;
         self.filter_store = 0.0;
     }
@@ -572,28 +588,33 @@ impl AllpassFilter {
             as usize)
             .clamp(16, self.buf.len());
         self.active_len = scaled;
-        self.clear();
+        self.buf.fill(0.0);
+        self.idx = 0;
     }
 
     fn clear(&mut self) {
-        self.buf.fill(0.0);
+        self.buf[..self.active_len].fill(0.0);
         self.idx = 0;
     }
 
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
         let buf_out = self.buf[self.idx];
-        let out = -input + buf_out;
         let mut next = input + buf_out * 0.5;
         if !next.is_finite() || next.abs() < 1e-20 {
             next = 0.0;
         }
+        let out = buf_out - next * 0.5;
         self.buf[self.idx] = next;
         self.idx += 1;
         if self.idx >= self.active_len {
             self.idx = 0;
         }
-        if out.is_finite() { out } else { 0.0 }
+        if !out.is_finite() || out.abs() < 1e-20 {
+            0.0
+        } else {
+            out
+        }
     }
 }
 
@@ -607,6 +628,7 @@ pub struct StereoReverb {
     allpass_r: [AllpassFilter; 2],
     mix_ramp: AntiClickRamp,
     feedback: f32,
+    damp_44k: f32,
     damp: f32,
     cleared: bool,
 }
@@ -622,6 +644,7 @@ impl StereoReverb {
                 .map(|b| AllpassFilter::new(b + REVERB_STEREO_SPREAD_BASE)),
             mix_ramp: AntiClickRamp::new(0.0),
             feedback: 0.71,
+            damp_44k: 0.28,
             damp: 0.28,
             cleared: true,
         };
@@ -632,6 +655,7 @@ impl StereoReverb {
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         let sr = sample_rate.max(8_000);
         self.sample_rate = sr;
+        self.damp = scale_damp_for_sample_rate(self.damp_44k, sr);
         for (i, &base) in REVERB_COMB_BASE.iter().enumerate() {
             self.combs_l[i].set_sample_rate(base, sr);
             self.combs_r[i].set_sample_rate(base + REVERB_STEREO_SPREAD_BASE, sr);
@@ -647,12 +671,16 @@ impl StereoReverb {
         let clean_mix = clamp_finite(mix, 0.0, 0.85, 0.0);
         let clean_room = clamp_finite(room, 0.15, 0.95, 0.55);
         self.feedback = (0.50 + clean_room * 0.38).min(0.88);
-        self.damp = 0.34 - clean_room * 0.14;
+        self.damp_44k = 0.34 - clean_room * 0.14;
+        self.damp = scale_damp_for_sample_rate(self.damp_44k, self.sample_rate);
         let ramp_frames = (self.sample_rate / 40).max(32) as usize;
         self.mix_ramp.ramp_to(clean_mix, ramp_frames);
     }
 
     pub fn clear(&mut self) {
+        if self.cleared {
+            return;
+        }
         for c in &mut self.combs_l {
             c.clear();
         }
@@ -669,6 +697,11 @@ impl StereoReverb {
     }
 
     #[inline]
+    pub fn is_cleared(&self) -> bool {
+        self.cleared
+    }
+
+    #[inline]
     pub fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
         if self.mix_ramp.current() <= 1e-5 && !self.mix_ramp.is_ramping() {
             if !self.cleared {
@@ -679,7 +712,7 @@ impl StereoReverb {
         self.cleared = false;
         let wet_mix = self.mix_ramp.next_value();
         let dry_mix = 1.0 - wet_mix * 0.45;
-        let input = (l + r) * 0.18;
+        let input = (l + r) * 0.04;
         let mut out_l = 0.0_f32;
         let mut out_r = 0.0_f32;
         for c in &mut self.combs_l {
@@ -820,5 +853,61 @@ mod tests {
             energy_late < energy_early,
             "expected decaying tail: late={energy_late} early={energy_early}"
         );
+    }
+
+    #[test]
+    fn allpass_is_unity_gain_and_reverb_scales_to_192khz_without_gain_surge() {
+        // Parseval energy check: Schroeder allpass must preserve unit impulse energy.
+        let mut ap = AllpassFilter::new(32);
+        let mut energy = 0.0_f64;
+        for i in 0..4_096usize {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = ap.process(x) as f64;
+            energy += y * y;
+        }
+        assert!(
+            (energy - 1.0).abs() < 1e-5,
+            "expected unity-gain allpass energy == 1.0, got {energy}"
+        );
+
+        // 192 kHz DAC delay scaling and damping scaling.
+        let mut rev = StereoReverb::new(192_000);
+        let expected_comb_l0 = (REVERB_COMB_BASE[0] as f32 * 192_000.0 / REVERB_REF_SAMPLE_RATE)
+            .round() as usize;
+        assert_eq!(rev.combs_l[0].active_len, expected_comb_l0);
+        assert!(rev.combs_l[0].active_len > 4_000);
+
+        rev.set_params(0.85, 0.95);
+        let expected_damp = (0.34_f32 - 0.95 * 0.14).powf(REVERB_REF_SAMPLE_RATE / 192_000.0);
+        assert!((rev.damp - expected_damp).abs() < 1e-5);
+
+        // At hot 0.85 mix / 0.95 room with loud steady sine input, peak stays well calibrated.
+        let mut max_peak = 0.0_f32;
+        for i in 0..48_000usize {
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / 192_000.0).sin() * 0.7;
+            let (l, r) = rev.process_stereo(s, s);
+            assert!(l.is_finite() && r.is_finite());
+            max_peak = max_peak.max(l.abs()).max(r.abs());
+        }
+        assert!(
+            max_peak < 1.15,
+            "expected calibrated reverb peak without slamming soft_clip, got {max_peak}"
+        );
+
+        // Clear resets buffers cleanly.
+        rev.clear();
+        assert!(rev.combs_l[0].buf[..rev.combs_l[0].active_len].iter().all(|&x| x == 0.0));
+        assert!(rev.allpass_l[0].buf[..rev.allpass_l[0].active_len].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn five_band_eq_reset_state_clears_ringing_immediately() {
+        let mut eq = FiveBandEq::new(48_000);
+        eq.apply_raw(true, [12.0, 0.0, 0.0, 0.0, 0.0]);
+        let _ = eq.process_stereo(1.0, -1.0);
+        let (ring_l, ring_r) = eq.process_stereo(0.0, 0.0);
+        assert!(ring_l.abs() > 1e-3 && ring_r.abs() > 1e-3);
+        eq.reset_state();
+        assert_eq!(eq.process_stereo(0.0, 0.0), (0.0, 0.0));
     }
 }

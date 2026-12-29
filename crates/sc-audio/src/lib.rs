@@ -779,6 +779,10 @@ impl AudioEngine {
         self.try_seek(target_secs).map(|_| ())
     }
 
+    pub fn cancel_seek_fade(&self) -> Result<(), AudioError> {
+        self.send_cmd(MixerCommand::CancelSeekFade)
+    }
+
     pub fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
         self.send_cmd(MixerCommand::SetVolume(volume))
     }

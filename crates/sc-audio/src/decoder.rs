@@ -25,18 +25,19 @@ use crate::hls::{
     fetch_and_parse_hls_cancellable, fetch_bytes_with_retry, fetch_segment_bytes_cancellable,
     send_get_with_retry, sniff_container, sniff_container_from_extracted, wait_any_cancel,
 };
-use crate::mpeg_ts::{TS_PACKET_SIZE, extract_audio_pes, is_mpeg_ts};
+use crate::mpeg_ts::{MpegTsAudioExtractor, is_mpeg_ts};
 
 const STEREO_CHANNELS: usize = 2;
 const RESAMPLER_CHUNK_FRAMES: usize = 1024;
 /// Container-EOF anti-click fade-out window (~45 ms).
 const EOF_FADE_MS: u64 = 45;
 const MAX_CONSECUTIVE_DEMUX_ERRORS: u32 = 8;
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
 const MAX_CONSECUTIVE_RESETS: u32 = 4;
 const MAX_HLS_INIT_CACHE_ENTRIES: usize = 8;
 const AUTO_LEVEL_MIN_SECS: u64 = 15;
 const PROGRESSIVE_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
-const PROGRESSIVE_SNIFF_BYTES: usize = TS_PACKET_SIZE * 3;
+const PROGRESSIVE_SNIFF_BYTES: usize = crate::mpeg_ts::TS_PACKET_SIZE * 3;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +51,7 @@ pub enum DecoderState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PushStatus {
     Pushed,
-    Seek(f64),
+    Seek { target_secs: f64, seq: u64 },
     StoppedOrAbandoned,
 }
 
@@ -65,7 +66,7 @@ pub enum AudioSource {
 
 #[derive(Debug, Clone, Copy)]
 pub enum DecoderCommand {
-    Seek(f64),
+    Seek { target_secs: f64, seq: u64 },
     Stop,
 }
 
@@ -106,13 +107,15 @@ impl DecoderHandle {
         {
             return false;
         }
-        if self.cmd_tx.send(DecoderCommand::Seek(target_secs.max(0.0))).is_ok() {
-            // Bump `seek_seq` strictly AFTER enqueueing `Seek` so any reader observing the bump sees the command.
-            self.seek_seq.fetch_add(1, Ordering::Release);
-            true
-        } else {
-            false
-        }
+        // Increment `seek_seq` BEFORE enqueueing `Seek { target_secs, seq }` so `iter_seek_seq`
+        // adopts the exact `seq` carried by the command and never aborts a fresh post-seek read.
+        let seq = self.seek_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.cmd_tx
+            .send(DecoderCommand::Seek {
+                target_secs: target_secs.max(0.0),
+                seq,
+            })
+            .is_ok()
     }
 
     pub fn is_eof(&self) -> bool {
@@ -327,9 +330,9 @@ fn run_synthetic_pcm(
                             stopped_or_abandoned = true;
                             break;
                         }
-                        DecoderCommand::Seek(secs) => {
-                            if secs.is_finite() {
-                                seek_req = Some(secs);
+                        DecoderCommand::Seek { target_secs, .. } => {
+                            if target_secs.is_finite() {
+                                seek_req = Some(target_secs);
                                 break;
                             }
                         }
@@ -359,13 +362,21 @@ fn run_synthetic_pcm(
                         .map_err(|e| AudioError::Decode(e.to_string()))?;
                     pending_l.clear();
                     pending_r.clear();
-                    match push_stereo_slice(&mut producer, &out[0], &out[1], stop_flag, cmd_rx) {
+                    match push_stereo_slice(
+                        &mut producer,
+                        &out[0],
+                        &out[1],
+                        stop_flag,
+                        cmd_rx,
+                        &mut None,
+                        on_seek_swap,
+                    ) {
                         PushStatus::Pushed => {
                             resampled_frames += out[0].len() as u64;
                             frames_out.store(resampled_frames, Ordering::Relaxed);
                         }
-                        PushStatus::Seek(secs) => {
-                            seek_req = Some(secs);
+                        PushStatus::Seek { target_secs, .. } => {
+                            seek_req = Some(target_secs);
                             break;
                         }
                         PushStatus::StoppedOrAbandoned => {
@@ -381,13 +392,21 @@ fn run_synthetic_pcm(
                 } else {
                     1.0
                 };
-                match push_single_frame(&mut producer, l * gain, r * gain, stop_flag, cmd_rx) {
+                match push_single_frame(
+                    &mut producer,
+                    l * gain,
+                    r * gain,
+                    stop_flag,
+                    cmd_rx,
+                    &mut None,
+                    on_seek_swap,
+                ) {
                     PushStatus::Pushed => {
                         resampled_frames += 1;
                         frames_out.store(resampled_frames, Ordering::Relaxed);
                     }
-                    PushStatus::Seek(secs) => {
-                        seek_req = Some(secs);
+                    PushStatus::Seek { target_secs, .. } => {
+                        seek_req = Some(target_secs);
                         break;
                     }
                     PushStatus::StoppedOrAbandoned => {
@@ -437,14 +456,21 @@ fn run_synthetic_pcm(
                     } else {
                         1.0
                     };
-                    match push_single_frame(&mut producer, out[0][k] * g, out[1][k] * g, stop_flag, cmd_rx)
-                    {
+                    match push_single_frame(
+                        &mut producer,
+                        out[0][k] * g,
+                        out[1][k] * g,
+                        stop_flag,
+                        cmd_rx,
+                        &mut None,
+                        on_seek_swap,
+                    ) {
                         PushStatus::Pushed => {
                             resampled_frames += 1;
                             frames_out.store(resampled_frames, Ordering::Relaxed);
                         }
-                        PushStatus::Seek(secs) => {
-                            seek_req = Some(secs);
+                        PushStatus::Seek { target_secs, .. } => {
+                            seek_req = Some(target_secs);
                             break;
                         }
                         PushStatus::StoppedOrAbandoned => {
@@ -502,32 +528,54 @@ fn run_progressive(
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<DecodeReport, AudioError> {
     let mut skip_in_secs = 0.0_f64;
+    let mut iter_seek_seq = 0u64;
+    let mut pending_seek_swap: Option<rtrb::Consumer<f32>> = None;
+    let mut held_old_producer: Option<Producer<f32>> = None;
+
+    let flush_pending_swap = |pending: &mut Option<rtrb::Consumer<f32>>,
+                              old_prod: &mut Option<Producer<f32>>,
+                              stop: &AtomicBool| {
+        if !stop.load(Ordering::Acquire)
+            && let Some(new_c) = pending.take()
+        {
+            on_seek_swap(new_c);
+        }
+        *old_prod = None;
+    };
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
-        // Snapshot `seek_seq` BEFORE draining `cmd_rx` so no seek can slip between snapshot and read.
-        let iter_seek_seq = seek_seq.load(Ordering::Acquire);
         match drain_pending_cmd(cmd_rx, stop_flag) {
             PendingCmd::Stop => break,
-            PendingCmd::Seek(target_secs) => {
+            PendingCmd::Seek { target_secs, seq } => {
+                iter_seek_seq = iter_seek_seq.max(seq);
                 skip_in_secs = target_secs.max(0.0);
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                producer = new_p;
-                on_seek_swap(new_c);
+                let prev = std::mem::replace(&mut producer, new_p);
+                if held_old_producer.is_none() {
+                    held_old_producer = Some(prev);
+                }
+                pending_seek_swap = Some(new_c);
                 continue;
             }
             PendingCmd::None => {}
         }
         let (iter_cancel_tx, mut iter_cancel_rx) = watch::channel(false);
-        let mut resp = rt_handle.block_on(send_get_with_retry(
+        let mut resp = match rt_handle.block_on(send_get_with_retry(
             http,
             url,
             "progressive stream",
             global_cancel,
             &mut iter_cancel_rx,
-        ))?;
+        )) {
+            Ok(r) => r,
+            Err(err) => {
+                flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
+                return Err(err);
+            }
+        };
 
         let mut raw_prefix = Vec::with_capacity(PROGRESSIVE_SNIFF_BYTES * 2);
         let mut hit_eof = false;
@@ -540,6 +588,7 @@ fn run_progressive(
             });
             match chunk_res {
                 None => {
+                    flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
                     return Ok(DecodeReport {
                         track_id,
                         decoded_frames: 0,
@@ -559,9 +608,11 @@ fn run_progressive(
                     break;
                 }
                 Some(Ok(Err(e))) => {
+                    flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
                     return Err(AudioError::Network(crate::redact_reqwest_error(&e)));
                 }
                 Some(Err(_)) => {
+                    flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
                     return Err(AudioError::Network(
                         "progressive stream chunk timed out".to_string(),
                     ));
@@ -570,18 +621,18 @@ fn run_progressive(
         }
 
         let need_ts_strip = is_mpeg_ts(&raw_prefix);
-        let (kind, prefix, ts_rem) = if need_ts_strip {
-            let aligned = (raw_prefix.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE;
-            let es = extract_audio_pes(&raw_prefix[..aligned]);
+        let mut ts_extractor = MpegTsAudioExtractor::new();
+        let (kind, prefix) = if need_ts_strip {
+            let es = ts_extractor.push(&raw_prefix);
             let inner = sniff_container(&es);
             let out_kind = if inner == ContainerKind::Unknown {
                 ContainerKind::Mp3
             } else {
                 inner
             };
-            (out_kind, es, raw_prefix[aligned..].to_vec())
+            (out_kind, es)
         } else {
-            (sniff_container(&raw_prefix), raw_prefix, Vec::new())
+            (sniff_container(&raw_prefix), raw_prefix)
         };
         let hint = kind.symphonia_hint();
 
@@ -598,7 +649,6 @@ fn run_progressive(
             None
         } else {
             Some(std::thread::spawn(move || {
-                let mut remainder = ts_rem;
                 loop {
                     if seg_stop_f.load(Ordering::Acquire) || global_stop_f.load(Ordering::Acquire) {
                         break;
@@ -616,14 +666,7 @@ fn run_progressive(
                                 continue;
                             }
                             let payload = if need_ts_strip {
-                                remainder.extend_from_slice(&bytes);
-                                let aligned = (remainder.len() / TS_PACKET_SIZE) * TS_PACKET_SIZE;
-                                if aligned == 0 {
-                                    continue;
-                                }
-                                let es = extract_audio_pes(&remainder[..aligned]);
-                                remainder.drain(..aligned);
-                                es
+                                ts_extractor.push(&bytes)
                             } else {
                                 bytes.to_vec()
                             };
@@ -632,8 +675,8 @@ fn run_progressive(
                             }
                         }
                         Some(Ok(Ok(None))) => {
-                            if need_ts_strip && !remainder.is_empty() {
-                                let es = extract_audio_pes(&remainder);
+                            if need_ts_strip {
+                                let es = ts_extractor.flush();
                                 if !es.is_empty() {
                                     let _ = tx.send(Ok(es));
                                 }
@@ -685,6 +728,9 @@ fn run_progressive(
             frames_out,
             meter,
             skip_in_secs,
+            &mut pending_seek_swap,
+            &mut held_old_producer,
+            on_seek_swap,
         );
 
         seg_stop.store(true, Ordering::Release);
@@ -694,21 +740,29 @@ fn run_progressive(
         }
 
         match outcome {
-            Ok(InnerOutcome::Seek(target_secs)) => {
+            Ok(InnerOutcome::Seek { target_secs, seq }) => {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
+                iter_seek_seq = iter_seek_seq.max(seq);
                 skip_in_secs = target_secs.max(0.0);
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                producer = new_p;
-                on_seek_swap(new_c);
+                let prev = std::mem::replace(&mut producer, new_p);
+                if held_old_producer.is_none() {
+                    held_old_producer = Some(prev);
+                }
+                pending_seek_swap = Some(new_c);
                 continue;
             }
             Ok(InnerOutcome::Done(mut report)) => {
+                flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
                 report.segments_fetched = 1;
                 return Ok(report);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
+                return Err(err);
+            }
         }
     }
 
@@ -751,22 +805,38 @@ fn run_hls(
     let mut start_seg = 0usize;
     let mut skip_in_seg_secs = 0.0_f64;
     let mut total_segments_fetched = 0usize;
+    let mut iter_seek_seq = 0u64;
+    let mut pending_seek_swap: Option<rtrb::Consumer<f32>> = None;
+    let mut held_old_producer: Option<Producer<f32>> = None;
+
+    let flush_pending_swap = |pending: &mut Option<rtrb::Consumer<f32>>,
+                              old_prod: &mut Option<Producer<f32>>,
+                              stop: &AtomicBool| {
+        if !stop.load(Ordering::Acquire)
+            && let Some(new_c) = pending.take()
+        {
+            on_seek_swap(new_c);
+        }
+        *old_prod = None;
+    };
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
-        // Snapshot `seek_seq` BEFORE draining `cmd_rx` so no seek can slip between snapshot and read.
-        let iter_seek_seq = seek_seq.load(Ordering::Acquire);
         match drain_pending_cmd(cmd_rx, stop_flag) {
             PendingCmd::Stop => break,
-            PendingCmd::Seek(target_secs) => {
+            PendingCmd::Seek { target_secs, seq } => {
+                iter_seek_seq = iter_seek_seq.max(seq);
                 let (next_seg, offset_secs) = plan.seek_target(target_secs);
                 start_seg = next_seg;
                 skip_in_seg_secs = offset_secs;
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                producer = new_p;
-                on_seek_swap(new_c);
+                let prev = std::mem::replace(&mut producer, new_p);
+                if held_old_producer.is_none() {
+                    held_old_producer = Some(prev);
+                }
+                pending_seek_swap = Some(new_c);
                 continue;
             }
             PendingCmd::None => {}
@@ -778,14 +848,20 @@ fn run_hls(
             if let Some(cached) = init_cache.get(map_url) {
                 cached.clone()
             } else {
-                let fetched = rt_handle.block_on(fetch_bytes_with_retry(
+                let fetched = match rt_handle.block_on(fetch_bytes_with_retry(
                     http,
                     map_url,
                     "init segment",
                     MAX_HLS_INIT_BYTES,
                     global_cancel,
                     &mut iter_cancel_rx,
-                ))?;
+                )) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
+                        return Err(err);
+                    }
+                };
                 if init_cache.len() >= MAX_HLS_INIT_CACHE_ENTRIES {
                     init_cache.clear();
                 }
@@ -796,13 +872,19 @@ fn run_hls(
             Vec::new()
         };
 
-        let first_plain = rt_handle.block_on(fetch_segment_bytes_cancellable(
+        let first_plain = match rt_handle.block_on(fetch_segment_bytes_cancellable(
             http,
             first_seg,
             &mut key_cache,
             global_cancel,
             &mut iter_cancel_rx,
-        ))?;
+        )) {
+            Ok(b) => b,
+            Err(err) => {
+                flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
+                return Err(err);
+            }
+        };
         total_segments_fetched += 1;
 
         let need_ts_strip = init_bytes.is_empty() && is_mpeg_ts(&first_plain);
@@ -926,6 +1008,9 @@ fn run_hls(
             frames_out,
             meter,
             skip_in_seg_secs,
+            &mut pending_seek_swap,
+            &mut held_old_producer,
+            on_seek_swap,
         );
 
         seg_stop.store(true, Ordering::Release);
@@ -933,23 +1018,31 @@ fn run_hls(
         total_segments_fetched += fetcher.join().unwrap_or(0);
 
         match outcome {
-            Ok(InnerOutcome::Seek(target_secs)) => {
+            Ok(InnerOutcome::Seek { target_secs, seq }) => {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
+                iter_seek_seq = iter_seek_seq.max(seq);
                 let (next_seg, offset_secs) = plan.seek_target(target_secs);
                 start_seg = next_seg;
                 skip_in_seg_secs = offset_secs;
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                producer = new_p;
-                on_seek_swap(new_c);
+                let prev = std::mem::replace(&mut producer, new_p);
+                if held_old_producer.is_none() {
+                    held_old_producer = Some(prev);
+                }
+                pending_seek_swap = Some(new_c);
                 continue;
             }
             Ok(InnerOutcome::Done(mut report)) => {
+                flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
                 report.segments_fetched = total_segments_fetched;
                 return Ok(report);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                flush_pending_swap(&mut pending_seek_swap, &mut held_old_producer, stop_flag);
+                return Err(err);
+            }
         }
     }
 
@@ -967,32 +1060,34 @@ fn run_hls(
 
 #[derive(Debug)]
 enum InnerOutcome {
-    Seek(f64),
+    Seek { target_secs: f64, seq: u64 },
     Done(DecodeReport),
 }
 
 enum PendingCmd {
     None,
     Stop,
-    Seek(f64),
+    Seek { target_secs: f64, seq: u64 },
 }
 
 fn drain_pending_cmd(cmd_rx: &Receiver<DecoderCommand>, stop_flag: &AtomicBool) -> PendingCmd {
-    let mut latest_seek = None;
+    let mut latest_seek: Option<(f64, u64)> = None;
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
             DecoderCommand::Stop => {
                 stop_flag.store(true, Ordering::Release);
                 return PendingCmd::Stop;
             }
-            DecoderCommand::Seek(secs) if secs.is_finite() => {
-                latest_seek = Some(secs.max(0.0));
+            DecoderCommand::Seek { target_secs, seq } if target_secs.is_finite() => {
+                if latest_seek.is_none_or(|(_, prev_seq)| seq >= prev_seq) {
+                    latest_seek = Some((target_secs.max(0.0), seq));
+                }
             }
-            DecoderCommand::Seek(_) => {}
+            DecoderCommand::Seek { .. } => {}
         }
     }
     match latest_seek {
-        Some(secs) => PendingCmd::Seek(secs),
+        Some((target_secs, seq)) => PendingCmd::Seek { target_secs, seq },
         None => PendingCmd::None,
     }
 }
@@ -1043,9 +1138,9 @@ fn check_stop_or_seek(
             output_sample_rate,
             meter,
         ))),
-        PendingCmd::Seek(secs) => Some(InnerOutcome::Seek(secs)),
+        PendingCmd::Seek { target_secs, seq } => Some(InnerOutcome::Seek { target_secs, seq }),
         PendingCmd::None if seek_seq.load(Ordering::Acquire) != iter_seek_seq => {
-            for _ in 0..8 {
+            for attempt in 0..58u32 {
                 if stop_flag.load(Ordering::Acquire) {
                     return Some(InnerOutcome::Done(stopped_report(
                         track_id,
@@ -1065,14 +1160,105 @@ fn check_stop_or_seek(
                             meter,
                         )));
                     }
-                    PendingCmd::Seek(secs) => return Some(InnerOutcome::Seek(secs)),
-                    PendingCmd::None => std::thread::yield_now(),
+                    PendingCmd::Seek { target_secs, seq } => {
+                        return Some(InnerOutcome::Seek { target_secs, seq });
+                    }
+                    PendingCmd::None => {
+                        if attempt < 8 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                 }
             }
             None
         }
         PendingCmd::None => None,
     }
+}
+
+#[derive(Debug, Default)]
+struct DecodeErrorGuards {
+    consecutive_demux_errors: u32,
+    consecutive_demux_resets: u32,
+    consecutive_decode_errors: u32,
+    consecutive_decode_resets: u32,
+}
+
+impl DecodeErrorGuards {
+    fn on_demux_ok(&mut self) {
+        self.consecutive_demux_errors = 0;
+        self.consecutive_demux_resets = 0;
+    }
+
+    fn on_demux_reset(&mut self) -> Result<(), AudioError> {
+        self.consecutive_demux_resets += 1;
+        if self.consecutive_demux_resets > MAX_CONSECUTIVE_RESETS {
+            return Err(AudioError::Decode(format!(
+                "demux exceeded {MAX_CONSECUTIVE_RESETS} consecutive resets"
+            )));
+        }
+        Ok(())
+    }
+
+    fn on_demux_error(&mut self, msg: &str) -> Result<(), AudioError> {
+        self.consecutive_demux_errors += 1;
+        if self.consecutive_demux_errors > MAX_CONSECUTIVE_DEMUX_ERRORS {
+            return Err(AudioError::Decode(format!(
+                "demux failed after {} consecutive errors: {msg}",
+                self.consecutive_demux_errors
+            )));
+        }
+        Ok(())
+    }
+
+    fn on_decode_ok(&mut self) {
+        self.consecutive_decode_errors = 0;
+        self.consecutive_decode_resets = 0;
+    }
+
+    fn on_decode_reset(&mut self) -> Result<(), AudioError> {
+        self.consecutive_decode_resets += 1;
+        if self.consecutive_decode_resets > MAX_CONSECUTIVE_RESETS {
+            return Err(AudioError::Decode(format!(
+                "decoder exceeded {MAX_CONSECUTIVE_RESETS} consecutive resets"
+            )));
+        }
+        Ok(())
+    }
+
+    fn on_decode_error(&mut self, msg: &str) -> Result<(), AudioError> {
+        self.consecutive_decode_errors += 1;
+        if self.consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+            return Err(AudioError::Decode(format!(
+                "decoder failed after {} consecutive errors: {msg}",
+                self.consecutive_decode_errors
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn ensure_sample_buffer<'a>(
+    sample_buf: &'a mut Option<SampleBuffer<f32>>,
+    sample_buf_spec: &mut Option<SignalSpec>,
+    frame_capacity: usize,
+    frames: usize,
+    spec: SignalSpec,
+) -> &'a mut SampleBuffer<f32> {
+    let ch = spec.channels.count();
+    let required_frames = frame_capacity.max(frames);
+    let required_samples = required_frames.saturating_mul(ch);
+    if *sample_buf_spec != Some(spec)
+        || sample_buf
+            .as_ref()
+            .is_none_or(|b| b.capacity() < required_samples)
+    {
+        *sample_buf = Some(SampleBuffer::<f32>::new(required_frames as u64, spec));
+        *sample_buf_spec = Some(spec);
+    }
+    sample_buf.as_mut().unwrap()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1089,6 +1275,9 @@ fn decode_media_inner(
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
     initial_skip_secs: f64,
+    pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+    held_old_producer: &mut Option<Producer<f32>>,
+    on_seek_swap: &SeekSwapCallback,
 ) -> Result<InnerOutcome, AudioError> {
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
@@ -1156,8 +1345,7 @@ fn decode_media_inner(
     let mut sample_buf_spec: Option<SignalSpec> = None;
     let mut decoded_frames = 0u64;
     let mut resampled_frames = 0u64;
-    let mut consecutive_demux_errors = 0u32;
-    let mut consecutive_resets = 0u32;
+    let mut guards = DecodeErrorGuards::default();
     let mut stopped_or_abandoned = false;
     let mut skip_frames = if initial_skip_secs.is_finite() {
         (initial_skip_secs.max(0.0) * source_sr as f64).round() as u64
@@ -1180,8 +1368,7 @@ fn decode_media_inner(
         }
         let packet = match format.next_packet() {
             Ok(p) => {
-                consecutive_demux_errors = 0;
-                consecutive_resets = 0;
+                guards.on_demux_ok();
                 p
             }
             Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1217,12 +1404,7 @@ fn decode_media_inner(
                 )));
             }
             Err(SymphoniaError::ResetRequired) => {
-                consecutive_resets += 1;
-                if consecutive_resets > MAX_CONSECUTIVE_RESETS {
-                    return Err(AudioError::Decode(format!(
-                        "demux exceeded {MAX_CONSECUTIVE_RESETS} consecutive resets"
-                    )));
-                }
+                guards.on_demux_reset()?;
                 decoder.reset();
                 continue;
             }
@@ -1239,12 +1421,7 @@ fn decode_media_inner(
                 ) {
                     return Ok(outcome);
                 }
-                consecutive_demux_errors += 1;
-                if consecutive_demux_errors > MAX_CONSECUTIVE_DEMUX_ERRORS {
-                    return Err(AudioError::Decode(format!(
-                        "demux failed after {consecutive_demux_errors} consecutive errors: {msg}"
-                    )));
-                }
+                guards.on_demux_error(msg)?;
                 continue;
             }
             Err(err) => {
@@ -1269,15 +1446,28 @@ fn decode_media_inner(
             continue;
         }
         let audio_buf = match decoder.decode(&packet) {
-            Ok(buf) => buf,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::ResetRequired) => {
-                consecutive_resets += 1;
-                if consecutive_resets > MAX_CONSECUTIVE_RESETS {
-                    return Err(AudioError::Decode(format!(
-                        "decoder exceeded {MAX_CONSECUTIVE_RESETS} consecutive resets"
-                    )));
+            Ok(buf) => {
+                guards.on_decode_ok();
+                buf
+            }
+            Err(SymphoniaError::DecodeError(msg)) => {
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
                 }
+                guards.on_decode_error(msg)?;
+                continue;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                guards.on_decode_reset()?;
                 decoder.reset();
                 continue;
             }
@@ -1337,15 +1527,13 @@ fn decode_media_inner(
             continue;
         }
         let frames = audio_buf.frames();
-        if sample_buf_spec != Some(spec)
-            || sample_buf
-                .as_ref()
-                .is_none_or(|b| b.capacity() < audio_buf.capacity())
-        {
-            sample_buf = Some(SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec));
-            sample_buf_spec = Some(spec);
-        }
-        let sb = sample_buf.as_mut().unwrap();
+        let sb = ensure_sample_buffer(
+            &mut sample_buf,
+            &mut sample_buf_spec,
+            audio_buf.capacity(),
+            frames,
+            spec,
+        );
         sb.copy_interleaved_ref(audio_buf);
         let samples = sb.samples();
 
@@ -1364,9 +1552,23 @@ fn decode_media_inner(
             cmd_rx,
             frames_out,
             meter,
+            pending_seek_swap,
+            on_seek_swap,
         )? {
-            PushStatus::Pushed => {}
-            PushStatus::Seek(secs) => return Ok(InnerOutcome::Seek(secs)),
+            PushStatus::Pushed => {
+                if resampled_frames > 0
+                    && !stop_flag.load(Ordering::Acquire)
+                    && let Some(new_c) = pending_seek_swap.take()
+                {
+                    on_seek_swap(new_c);
+                }
+                if pending_seek_swap.is_none() {
+                    *held_old_producer = None;
+                }
+            }
+            PushStatus::Seek { target_secs, seq } => {
+                return Ok(InnerOutcome::Seek { target_secs, seq });
+            }
             PushStatus::StoppedOrAbandoned => {
                 stopped_or_abandoned = true;
                 break;
@@ -1386,11 +1588,22 @@ fn decode_media_inner(
             cmd_rx,
             &mut resampled_frames,
             frames_out,
+            pending_seek_swap,
+            on_seek_swap,
         ) {
             PushStatus::Pushed => {}
-            PushStatus::Seek(secs) => return Ok(InnerOutcome::Seek(secs)),
+            PushStatus::Seek { target_secs, seq } => {
+                return Ok(InnerOutcome::Seek { target_secs, seq });
+            }
             PushStatus::StoppedOrAbandoned => stopped_or_abandoned = true,
         }
+    }
+
+    let eof_reached = !stopped_or_abandoned && !stop_flag.load(Ordering::Acquire);
+    if eof_reached && decoded_frames == 0 && (!initial_skip_secs.is_finite() || initial_skip_secs <= 0.0) {
+        return Err(AudioError::Decode(
+            "stream ended with 0 decoded audio frames".to_string(),
+        ));
     }
 
     Ok(InnerOutcome::Done(DecodeReport {
@@ -1401,7 +1614,7 @@ fn decode_media_inner(
         output_sample_rate,
         segments_fetched: 0,
         auto_level: meter.finalize(track_id, 0),
-        eof_reached: !stopped_or_abandoned && !stop_flag.load(Ordering::Acquire),
+        eof_reached,
     }))
 }
 
@@ -1421,6 +1634,8 @@ fn process_decoded_chunk(
     cmd_rx: &Receiver<DecoderCommand>,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
+    pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+    on_seek_swap: &SeekSwapCallback,
 ) -> Result<PushStatus, AudioError> {
     if ch == 0 {
         return Ok(PushStatus::Pushed);
@@ -1453,7 +1668,15 @@ fn process_decoded_chunk(
                     .map_err(|e| AudioError::Decode(e.to_string()))?;
                 pending_l.clear();
                 pending_r.clear();
-                match push_stereo_slice(producer, &out[0], &out[1], stop_flag, cmd_rx) {
+                match push_stereo_slice(
+                    producer,
+                    &out[0],
+                    &out[1],
+                    stop_flag,
+                    cmd_rx,
+                    pending_seek_swap,
+                    on_seek_swap,
+                ) {
                     PushStatus::Pushed => {
                         *resampled_frames += out[0].len() as u64;
                         frames_out.store(*resampled_frames, Ordering::Relaxed);
@@ -1462,7 +1685,15 @@ fn process_decoded_chunk(
                 }
             }
         } else {
-            match push_single_frame(producer, l, r, stop_flag, cmd_rx) {
+            match push_single_frame(
+                producer,
+                l,
+                r,
+                stop_flag,
+                cmd_rx,
+                pending_seek_swap,
+                on_seek_swap,
+            ) {
                 PushStatus::Pushed => {
                     *resampled_frames += 1;
                     frames_out.store(*resampled_frames, Ordering::Relaxed);
@@ -1486,6 +1717,8 @@ fn flush_resampler_with_eof_fade(
     cmd_rx: &Receiver<DecoderCommand>,
     resampled_frames: &mut u64,
     frames_out: &AtomicU64,
+    pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+    on_seek_swap: &SeekSwapCallback,
 ) -> PushStatus {
     let Some(rs) = resampler else {
         return PushStatus::Pushed;
@@ -1506,7 +1739,15 @@ fn flush_resampler_with_eof_fade(
             } else {
                 1.0
             };
-            match push_single_frame(producer, out[0][k] * g, out[1][k] * g, stop_flag, cmd_rx) {
+            match push_single_frame(
+                producer,
+                out[0][k] * g,
+                out[1][k] * g,
+                stop_flag,
+                cmd_rx,
+                pending_seek_swap,
+                on_seek_swap,
+            ) {
                 PushStatus::Pushed => {
                     *resampled_frames += 1;
                     frames_out.store(*resampled_frames, Ordering::Relaxed);
@@ -1586,6 +1827,8 @@ fn push_stereo_slice(
     right: &[f32],
     stop_flag: &AtomicBool,
     cmd_rx: &Receiver<DecoderCommand>,
+    pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+    on_seek_swap: &SeekSwapCallback,
 ) -> PushStatus {
     if let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
@@ -1593,14 +1836,22 @@ fn push_stereo_slice(
                 stop_flag.store(true, Ordering::Release);
                 return PushStatus::StoppedOrAbandoned;
             }
-            DecoderCommand::Seek(secs) if secs.is_finite() => {
-                return PushStatus::Seek(secs);
+            DecoderCommand::Seek { target_secs, seq } if target_secs.is_finite() => {
+                return PushStatus::Seek { target_secs, seq };
             }
-            DecoderCommand::Seek(_) => {}
+            DecoderCommand::Seek { .. } => {}
         }
     }
     for (&l, &r) in left.iter().zip(right.iter()) {
-        let st = push_single_frame(producer, l, r, stop_flag, cmd_rx);
+        let st = push_single_frame(
+            producer,
+            l,
+            r,
+            stop_flag,
+            cmd_rx,
+            pending_seek_swap,
+            on_seek_swap,
+        );
         if st != PushStatus::Pushed {
             return st;
         }
@@ -1614,8 +1865,15 @@ fn push_single_frame(
     r: f32,
     stop_flag: &AtomicBool,
     cmd_rx: &Receiver<DecoderCommand>,
+    pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+    on_seek_swap: &SeekSwapCallback,
 ) -> PushStatus {
     while producer.slots() < 2 {
+        if !stop_flag.load(Ordering::Acquire)
+            && let Some(new_c) = pending_seek_swap.take()
+        {
+            on_seek_swap(new_c);
+        }
         if stop_flag.load(Ordering::Acquire) || producer.is_abandoned() {
             return PushStatus::StoppedOrAbandoned;
         }
@@ -1625,10 +1883,10 @@ fn push_single_frame(
                     stop_flag.store(true, Ordering::Release);
                     return PushStatus::StoppedOrAbandoned;
                 }
-                DecoderCommand::Seek(secs) if secs.is_finite() => {
-                    return PushStatus::Seek(secs);
+                DecoderCommand::Seek { target_secs, seq } if target_secs.is_finite() => {
+                    return PushStatus::Seek { target_secs, seq };
                 }
-                DecoderCommand::Seek(_) => {}
+                DecoderCommand::Seek { .. } => {}
             }
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -1696,22 +1954,35 @@ mod tests {
         let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(4);
         let stop = AtomicBool::new(false);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let noop_swap: SeekSwapCallback = Box::new(|_| {});
         assert_eq!(
-            push_single_frame(&mut prod, 0.1, 0.2, &stop, &cmd_rx),
+            push_single_frame(&mut prod, 0.1, 0.2, &stop, &cmd_rx, &mut None, &noop_swap),
             PushStatus::Pushed
         );
         assert_eq!(
-            push_single_frame(&mut prod, 0.3, 0.4, &stop, &cmd_rx),
+            push_single_frame(&mut prod, 0.3, 0.4, &stop, &cmd_rx, &mut None, &noop_swap),
             PushStatus::Pushed
         );
         let start = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
-            push_single_frame(&mut prod, 0.5, 0.6, &stop, &cmd_rx)
+            let noop: SeekSwapCallback = Box::new(|_| {});
+            push_single_frame(&mut prod, 0.5, 0.6, &stop, &cmd_rx, &mut None, &noop)
         });
         std::thread::sleep(Duration::from_millis(10));
-        cmd_tx.send(DecoderCommand::Seek(12.5)).unwrap();
+        cmd_tx
+            .send(DecoderCommand::Seek {
+                target_secs: 12.5,
+                seq: 1,
+            })
+            .unwrap();
         let status = handle.join().unwrap();
-        assert_eq!(status, PushStatus::Seek(12.5));
+        assert_eq!(
+            status,
+            PushStatus::Seek {
+                target_secs: 12.5,
+                seq: 1,
+            }
+        );
         assert!(start.elapsed() < Duration::from_millis(100));
         // Ringbuffer remains intact with complete stereo pairs.
         assert_eq!(cons.slots(), 4);
@@ -1722,12 +1993,13 @@ mod tests {
         let stop2 = AtomicBool::new(false);
         let (_cmd_tx2, cmd_rx2) = std::sync::mpsc::channel();
         assert_eq!(
-            push_single_frame(&mut prod2, 0.1, 0.2, &stop2, &cmd_rx2),
+            push_single_frame(&mut prod2, 0.1, 0.2, &stop2, &cmd_rx2, &mut None, &noop_swap),
             PushStatus::Pushed
         );
         let start2 = std::time::Instant::now();
         let handle2 = std::thread::spawn(move || {
-            push_single_frame(&mut prod2, 0.3, 0.4, &stop2, &cmd_rx2)
+            let noop: SeekSwapCallback = Box::new(|_| {});
+            push_single_frame(&mut prod2, 0.3, 0.4, &stop2, &cmd_rx2, &mut None, &noop)
         });
         std::thread::sleep(Duration::from_millis(10));
         drop(cons2);
@@ -1961,6 +2233,7 @@ mod tests {
             count
         });
 
+        let noop_swap: SeekSwapCallback = Box::new(|_| {});
         let res = decode_media_inner(
             99,
             Box::new(Cursor::new(stream)),
@@ -1974,6 +2247,9 @@ mod tests {
             &frames_out,
             &mut meter,
             0.0,
+            &mut None,
+            &mut None,
+            &noop_swap,
         );
         let _ = reader_thread.join();
         assert!(res.is_ok(), "expected resync success, got {res:?}");
@@ -2041,6 +2317,9 @@ mod tests {
             &frames_out2,
             &mut meter2,
             0.0,
+            &mut None,
+            &mut None,
+            &noop_swap,
         );
         assert!(err_res.is_err(), "expected Err on non-EOF IoError");
     }
@@ -2065,6 +2344,7 @@ mod tests {
             let (mut prod, _cons) = rtrb::RingBuffer::<f32>::new(1024);
             let frames_out = AtomicU64::new(0);
             let mut meter = RunningLevelMeter::default();
+            let noop_swap: SeekSwapCallback = Box::new(|_| {});
             decode_media_inner(
                 7,
                 Box::new(source),
@@ -2078,11 +2358,19 @@ mod tests {
                 &frames_out,
                 &mut meter,
                 0.0,
+                &mut None,
+                &mut None,
+                &noop_swap,
             )
         });
         std::thread::sleep(Duration::from_millis(20));
-        cmd_tx.send(DecoderCommand::Seek(5.0)).unwrap();
-        seek_seq.fetch_add(1, Ordering::Release);
+        let seq = seek_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        cmd_tx
+            .send(DecoderCommand::Seek {
+                target_secs: 5.0,
+                seq,
+            })
+            .unwrap();
         let outcome = join.join().unwrap().expect("seek abort must not fail");
         assert!(
             start.elapsed() < Duration::from_millis(250),
@@ -2090,7 +2378,13 @@ mod tests {
             start.elapsed()
         );
         match outcome {
-            InnerOutcome::Seek(secs) => assert!((secs - 5.0).abs() < 1e-6),
+            InnerOutcome::Seek {
+                target_secs,
+                seq: got_seq,
+            } => {
+                assert!((target_secs - 5.0).abs() < 1e-6);
+                assert_eq!(got_seq, seq);
+            }
             other => panic!("expected Seek(5.0), got {other:?}"),
         }
 
@@ -2112,6 +2406,7 @@ mod tests {
             let (mut prod, _cons) = rtrb::RingBuffer::<f32>::new(1024);
             let frames_out = AtomicU64::new(0);
             let mut meter = RunningLevelMeter::default();
+            let noop_swap: SeekSwapCallback = Box::new(|_| {});
             decode_media_inner(
                 8,
                 Box::new(source2),
@@ -2125,6 +2420,9 @@ mod tests {
                 &frames_out,
                 &mut meter,
                 0.0,
+                &mut None,
+                &mut None,
+                &noop_swap,
             )
         });
         std::thread::sleep(Duration::from_millis(20));
@@ -2136,5 +2434,251 @@ mod tests {
             InnerOutcome::Done(report) => assert!(!report.eof_reached),
             other => panic!("expected Done(eof=false), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sample_buffer_grows_by_interleaved_sample_capacity_for_variable_blocks() {
+        use std::borrow::Cow;
+        use symphonia::core::audio::{AudioBuffer, AudioBufferRef, Channels, Signal};
+
+        let stereo = SignalSpec::new(48_000, Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let mut sb: Option<SampleBuffer<f32>> = None;
+        let mut sb_spec: Option<SignalSpec> = None;
+
+        // First block: 576 frames stereo -> 1152 interleaved samples.
+        let small_buf = AudioBuffer::<f32>::new(576, stereo);
+        let first = ensure_sample_buffer(&mut sb, &mut sb_spec, small_buf.capacity(), small_buf.frames(), stereo);
+        assert_eq!(first.capacity(), 576 * 2);
+
+        // Second block: 1152 frames stereo (frame capacity == old sample capacity 1152!).
+        // Must reallocate to 2304 samples instead of panicking inside copy_interleaved_ref.
+        let mut large_buf = AudioBuffer::<f32>::new(1152, stereo);
+        large_buf.render_reserved(Some(1152));
+        let grown = ensure_sample_buffer(&mut sb, &mut sb_spec, large_buf.capacity(), large_buf.frames(), stereo);
+        assert_eq!(grown.capacity(), 1152 * 2);
+        grown.copy_interleaved_ref(AudioBufferRef::F32(Cow::Borrowed(&large_buf)));
+        assert_eq!(grown.samples().len(), 1152 * 2);
+    }
+
+    #[test]
+    fn decode_error_and_reset_guards_are_independent_of_demux_ok_and_zero_frame_eof_fails() {
+        let mut guards = DecodeErrorGuards::default();
+
+        // Demux Ok packets MUST NOT reset consecutive_decode_errors or consecutive_decode_resets.
+        for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
+            guards.on_demux_ok();
+            assert!(guards.on_decode_error("bad frame").is_ok());
+        }
+        guards.on_demux_ok();
+        assert!(guards.on_decode_error("bad frame").is_err());
+
+        let mut guards_reset = DecodeErrorGuards::default();
+        for _ in 0..MAX_CONSECUTIVE_RESETS {
+            guards_reset.on_demux_ok();
+            assert!(guards_reset.on_decode_reset().is_ok());
+        }
+        guards_reset.on_demux_ok();
+        assert!(guards_reset.on_decode_reset().is_err());
+
+        // Only decoder.decode() returning Ok resets BOTH decode counters.
+        let mut guards_recover = DecodeErrorGuards::default();
+        for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
+            assert!(guards_recover.on_decode_error("bad").is_ok());
+        }
+        for _ in 0..MAX_CONSECUTIVE_RESETS {
+            assert!(guards_recover.on_decode_reset().is_ok());
+        }
+        guards_recover.on_decode_ok();
+        assert!(guards_recover.on_decode_error("transient").is_ok());
+        assert!(guards_recover.on_decode_reset().is_ok());
+
+        // 0-frame WAV hitting EOF at initial_skip_secs == 0.0 must return Err (Failed), not Eof.
+        let empty_wav = make_wav_bytes(48_000, 0);
+        let (mut prod, _cons) = rtrb::RingBuffer::<f32>::new(1024);
+        let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let seek_seq = AtomicU64::new(0);
+        let frames_out = AtomicU64::new(0);
+        let mut meter = RunningLevelMeter::default();
+        let noop_swap: SeekSwapCallback = Box::new(|_| {});
+        let res = decode_media_inner(
+            42,
+            Box::new(Cursor::new(empty_wav)),
+            "wav",
+            48_000,
+            &mut prod,
+            &cmd_rx,
+            &stop,
+            &seek_seq,
+            0,
+            &frames_out,
+            &mut meter,
+            0.0,
+            &mut None,
+            &mut None,
+            &noop_swap,
+        );
+        assert!(res.is_err(), "expected 0-frame EOF to fail, got {res:?}");
+    }
+
+    #[test]
+    fn request_seek_increments_seek_seq_before_send_and_carries_seq() {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let handle = DecoderHandle {
+            cmd_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            seek_seq: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(AtomicU8::new(DecoderState::Running as u8)),
+            error_msg: Arc::new(Mutex::new(None)),
+            played_frames_hint: Arc::new(AtomicU64::new(0)),
+            cancel_tx,
+            join: None,
+        };
+        assert!(handle.request_seek(15.25));
+        assert_eq!(handle.seek_seq.load(Ordering::Acquire), 1);
+        match cmd_rx.try_recv().unwrap() {
+            DecoderCommand::Seek { target_secs, seq } => {
+                assert!((target_secs - 15.25).abs() < 1e-6);
+                assert_eq!(seq, 1);
+            }
+            DecoderCommand::Stop => panic!("expected Seek"),
+        }
+
+        // Second seek produces seq=2 and drain_pending_cmd keeps latest seq=2.
+        assert!(handle.request_seek(20.0));
+        assert!(handle.request_seek(25.0));
+        let stop = AtomicBool::new(false);
+        match drain_pending_cmd(&cmd_rx, &stop) {
+            PendingCmd::Seek { target_secs, seq } => {
+                assert!((target_secs - 25.0).abs() < 1e-6);
+                assert_eq!(seq, 3);
+            }
+            _ => panic!("expected Seek(25.0, seq=3)"),
+        }
+    }
+
+    #[test]
+    fn mpeg_ts_extractor_preserves_state_across_unaligned_http_chunks() {
+        let make_pkt = |pid: u16, pusi: bool, payload: &[u8]| -> [u8; 188] {
+            let mut pkt = [0xFF_u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = (if pusi { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
+            pkt[2] = (pid & 0xFF) as u8;
+            pkt[3] = 0x10;
+            let n = payload.len().min(184);
+            pkt[4..4 + n].copy_from_slice(&payload[..n]);
+            pkt
+        };
+
+        let mut pes = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
+        pes.extend_from_slice(&[0x11; 175]);
+        let p1 = make_pkt(0x0100, true, &pes);
+        let p2 = make_pkt(0x0100, false, &[0x22; 184]);
+        let p3 = make_pkt(0x0100, false, &[0x33; 184]);
+
+        let mut stream = Vec::with_capacity(188 * 3);
+        stream.extend_from_slice(&p1);
+        stream.extend_from_slice(&p2);
+        stream.extend_from_slice(&p3);
+
+        // Split mid-PES AND mid-packet across multiple arbitrary HTTP chunks.
+        let mut ext = MpegTsAudioExtractor::new();
+        let mut out = Vec::new();
+        for chunk in [&stream[..200], &stream[200..350], &stream[350..410], &stream[410..]] {
+            out.extend_from_slice(&ext.push(chunk));
+        }
+        out.extend_from_slice(&ext.flush());
+
+        assert_eq!(out.len(), 175 + 184 + 184);
+        assert!(out[..175].iter().all(|&b| b == 0x11));
+        assert!(out[175..175 + 184].iter().all(|&b| b == 0x22));
+        assert!(out[175 + 184..].iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn progressive_seek_defers_swap_until_first_audio_frames_ready() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let wav = make_wav_bytes(48_000, 9_600);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = Arc::clone(&hits);
+
+        let (addr, _srv) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let wav = wav.clone();
+                    let hits_s = Arc::clone(&hits_s);
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 512];
+                        let _ = sock.read(&mut req_buf).await;
+                        let hit = hits_s.fetch_add(1, Ordering::Relaxed);
+                        if hit >= 1 {
+                            // Simulate slow seek response before body starts.
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&wav).await;
+                    });
+                }
+            });
+            (addr, task)
+        });
+
+        let (prod, cons) = rtrb::RingBuffer::<f32>::new(48_000 * 2);
+        let swapped = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let swapped_cb = Arc::clone(&swapped);
+        let handle = spawn_decoder_worker(
+            rt.handle().clone(),
+            http,
+            77,
+            AudioSource::Resolved(ResolvedStream {
+                url: format!("http://{addr}/track.wav"),
+                encryption: StreamEncryption::Progressive,
+                protocol: "progressive".to_string(),
+                mime_type: "audio/wav".to_string(),
+                preset: String::new(),
+                expires_at_ms: None,
+                priority: 0,
+            }),
+            48_000,
+            48_000 * 2,
+            prod,
+            Box::new(move |new_c| {
+                swapped_cb.lock().unwrap().push(new_c.slots());
+            }),
+            None,
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cons.slots() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cons.slots() > 0);
+        assert!(handle.request_seek(0.05));
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        while swapped.lock().unwrap().is_empty() && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let slots_on_swap = *swapped.lock().unwrap().first().expect("expected deferred seek swap");
+        assert!(
+            slots_on_swap > 0,
+            "expected deferred on_seek_swap to fire only after audio frames were pushed, got {slots_on_swap}"
+        );
+        handle.signal_stop();
     }
 }

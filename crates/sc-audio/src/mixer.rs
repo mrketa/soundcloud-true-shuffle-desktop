@@ -22,6 +22,11 @@ pub enum MixerCommand {
         make_active: bool,
         generation: u64,
     },
+    /// Swaps the ringbuffer consumer for `deck` (only if `generation` matches).
+    ///
+    /// For the active deck, this clears `seek_pending`, resumes `master_ramp` over 5 ms if playing,
+    /// and preserves `active_frames_played` without resetting it so `sc-app`'s
+    /// `seek_base_secs + (engine_pos - engine_pos_at_seek)` position math remains monotonic.
     SwapDeckConsumer {
         deck: DeckId,
         consumer: Consumer<f32>,
@@ -43,7 +48,12 @@ pub enum MixerCommand {
     },
     Pause,
     Resume,
+    /// Fades `master_ramp` to `0.0` and sets `seek_pending` so once silence is reached the mixer
+    /// stops popping the pre-seek deck, freezes `active_frames_played`, and suppresses underruns
+    /// until the active-deck `SwapDeckConsumer` arrives or recovery clears `seek_pending`.
     BeginSeekFade,
+    /// Clears `seek_pending` and restores `master_ramp` to `1.0` if playing.
+    CancelSeekFade,
     SetVolume(f32),
     SetMuted(bool),
     SetEq {
@@ -117,6 +127,8 @@ impl MixerSharedTelemetry {
     }
 }
 
+const UNITY_FRAC_SLEW: f64 = 0.002;
+
 struct DeckSlot {
     consumer: Option<Consumer<f32>>,
     gain_multiplier: f32,
@@ -124,8 +136,14 @@ struct DeckSlot {
     generation: u64,
     hist_l: [f32; 4],
     hist_r: [f32; 4],
+    last_l: f32,
+    last_r: f32,
+    drain_l: [f32; 2],
+    drain_r: [f32; 2],
+    drain_len: u8,
     frac_pos: f64,
     primed: bool,
+    prime_filled: u8,
 }
 
 impl DeckSlot {
@@ -137,8 +155,14 @@ impl DeckSlot {
             generation: 0,
             hist_l: [0.0; 4],
             hist_r: [0.0; 4],
+            last_l: 0.0,
+            last_r: 0.0,
+            drain_l: [0.0; 2],
+            drain_r: [0.0; 2],
+            drain_len: 0,
             frac_pos: 0.0,
             primed: false,
+            prime_filled: 0,
         }
     }
 
@@ -146,8 +170,14 @@ impl DeckSlot {
     fn reset_varispeed(&mut self) {
         self.hist_l = [0.0; 4];
         self.hist_r = [0.0; 4];
+        self.last_l = 0.0;
+        self.last_r = 0.0;
+        self.drain_l = [0.0; 2];
+        self.drain_r = [0.0; 2];
+        self.drain_len = 0;
         self.frac_pos = 0.0;
         self.primed = false;
+        self.prime_filled = 0;
     }
 
     #[inline]
@@ -156,10 +186,17 @@ impl DeckSlot {
     }
 
     #[inline]
+    fn is_abandoned(&self) -> bool {
+        self.consumer.as_ref().is_none_or(Consumer::is_abandoned)
+    }
+
+    #[inline]
     fn is_drained(&self) -> bool {
-        self.consumer
-            .as_ref()
-            .is_none_or(|c| c.is_abandoned() && c.slots() < 2)
+        self.drain_len == 0
+            && self
+                .consumer
+                .as_ref()
+                .is_none_or(|c| c.is_abandoned() && c.slots() < 2)
     }
 
     #[inline]
@@ -194,68 +231,95 @@ impl DeckSlot {
     }
 
     #[inline]
+    fn pop_buffered_or_ring(&mut self, underruns: &mut u64) -> (f32, f32, bool, bool) {
+        if self.drain_len > 0 {
+            let l = self.drain_l[0];
+            let r = self.drain_r[0];
+            self.drain_l[0] = self.drain_l[1];
+            self.drain_r[0] = self.drain_r[1];
+            self.drain_len -= 1;
+            return (l, r, true, false);
+        }
+        let (l, r, ok) = self.pop_stereo(underruns);
+        (l, r, ok, true)
+    }
+
+    #[inline]
     fn pop_stereo_varispeed(&mut self, speed: f32, underruns: &mut u64) -> (f32, f32, u64) {
-        if (speed - 1.0).abs() < 1e-4 && (!self.primed || self.frac_pos < 1e-3) {
-            if self.primed {
-                self.primed = false;
-                self.frac_pos = 0.0;
+        let at_unity = (speed - 1.0).abs() < 1e-4;
+        if at_unity && !self.primed {
+            let (l, r, ok, from_ring) = self.pop_buffered_or_ring(underruns);
+            if ok {
+                self.last_l = l;
+                self.last_r = r;
+                return (l, r, u64::from(from_ring));
             }
-            let (l, r, ok) = self.pop_stereo(underruns);
-            return (l, r, u64::from(ok));
+            return (0.0, 0.0, 0);
         }
 
         let mut consumed = 0u64;
         if !self.primed {
-            let (l0, r0, ok0) = self.pop_stereo(underruns);
-            if ok0 {
-                consumed += 1;
+            if self.prime_filled == 0 {
+                let mut u = 0u64;
+                let (l0, r0, ok0, from_ring0) = self.pop_buffered_or_ring(&mut u);
+                if !ok0 {
+                    if self.is_abandoned() {
+                        return (0.0, 0.0, 0);
+                    }
+                    if u > 0 {
+                        *underruns += 1;
+                    }
+                    return (0.0, 0.0, 0);
+                }
+                if from_ring0 {
+                    consumed += 1;
+                }
+                self.hist_l = [self.last_l, self.last_l, l0, l0];
+                self.hist_r = [self.last_r, self.last_r, r0, r0];
+                self.prime_filled = 1;
             }
-            let (l1, r1, ok1) = self.pop_stereo(underruns);
-            if ok1 {
-                consumed += 1;
+            if self.prime_filled == 1 {
+                let mut u = 0u64;
+                let (l1, r1, ok1, from_ring1) = self.pop_buffered_or_ring(&mut u);
+                if ok1 {
+                    if from_ring1 {
+                        consumed += 1;
+                    }
+                    self.hist_l[3] = l1;
+                    self.hist_r[3] = r1;
+                    self.prime_filled = 2;
+                    self.frac_pos = 0.0;
+                    self.primed = true;
+                } else if self.is_abandoned() {
+                    self.prime_filled = 2;
+                    self.frac_pos = 0.0;
+                    self.primed = true;
+                } else {
+                    if u > 0 {
+                        *underruns += 1;
+                    }
+                    return (0.0, 0.0, consumed);
+                }
             }
-            let (l2, r2, ok2) = self.pop_stereo(underruns);
-            if ok2 {
-                consumed += 1;
-            }
-            let (l3, r3, ok3) = self.pop_stereo(underruns);
-            if ok3 {
-                consumed += 1;
-            }
-            self.hist_l = [
-                l0,
-                if ok1 { l1 } else { l0 },
-                if ok2 { l2 } else { l0 },
-                if ok3 { l3 } else { l0 },
-            ];
-            self.hist_r = [
-                r0,
-                if ok1 { r1 } else { r0 },
-                if ok2 { r2 } else { r0 },
-                if ok3 { r3 } else { r0 },
-            ];
+        }
+
+        if at_unity && self.frac_pos < 1e-3 {
+            // Re-engage unity bypass without discarding the two buffered lookahead samples.
+            let out_l = self.hist_l[1];
+            let out_r = self.hist_r[1];
+            self.drain_l = [self.hist_l[2], self.hist_l[3]];
+            self.drain_r = [self.hist_r[2], self.hist_r[3]];
+            self.drain_len = 2;
+            self.last_l = out_l;
+            self.last_r = out_r;
+            self.primed = false;
+            self.prime_filled = 0;
             self.frac_pos = 0.0;
-            self.primed = true;
+            return (out_l, out_r, consumed);
         }
 
-        self.frac_pos += speed as f64;
-        while self.frac_pos >= 1.0 {
-            let (nl, nr, ok) = self.pop_stereo(underruns);
-            self.hist_l[0] = self.hist_l[1];
-            self.hist_l[1] = self.hist_l[2];
-            self.hist_l[2] = self.hist_l[3];
-            self.hist_l[3] = if ok { nl } else { 0.0 };
-            self.hist_r[0] = self.hist_r[1];
-            self.hist_r[1] = self.hist_r[2];
-            self.hist_r[2] = self.hist_r[3];
-            self.hist_r[3] = if ok { nr } else { 0.0 };
-            if ok {
-                consumed += 1;
-            }
-            self.frac_pos -= 1.0;
-        }
-
-        let frac = self.frac_pos as f32;
+        // Interpolate BEFORE advancing `frac_pos` so entering varispeed starts continuously at `last`.
+        let frac = clamp_finite(self.frac_pos as f32, 0.0, 1.0, 0.0);
         let out_l = cubic_hermite(
             self.hist_l[0],
             self.hist_l[1],
@@ -270,6 +334,52 @@ impl DeckSlot {
             self.hist_r[3],
             frac,
         );
+        self.last_l = out_l;
+        self.last_r = out_r;
+
+        let step = if at_unity {
+            if self.frac_pos <= 0.5 {
+                1.0 - self.frac_pos.min(UNITY_FRAC_SLEW)
+            } else {
+                1.0 + (1.0 - self.frac_pos).min(UNITY_FRAC_SLEW)
+            }
+        } else {
+            speed as f64
+        };
+        let prev_frac = self.frac_pos;
+        let mut shifted = 0u64;
+        self.frac_pos += step;
+        while self.frac_pos >= 1.0 {
+            let mut u = 0u64;
+            let (nl, nr, ok, from_ring) = self.pop_buffered_or_ring(&mut u);
+            if ok {
+                self.hist_l = [self.hist_l[1], self.hist_l[2], self.hist_l[3], nl];
+                self.hist_r = [self.hist_r[1], self.hist_r[2], self.hist_r[3], nr];
+                if from_ring {
+                    consumed += 1;
+                }
+                shifted += 1;
+                self.frac_pos -= 1.0;
+            } else if self.is_abandoned() {
+                self.hist_l = [self.hist_l[1], self.hist_l[2], self.hist_l[3], 0.0];
+                self.hist_r = [self.hist_r[1], self.hist_r[2], self.hist_r[3], 0.0];
+                shifted += 1;
+                self.frac_pos -= 1.0;
+            } else {
+                // Transient underrun: hold `frac_pos` without shifting `0.0` into `hist[3]`,
+                // counting at most 1 underrun per output frame.
+                if u > 0 {
+                    *underruns += 1;
+                }
+                self.frac_pos = if shifted == 0 {
+                    prev_frac
+                } else {
+                    self.frac_pos.min(1.0)
+                };
+                break;
+            }
+        }
+
         (out_l, out_r, consumed)
     }
 }
@@ -331,6 +441,8 @@ pub struct DualDeckMixer {
     deck_b: DeckSlot,
     active_deck: DeckId,
     playing: bool,
+    seek_pending: bool,
+    reverb_cleared_while_paused: bool,
     master_ramp: AntiClickRamp,
     volume: f32,
     muted: bool,
@@ -378,6 +490,8 @@ impl DualDeckMixer {
             deck_b: DeckSlot::empty(),
             active_deck: DeckId::A,
             playing: false,
+            seek_pending: false,
+            reverb_cleared_while_paused: true,
             master_ramp: AntiClickRamp::new(0.0),
             volume: vol,
             muted,
@@ -406,11 +520,25 @@ impl DualDeckMixer {
     }
 
     pub fn set_output_format(&mut self, sample_rate: u32, out_channels: usize) {
-        self.sample_rate = sample_rate.max(8_000);
+        let old_sr = self.sample_rate.max(8_000);
+        let new_sr = sample_rate.max(8_000);
+        if new_sr != old_sr {
+            let scaled_release = ((self.duck_release_frames as u64).saturating_mul(new_sr as u64)
+                + (old_sr as u64 / 2))
+                / old_sr as u64;
+            self.duck_release_frames = (scaled_release as usize).max(16);
+        }
+        self.sample_rate = new_sr;
         self.out_channels = out_channels.max(1);
         self.micro_fade_frames = ((self.sample_rate * MICRO_FADE_MS) / 1000).max(16) as usize;
         self.eq.set_sample_rate(self.sample_rate);
         self.reverb.set_sample_rate(self.sample_rate);
+    }
+
+    #[inline]
+    fn reset_dsp_states(&mut self) {
+        self.reverb.clear();
+        self.eq.reset_state();
     }
 
     #[inline]
@@ -460,6 +588,9 @@ impl DualDeckMixer {
                         self.solo_fade = SoloFade::None;
                         self.preempt_pending = false;
                         self.preempt_fade.set_immediate(1.0);
+                        self.seek_pending = false;
+                        self.reverb_cleared_while_paused = false;
+                        self.reset_dsp_states();
                         let slot = self.slot_mut(deck);
                         slot.env.set_immediate(0.0);
                         slot.env.ramp_to(1.0, micro);
@@ -499,12 +630,15 @@ impl DualDeckMixer {
                     self.slot_mut(deck).env.set_immediate(0.0);
                     self.slot_mut(deck).env.ramp_to(1.0, micro);
                     if deck == self.active_deck {
+                        self.seek_pending = false;
+                        self.reset_dsp_states();
                         self.telemetry
                             .active_deck_drained
                             .store(false, Ordering::Relaxed);
-                    }
-                    if self.playing {
-                        self.master_ramp.ramp_to(1.0, micro);
+                        if self.playing {
+                            self.reverb_cleared_while_paused = false;
+                            self.master_ramp.ramp_to(1.0, micro);
+                        }
                     }
                 }
                 MixerCommand::ClearDeck(deck) => {
@@ -514,6 +648,9 @@ impl DualDeckMixer {
                     slot.reset_varispeed();
                     slot.env.set_immediate(0.0);
                     slot.generation = slot.generation.wrapping_add(1);
+                    if deck == self.active_deck {
+                        self.seek_pending = false;
+                    }
                 }
                 MixerCommand::StartCrossfade {
                     duration_secs,
@@ -530,6 +667,8 @@ impl DualDeckMixer {
                             self.playing = true;
                             self.telemetry.playing.store(true, Ordering::Relaxed);
                         }
+                        self.seek_pending = false;
+                        self.reverb_cleared_while_paused = false;
                         self.master_ramp.ramp_to(1.0, micro);
                         self.preempt_fade.set_immediate(1.0);
                         let dur = clamp_finite(duration_secs, 0.05, 300.0, 2.0);
@@ -593,7 +732,7 @@ impl DualDeckMixer {
                         self.telemetry
                             .crossfade_active
                             .store(false, Ordering::Relaxed);
-                        if !self.playing {
+                        if !self.playing || (self.seek_pending && self.master_ramp.current() <= 1e-6) {
                             self.finish_preempt_swap(None);
                         } else {
                             self.preempt_pending = true;
@@ -621,6 +760,9 @@ impl DualDeckMixer {
                         self.active_deck = new_active;
                         self.slot_mut(new_active).env.set_immediate(1.0);
                         self.playing = true;
+                        self.seek_pending = false;
+                        self.reverb_cleared_while_paused = false;
+                        self.reset_dsp_states();
                         self.master_ramp.set_immediate(1.0);
                         self.crossfade_active = false;
                         self.preempt_pending = false;
@@ -663,12 +805,22 @@ impl DualDeckMixer {
                 }
                 MixerCommand::Resume => {
                     self.playing = true;
+                    self.seek_pending = false;
+                    self.reverb_cleared_while_paused = false;
                     self.solo_fade = SoloFade::None;
                     self.master_ramp.ramp_to(1.0, self.micro_fade_frames);
                     self.telemetry.playing.store(true, Ordering::Relaxed);
                 }
                 MixerCommand::BeginSeekFade => {
+                    self.seek_pending = true;
                     self.master_ramp.ramp_to(0.0, self.micro_fade_frames);
+                }
+                MixerCommand::CancelSeekFade => {
+                    self.seek_pending = false;
+                    if self.playing {
+                        self.reverb_cleared_while_paused = false;
+                        self.master_ramp.ramp_to(1.0, self.micro_fade_frames);
+                    }
                 }
                 MixerCommand::SetVolume(vol) => {
                     self.volume = clamp_finite(vol, 0.0, 1.5, self.volume);
@@ -737,8 +889,11 @@ impl DualDeckMixer {
         let old_cons = self.slot_mut(old_active).consumer.take();
         self.retire_consumer(old_cons);
         self.active_deck = new_active;
+        self.seek_pending = false;
+        self.reset_dsp_states();
         if self.playing {
             let micro = self.micro_fade_frames;
+            self.reverb_cleared_while_paused = false;
             self.slot_mut(new_active).env.set_immediate(0.0);
             self.slot_mut(new_active).env.ramp_to(1.0, micro);
             self.master_ramp.ramp_to(1.0, micro);
@@ -852,6 +1007,10 @@ impl DualDeckMixer {
 
         // When paused and fade-out finished, output silence (unless a DJ voice overlay is active).
         if !self.playing && master <= 1e-6 {
+            if !self.reverb_cleared_while_paused {
+                self.reset_dsp_states();
+                self.reverb_cleared_while_paused = true;
+            }
             batch.output_frames += 1;
             if self.voice_consumer.is_none() && voice_sample == 0.0 {
                 batch.observe_output(0.0, 0.0);
@@ -860,6 +1019,32 @@ impl DualDeckMixer {
             let v_out = soft_clip(voice_sample * vol);
             batch.observe_output(v_out, v_out);
             return (v_out, v_out);
+        }
+
+        // Once seek fade hits silence, stop popping the old deck, freeze `active_frames_played`,
+        // and suppress underruns until active-deck `SwapDeckConsumer` arrives or recovery fires.
+        if self.seek_pending && master <= 1e-6 && !self.crossfade_active && !self.preempt_pending {
+            let active_drained = match self.active_deck {
+                DeckId::A => self.deck_a.is_drained(),
+                DeckId::B => self.deck_b.is_drained(),
+            };
+            if active_drained {
+                self.seek_pending = false;
+                if self.playing {
+                    self.reverb_cleared_while_paused = false;
+                    self.master_ramp.ramp_to(1.0, self.micro_fade_frames);
+                }
+                batch.active_deck_drained = Some(true);
+            } else {
+                batch.output_frames += 1;
+                if self.voice_consumer.is_none() && voice_sample == 0.0 {
+                    batch.observe_output(0.0, 0.0);
+                    return (0.0, 0.0);
+                }
+                let v_out = soft_clip(voice_sample * vol);
+                batch.observe_output(v_out, v_out);
+                return (v_out, v_out);
+            }
         }
 
         let speed = self.speed_ramp.next_value();
@@ -958,6 +1143,9 @@ impl DualDeckMixer {
             if finished_fade_out {
                 self.solo_fade = SoloFade::None;
                 self.playing = false;
+                self.seek_pending = false;
+                self.reset_dsp_states();
+                self.reverb_cleared_while_paused = true;
                 self.master_ramp.set_immediate(0.0);
                 self.telemetry.playing.store(false, Ordering::Relaxed);
                 let active = self.active_deck;
@@ -1319,5 +1507,269 @@ mod tests {
             .unwrap();
         mixer.render_stereo_f32(&mut warmup);
         assert_eq!(read_levels(&telemetry), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn begin_seek_fade_freezes_position_and_underruns_and_recovers_safely() {
+        let sr = 48_000_u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(16);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(16);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(sr, 2, 1.0, false, cmd_rx, garbage_tx, Arc::clone(&telemetry));
+
+        let (mut prod, cons) = RingBuffer::<f32>::new(4_096);
+        for _ in 0..500 {
+            prod.push(0.5).unwrap();
+            prod.push(-0.5).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        mixer.render_stereo_f32(&mut out);
+        cmd_tx.push(MixerCommand::BeginSeekFade).unwrap();
+        mixer.render_stereo_f32(&mut out);
+        let pos_after_fade = telemetry.active_frames_played.load(Ordering::Relaxed);
+        let underruns_after_fade = telemetry.underruns.load(Ordering::Relaxed);
+
+        // Drain 48,000 more frames while seek is pending with an empty-ish alive producer:
+        // position MUST freeze, underruns MUST stay frozen, output MUST be silence.
+        let mut block = vec![0.0_f32; 1_024 * 2];
+        for _ in 0..47 {
+            mixer.render_stereo_f32(&mut block);
+            assert!(block.iter().all(|&s| s == 0.0));
+        }
+        assert_eq!(telemetry.active_frames_played.load(Ordering::Relaxed), pos_after_fade);
+        assert_eq!(telemetry.underruns.load(Ordering::Relaxed), underruns_after_fade);
+
+        // Explicit CancelSeekFade clears seek_pending and restores master_ramp.
+        for _ in 0..600 {
+            prod.push(0.5).unwrap();
+            prod.push(-0.5).unwrap();
+        }
+        cmd_tx.push(MixerCommand::CancelSeekFade).unwrap();
+        mixer.render_stereo_f32(&mut out);
+        let tail_l = out[out.len() - 2];
+        assert!(tail_l > 0.35, "expected CancelSeekFade to restore output, got {tail_l}");
+
+        // Abandoned producer while seek_pending recovers cleanly without sticking master_ramp at 0.0.
+        cmd_tx.push(MixerCommand::BeginSeekFade).unwrap();
+        mixer.render_stereo_f32(&mut out);
+        drop(prod);
+        // Drain remaining samples? Once seek_pending && master<=1e-6, abandon recovery only fires when slots < 2.
+        let (dead_p, dead_c) = RingBuffer::<f32>::new(16);
+        drop(dead_p);
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: dead_c,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 2,
+            })
+            .unwrap();
+        mixer.render_stereo_f32(&mut out);
+        assert!(!mixer.seek_pending);
+        assert_eq!(mixer.master_ramp.target(), 1.0);
+        assert!(telemetry.active_deck_drained.load(Ordering::Relaxed));
+
+        // Direct BeginSeekFade + empty abandoned consumer clears seek_pending and restores master_ramp.
+        let (dead_p2, dead_c2) = RingBuffer::<f32>::new(16);
+        drop(dead_p2);
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: dead_c2,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 3,
+            })
+            .unwrap();
+        cmd_tx.push(MixerCommand::BeginSeekFade).unwrap();
+        mixer.render_stereo_f32(&mut out);
+        assert!(!mixer.seek_pending);
+        assert_eq!(mixer.master_ramp.target(), 1.0);
+    }
+
+    #[test]
+    fn set_output_format_rescales_duck_release_duration() {
+        let (_cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(8);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(8);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(48_000, 2, 1.0, false, cmd_rx, garbage_tx, telemetry);
+        let initial_secs = mixer.duck_release_frames as f64 / 48_000.0;
+
+        mixer.set_output_format(96_000, 2);
+        let secs_96k = mixer.duck_release_frames as f64 / 96_000.0;
+        assert!((secs_96k - initial_secs).abs() < 1e-4, "96k={secs_96k} init={initial_secs}");
+
+        mixer.set_output_format(44_100, 2);
+        let secs_44k = mixer.duck_release_frames as f64 / 44_100.0;
+        assert!((secs_44k - initial_secs).abs() < 1e-4, "44k={secs_44k} init={initial_secs}");
+    }
+
+    #[test]
+    fn varispeed_smooth_entry_unity_reentry_and_transient_underrun() {
+        let mut slot = DeckSlot::empty();
+        let (mut prod, cons) = RingBuffer::<f32>::new(4_096);
+        // Push linear ramp 0.00, 0.01, 0.02, ..., 0.99 * 10 (1000 frames).
+        for i in 0..1_000usize {
+            let v = (i as f32) * 0.001;
+            prod.push(v).unwrap();
+            prod.push(-v).unwrap();
+        }
+        slot.consumer = Some(cons);
+
+        let mut underruns = 0u64;
+        // 1. Unity pops establish `last_l`/`last_r`.
+        for i in 0..50usize {
+            let (l, r, c) = slot.pop_stereo_varispeed(1.0, &mut underruns);
+            assert_eq!(c, 1);
+            assert!((l - (i as f32) * 0.001).abs() < 1e-6);
+            assert!((r + (i as f32) * 0.001).abs() < 1e-6);
+        }
+        let prev_l = slot.last_l; // 0.049
+
+        // 2. Entering varispeed starts continuously from `prev_l` (no jump/click).
+        let (entry_l, _, _) = slot.pop_stereo_varispeed(1.15, &mut underruns);
+        assert!(
+            (entry_l - prev_l).abs() < 1e-6,
+            "expected continuous varispeed entry at {prev_l}, got {entry_l}"
+        );
+        let mut last = entry_l;
+        for _ in 0..120 {
+            let (l, _, _) = slot.pop_stereo_varispeed(1.15, &mut underruns);
+            assert!(
+                (l - last).abs() < 0.003,
+                "click on varispeed ramp: prev={last} cur={l}"
+            );
+            last = l;
+        }
+        assert!(slot.primed);
+
+        // 3. Settling back to unity nudges `frac_pos` to 0.0 and drains lookahead without skipping.
+        let mut reentered = false;
+        for _ in 0..400 {
+            let (l, _, _) = slot.pop_stereo_varispeed(1.0, &mut underruns);
+            assert!(
+                (l - last).abs() < 0.003,
+                "click during unity re-entry: prev={last} cur={l}"
+            );
+            last = l;
+            if !slot.primed && slot.drain_len == 0 {
+                reentered = true;
+                break;
+            }
+        }
+        assert!(reentered, "expected unity bypass to re-engage cleanly");
+        assert_eq!(underruns, 0);
+
+        // 4. Transient underrun holds `frac_pos`, does NOT shift 0.0 into hist[3], and counts <= 1 underrun/frame.
+        let mut slot2 = DeckSlot::empty();
+        let (mut prod2, cons2) = RingBuffer::<f32>::new(16);
+        for _ in 0..2 {
+            prod2.push(0.5).unwrap();
+            prod2.push(0.5).unwrap();
+        }
+        slot2.consumer = Some(cons2);
+        let mut u2 = 0u64;
+        // Prime varispeed consuming both frames; advancing by 1.5 hits 1 transient underrun on this frame.
+        let _ = slot2.pop_stereo_varispeed(1.5, &mut u2);
+        assert_eq!(u2, 1, "expected at most 1 underrun on priming output frame");
+        let hist_before = slot2.hist_l;
+        let frac_before = slot2.frac_pos;
+        let u2_before = u2;
+        let (ul, ur, uc) = slot2.pop_stereo_varispeed(1.5, &mut u2);
+        assert_eq!(uc, 0);
+        assert_eq!(u2 - u2_before, 1, "expected at most 1 underrun per output frame");
+        assert_eq!(slot2.hist_l, hist_before, "transient underrun must not shift 0.0 into hist[3]");
+        assert_eq!(slot2.frac_pos, frac_before, "transient underrun must hold frac_pos");
+        assert!(ul.is_finite() && ur.is_finite());
+        // Pushing 2 fresh frames resumes cleanly.
+        prod2.push(0.5).unwrap();
+        prod2.push(0.5).unwrap();
+        prod2.push(0.5).unwrap();
+        prod2.push(0.5).unwrap();
+        let (rl, _, rc) = slot2.pop_stereo_varispeed(1.5, &mut u2);
+        assert!(rc > 0);
+        assert!(rl.abs() < 1e-6, "expected held frame 0.0 on first resume call, got {rl}");
+        let (rl2, _, _) = slot2.pop_stereo_varispeed(1.5, &mut u2);
+        assert!((rl2 - 0.5).abs() < 0.05, "expected resumed signal ~0.5, got {rl2}");
+    }
+
+    #[test]
+    fn reverb_and_eq_cleared_on_discontinuities_and_paused_silence() {
+        let sr = 48_000_u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(32);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(32);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(sr, 2, 1.0, false, cmd_rx, garbage_tx, telemetry);
+
+        let (mut pa, ca) = RingBuffer::<f32>::new(48_000 * 2);
+        let (mut pb, cb) = RingBuffer::<f32>::new(48_000 * 2);
+        for _ in 0..8_000 {
+            pa.push(0.6).unwrap();
+            pa.push(0.6).unwrap();
+            pb.push(0.6).unwrap();
+            pb.push(0.6).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: ca,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::B,
+                consumer: cb,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: 2,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::SetReverb {
+                mix: 0.5,
+                room: 0.8,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::SetEq {
+                enabled: true,
+                bands_db: [9.0, 0.0, 0.0, 0.0, 0.0],
+            })
+            .unwrap();
+
+        let mut buf = vec![0.0_f32; 2_048 * 2];
+        mixer.render_stereo_f32(&mut buf);
+        assert!(!mixer.reverb.is_cleared());
+
+        // StartCrossfade must NOT clear reverb!
+        cmd_tx
+            .push(MixerCommand::StartCrossfade {
+                duration_secs: 0.5,
+                curve: CrossfadeCurve::Smooth,
+            })
+            .unwrap();
+        let mut short_buf = vec![0.0_f32; 128 * 2];
+        mixer.render_stereo_f32(&mut short_buf);
+        assert!(!mixer.reverb.is_cleared(), "StartCrossfade must not clear reverb");
+
+        // Pause -> once master reaches 0, reverb & EQ clear once.
+        cmd_tx.push(MixerCommand::Pause).unwrap();
+        mixer.render_stereo_f32(&mut buf);
+        assert!(mixer.reverb_cleared_while_paused);
+        assert!(mixer.reverb.is_cleared());
     }
 }

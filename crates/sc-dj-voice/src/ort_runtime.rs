@@ -183,7 +183,8 @@ async fn download_once(
     if !resp.status().is_success() {
         bail!("HTTP {} downloading {label}", resp.status());
     }
-    let total = resp.content_length().unwrap_or(expected_bytes).max(1);
+    let expected_content_length = resp.content_length();
+    let total = expected_content_length.unwrap_or(expected_bytes).max(1);
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let file_name = dest
         .file_name()
@@ -219,6 +220,13 @@ async fn download_once(
     file.flush().context("flush error")?;
     drop(file);
 
+    if let Some(expected) = expected_content_length
+        && loaded != expected
+    {
+        bail!(
+            "incomplete download for {label}: received {loaded} bytes, expected {expected}"
+        );
+    }
     if loaded < 128 {
         bail!("downloaded file for {label} is unexpectedly tiny ({loaded} bytes)");
     }
@@ -290,7 +298,7 @@ impl VoiceEngine {
             .build()
             .context("failed to build HTTP client")?;
 
-        let (model_path, tok_bytes, backend) = match model {
+        let (model_path, vocab, backend) = match model {
             DjVoiceModel::StudioHd => {
                 let dir = cache_dir.join("kokoro-v1.0");
                 let tok_path = dir.join("tokenizer.json");
@@ -325,12 +333,12 @@ impl VoiceEngine {
                     )
                     .await
                 })?;
-                let tok_bytes = std::fs::read(&tok_path)?;
+                let vocab = load_tokenizer_vocab(&tok_path)?;
                 let mut voices = HashMap::new();
                 voices.insert("am_michael".to_string(), load_kokoro_voice_bin(&default_voice_path)?);
                 (
                     mdl_path,
-                    tok_bytes,
+                    vocab,
                     LoadedBackend::Kokoro {
                         model_dir: dir,
                         voices,
@@ -371,10 +379,9 @@ impl VoiceEngine {
                     )
                     .await
                 })?;
-                let tok_bytes = std::fs::read(&tok_path)?;
-                let npz_bytes = std::fs::read(&voices_path)?;
-                let voices = parse_voices_npz(&npz_bytes)?;
-                (mdl_path, tok_bytes, LoadedBackend::Lite { voices })
+                let vocab = load_tokenizer_vocab(&tok_path)?;
+                let voices = load_voices_npz(&voices_path)?;
+                (mdl_path, vocab, LoadedBackend::Lite { voices })
             }
         };
 
@@ -384,7 +391,6 @@ impl VoiceEngine {
             detail: &format!("Loading {}...", model.label()),
         });
 
-        let vocab = parse_tokenizer_vocab(&tok_bytes)?;
         let env = ort::init()
             .with_name("sc-dj-voice")
             .build()
@@ -633,10 +639,35 @@ fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+fn load_tokenizer_vocab(path: &Path) -> Result<HashMap<char, i64>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read tokenizer {}", path.display()))?;
+    match parse_tokenizer_vocab(&bytes) {
+        Ok(vocab) => Ok(vocab),
+        Err(err) => {
+            let _ = std::fs::remove_file(path);
+            Err(err).with_context(|| format!("invalid tokenizer {}", path.display()))
+        }
+    }
+}
+
+fn load_voices_npz(path: &Path) -> Result<HashMap<String, VoiceMatrix>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read voices archive {}", path.display()))?;
+    match parse_voices_npz(&bytes) {
+        Ok(voices) => Ok(voices),
+        Err(err) => {
+            let _ = std::fs::remove_file(path);
+            Err(err).with_context(|| format!("invalid voices archive {}", path.display()))
+        }
+    }
+}
+
 fn load_kokoro_voice_bin(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read voice file {}", path.display()))?;
     if bytes.is_empty() || bytes.len() % (256 * 4) != 0 {
+        let _ = std::fs::remove_file(path);
         bail!(
             "voice file {} has invalid size ({} bytes; expected non-zero multiple of {})",
             path.display(),
@@ -711,5 +742,80 @@ pub fn run() {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let n = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sc-dj-voice-test-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn corrupt_cached_assets_are_deleted_on_parse_failure() {
+        let dir = temp_test_dir("corrupt");
+        let tok = dir.join("tokenizer.json");
+        let npz = dir.join("voices.npz");
+        let bin = dir.join("am_michael.bin");
+        std::fs::write(&tok, b"{not valid json").unwrap();
+        std::fs::write(&npz, b"not a zip archive at all").unwrap();
+        std::fs::write(&bin, vec![0u8; 300]).unwrap();
+
+        assert!(load_tokenizer_vocab(&tok).is_err());
+        assert!(!tok.exists(), "corrupt tokenizer.json must be deleted");
+
+        assert!(load_voices_npz(&npz).is_err());
+        assert!(!npz.exists(), "corrupt voices.npz must be deleted");
+
+        assert!(load_kokoro_voice_bin(&bin).is_err());
+        assert!(!bin.exists(), "corrupt voice bin must be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_once_rejects_truncated_content_length_body() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = temp_test_dir("truncated");
+        let dest = dir.join("asset.bin");
+        let res = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&vec![0xABu8; 256]).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            let http = reqwest::Client::new();
+            let r = download_once(
+                &http,
+                &dest,
+                &format!("http://{addr}/asset.bin"),
+                "test asset",
+                1024,
+            )
+            .await;
+            let _ = srv.await;
+            r
+        });
+        assert!(res.is_err(), "expected truncated download to fail");
+        assert!(!dest.exists(), "truncated asset must not be committed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
