@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -110,28 +110,49 @@ pub(crate) async fn fetch_bytes_with_retry(
 ) -> Result<Vec<u8>, AudioError> {
     let mut attempt = 0usize;
     loop {
-        let resp = send_get_with_retry(http, url, label, global_cancel, local_cancel).await?;
-        let body_res = tokio::select! {
-            res = resp.bytes() => res,
+        if *global_cancel.borrow() || *local_cancel.borrow() {
+            return Err(AudioError::Network(format!("{label} cancelled")));
+        }
+        let send_res = tokio::select! {
+            res = http.get(url).send() => res,
             _ = wait_any_cancel(global_cancel, local_cancel) => {
                 return Err(AudioError::Network(format!("{label} cancelled")));
             }
         };
-        match body_res {
-            Ok(bytes) => return Ok(bytes.to_vec()),
-            Err(e) => {
-                let err = AudioError::Network(crate::redact_reqwest_error(&e));
-                if attempt >= HTTP_RETRY_BACKOFFS.len() {
-                    return Err(err);
-                }
-                let delay = HTTP_RETRY_BACKOFFS[attempt];
-                attempt += 1;
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = wait_any_cancel(global_cancel, local_cancel) => {
-                        return Err(AudioError::Network(format!("{label} cancelled")));
+        let err = match send_res {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let msg = format!("{label} returned HTTP {status}");
+                    if !is_retryable_status(status) {
+                        return Err(AudioError::Network(msg));
+                    }
+                    AudioError::Network(msg)
+                } else {
+                    let body_res = tokio::select! {
+                        res = resp.bytes() => res,
+                        _ = wait_any_cancel(global_cancel, local_cancel) => {
+                            return Err(AudioError::Network(format!("{label} cancelled")));
+                        }
+                    };
+                    match body_res {
+                        Ok(bytes) => return Ok(bytes.to_vec()),
+                        Err(e) => AudioError::Network(crate::redact_reqwest_error(&e)),
                     }
                 }
+            }
+            Err(e) => AudioError::Network(crate::redact_reqwest_error(&e)),
+        };
+
+        if attempt >= HTTP_RETRY_BACKOFFS.len() {
+            return Err(err);
+        }
+        let delay = HTTP_RETRY_BACKOFFS[attempt];
+        attempt += 1;
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = wait_any_cancel(global_cancel, local_cancel) => {
+                return Err(AudioError::Network(format!("{label} cancelled")));
             }
         }
     }
@@ -447,7 +468,8 @@ pub async fn fetch_segment_bytes_cancellable(
 pub struct ChannelMediaSource {
     rx: Mutex<Receiver<Result<Vec<u8>, AudioError>>>,
     stop_flag: Arc<AtomicBool>,
-    abort_flag: Arc<AtomicBool>,
+    seek_seq: Arc<AtomicU64>,
+    expected_seek_seq: u64,
     current: Vec<u8>,
     pos: usize,
     eof: bool,
@@ -459,28 +481,37 @@ impl ChannelMediaSource {
         rx: Receiver<Result<Vec<u8>, AudioError>>,
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
-        Self::from_prefix_and_receiver_with_abort(
+        Self::from_prefix_and_receiver_with_seek_seq(
             prefix,
             rx,
             stop_flag,
-            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            0,
         )
     }
 
-    pub fn from_prefix_and_receiver_with_abort(
+    pub fn from_prefix_and_receiver_with_seek_seq(
         prefix: Vec<u8>,
         rx: Receiver<Result<Vec<u8>, AudioError>>,
         stop_flag: Arc<AtomicBool>,
-        abort_flag: Arc<AtomicBool>,
+        seek_seq: Arc<AtomicU64>,
+        expected_seek_seq: u64,
     ) -> Self {
         Self {
             rx: Mutex::new(rx),
             stop_flag,
-            abort_flag,
+            seek_seq,
+            expected_seek_seq,
             current: prefix,
             pos: 0,
             eof: false,
         }
+    }
+
+    #[inline]
+    fn should_abort(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+            || self.seek_seq.load(Ordering::Acquire) != self.expected_seek_seq
     }
 }
 
@@ -489,16 +520,14 @@ impl Read for ChannelMediaSource {
         if self.eof {
             return Ok(0);
         }
+        if self.should_abort() {
+            self.eof = true;
+            return Ok(0);
+        }
         while self.pos >= self.current.len() {
-            if self.stop_flag.load(Ordering::Acquire) {
+            if self.should_abort() {
                 self.eof = true;
                 return Ok(0);
-            }
-            if self.abort_flag.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "read aborted for seek",
-                ));
             }
             let recv_res = self
                 .rx

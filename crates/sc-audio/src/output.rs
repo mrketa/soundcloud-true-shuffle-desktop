@@ -117,6 +117,8 @@ fn select_fallback_config(
         SampleFormat::I16,
         SampleFormat::U16,
         SampleFormat::I24,
+        SampleFormat::F64,
+        SampleFormat::U8,
     ];
     for &target_fmt in FORMAT_PRIORITY {
         let mut best: Option<(u8, SupportedStreamConfig)> = None;

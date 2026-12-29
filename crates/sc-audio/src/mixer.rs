@@ -76,6 +76,7 @@ pub struct MixerSharedTelemetry {
     pub stream_errors: AtomicU64,
     pub crossfades_completed: AtomicU64,
     pub preempt_swaps: AtomicU64,
+    pub standby_rejected: AtomicU64,
     pub load_seq: AtomicU64,
     pub peak_left_bits: AtomicU32,
     pub peak_right_bits: AtomicU32,
@@ -98,6 +99,7 @@ impl MixerSharedTelemetry {
             stream_errors: AtomicU64::new(0),
             crossfades_completed: AtomicU64::new(0),
             preempt_swaps: AtomicU64::new(0),
+            standby_rejected: AtomicU64::new(0),
             load_seq: AtomicU64::new(0),
             peak_left_bits: AtomicU32::new(0.0_f32.to_bits()),
             peak_right_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -133,7 +135,7 @@ impl DeckSlot {
     fn is_drained(&self) -> bool {
         self.consumer
             .as_ref()
-            .is_none_or(|c| c.is_abandoned() && c.is_empty())
+            .is_none_or(|c| c.is_abandoned() && c.slots() < 2)
     }
 
     #[inline]
@@ -430,6 +432,10 @@ impl DualDeckMixer {
                         self.telemetry
                             .crossfade_progress_bits
                             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    } else {
+                        self.telemetry
+                            .standby_rejected
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 MixerCommand::StartFadeOut {
@@ -470,6 +476,10 @@ impl DualDeckMixer {
                             self.preempt_pending = true;
                             self.preempt_fade.ramp_to(0.0, self.micro_fade_frames);
                         }
+                    } else {
+                        self.telemetry
+                            .standby_rejected
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 MixerCommand::PreemptToStandbyWithFadeIn {
@@ -513,6 +523,10 @@ impl DualDeckMixer {
                             .active_deck_drained
                             .store(false, Ordering::Relaxed);
                         self.telemetry.preempt_swaps.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.telemetry
+                            .standby_rejected
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 MixerCommand::Pause => {

@@ -81,7 +81,7 @@ pub struct DecodeReport {
 pub struct DecoderHandle {
     pub cmd_tx: Sender<DecoderCommand>,
     pub stop_flag: Arc<AtomicBool>,
-    pub wake_flag: Arc<AtomicBool>,
+    pub seek_seq: Arc<AtomicU64>,
     pub state: Arc<AtomicU8>,
     pub error_msg: Arc<Mutex<Option<String>>>,
     pub played_frames_hint: Arc<AtomicU64>,
@@ -92,7 +92,6 @@ pub struct DecoderHandle {
 impl DecoderHandle {
     pub fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        self.wake_flag.store(true, Ordering::Release);
         let _ = self.cancel_tx.send(true);
         let _ = self.cmd_tx.send(DecoderCommand::Stop);
     }
@@ -105,7 +104,8 @@ impl DecoderHandle {
             return false;
         }
         if self.cmd_tx.send(DecoderCommand::Seek(target_secs.max(0.0))).is_ok() {
-            self.wake_flag.store(true, Ordering::Release);
+            // Bump `seek_seq` strictly AFTER enqueueing `Seek` so any reader observing the bump sees the command.
+            self.seek_seq.fetch_add(1, Ordering::Release);
             true
         } else {
             false
@@ -155,13 +155,13 @@ pub fn spawn_decoder_worker(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let wake_flag = Arc::new(AtomicBool::new(false));
+    let seek_seq = Arc::new(AtomicU64::new(0));
     let state = Arc::new(AtomicU8::new(DecoderState::Running as u8));
     let error_msg = Arc::new(Mutex::new(None));
     let played_frames_hint = Arc::new(AtomicU64::new(0));
 
     let stop_t = Arc::clone(&stop_flag);
-    let wake_t = Arc::clone(&wake_flag);
+    let seek_seq_t = Arc::clone(&seek_seq);
     let state_t = Arc::clone(&state);
     let err_t = Arc::clone(&error_msg);
     let frames_t = Arc::clone(&played_frames_hint);
@@ -196,7 +196,7 @@ pub fn spawn_decoder_worker(
                     &mut producer,
                     &cmd_rx,
                     &stop_t,
-                    &wake_t,
+                    &seek_seq_t,
                     &mut cancel_rx,
                     &frames_t,
                     &mut meter,
@@ -212,7 +212,7 @@ pub fn spawn_decoder_worker(
                     &mut producer,
                     &cmd_rx,
                     &stop_t,
-                    &wake_t,
+                    &seek_seq_t,
                     &mut cancel_rx,
                     &frames_t,
                     &mut meter,
@@ -256,7 +256,7 @@ pub fn spawn_decoder_worker(
     DecoderHandle {
         cmd_tx,
         stop_flag,
-        wake_flag,
+        seek_seq,
         state,
         error_msg,
         played_frames_hint,
@@ -486,7 +486,7 @@ fn run_progressive(
     producer: &mut Producer<f32>,
     cmd_rx: &Receiver<DecoderCommand>,
     stop_flag: &Arc<AtomicBool>,
-    wake_flag: &Arc<AtomicBool>,
+    seek_seq: &Arc<AtomicU64>,
     global_cancel: &mut watch::Receiver<bool>,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
@@ -499,7 +499,19 @@ fn run_progressive(
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
-        wake_flag.store(false, Ordering::Release);
+        // Snapshot `seek_seq` BEFORE draining `cmd_rx` so no seek can slip between snapshot and read.
+        let iter_seek_seq = seek_seq.load(Ordering::Acquire);
+        match drain_pending_cmd(cmd_rx, stop_flag) {
+            PendingCmd::Stop => break,
+            PendingCmd::Seek(target_secs) => {
+                skip_in_secs = target_secs.max(0.0);
+                let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
+                active_prod = Some(new_p);
+                on_seek_swap(new_c);
+                continue;
+            }
+            PendingCmd::None => {}
+        }
         let (iter_cancel_tx, mut iter_cancel_rx) = watch::channel(false);
         let mut resp = rt_handle.block_on(send_get_with_retry(
             http,
@@ -646,11 +658,12 @@ fn run_progressive(
         };
 
         let cur_prod = active_prod.as_mut().unwrap_or(producer);
-        let source = ChannelMediaSource::from_prefix_and_receiver_with_abort(
+        let source = ChannelMediaSource::from_prefix_and_receiver_with_seek_seq(
             prefix,
             rx,
             Arc::clone(stop_flag),
-            Arc::clone(wake_flag),
+            Arc::clone(seek_seq),
+            iter_seek_seq,
         );
         let outcome = decode_media_inner(
             track_id,
@@ -660,7 +673,8 @@ fn run_progressive(
             cur_prod,
             cmd_rx,
             stop_flag,
-            wake_flag,
+            seek_seq,
+            iter_seek_seq,
             frames_out,
             meter,
             skip_in_secs,
@@ -714,7 +728,7 @@ fn run_hls(
     producer: &mut Producer<f32>,
     cmd_rx: &Receiver<DecoderCommand>,
     stop_flag: &Arc<AtomicBool>,
-    wake_flag: &Arc<AtomicBool>,
+    seek_seq: &Arc<AtomicU64>,
     global_cancel: &mut watch::Receiver<bool>,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
@@ -736,7 +750,21 @@ fn run_hls(
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
-        wake_flag.store(false, Ordering::Release);
+        // Snapshot `seek_seq` BEFORE draining `cmd_rx` so no seek can slip between snapshot and read.
+        let iter_seek_seq = seek_seq.load(Ordering::Acquire);
+        match drain_pending_cmd(cmd_rx, stop_flag) {
+            PendingCmd::Stop => break,
+            PendingCmd::Seek(target_secs) => {
+                let (next_seg, offset_secs) = plan.seek_target(target_secs);
+                start_seg = next_seg;
+                skip_in_seg_secs = offset_secs;
+                let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
+                active_prod = Some(new_p);
+                on_seek_swap(new_c);
+                continue;
+            }
+            PendingCmd::None => {}
+        }
         let (iter_cancel_tx, mut iter_cancel_rx) = watch::channel(false);
         let first_seg = &plan.segments[start_seg];
         let first_init_url = first_seg.init_map_url.clone();
@@ -865,11 +893,12 @@ fn run_hls(
         });
 
         let cur_prod = active_prod.as_mut().unwrap_or(producer);
-        let source = ChannelMediaSource::from_prefix_and_receiver_with_abort(
+        let source = ChannelMediaSource::from_prefix_and_receiver_with_seek_seq(
             prefix,
             rx,
             Arc::clone(stop_flag),
-            Arc::clone(wake_flag),
+            Arc::clone(seek_seq),
+            iter_seek_seq,
         );
         let outcome = decode_media_inner(
             track_id,
@@ -879,7 +908,8 @@ fn run_hls(
             cur_prod,
             cmd_rx,
             stop_flag,
-            wake_flag,
+            seek_seq,
+            iter_seek_seq,
             frames_out,
             meter,
             skip_in_seg_secs,
@@ -928,6 +958,110 @@ enum InnerOutcome {
     Done(DecodeReport),
 }
 
+enum PendingCmd {
+    None,
+    Stop,
+    Seek(f64),
+}
+
+fn drain_pending_cmd(cmd_rx: &Receiver<DecoderCommand>, stop_flag: &AtomicBool) -> PendingCmd {
+    let mut latest_seek = None;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        match cmd {
+            DecoderCommand::Stop => {
+                stop_flag.store(true, Ordering::Release);
+                return PendingCmd::Stop;
+            }
+            DecoderCommand::Seek(secs) if secs.is_finite() => {
+                latest_seek = Some(secs.max(0.0));
+            }
+            DecoderCommand::Seek(_) => {}
+        }
+    }
+    match latest_seek {
+        Some(secs) => PendingCmd::Seek(secs),
+        None => PendingCmd::None,
+    }
+}
+
+fn stopped_report(
+    track_id: u64,
+    frames_out: &AtomicU64,
+    source_sample_rate: u32,
+    output_sample_rate: u32,
+    meter: &RunningLevelMeter,
+) -> DecodeReport {
+    DecodeReport {
+        track_id,
+        decoded_frames: 0,
+        resampled_frames: frames_out.load(Ordering::Relaxed),
+        source_sample_rate,
+        output_sample_rate,
+        segments_fetched: 0,
+        auto_level: meter.finalize(track_id, 0),
+        eof_reached: false,
+    }
+}
+
+fn check_stop_or_seek(
+    track_id: u64,
+    output_sample_rate: u32,
+    stop_flag: &AtomicBool,
+    seek_seq: &AtomicU64,
+    iter_seek_seq: u64,
+    cmd_rx: &Receiver<DecoderCommand>,
+    frames_out: &AtomicU64,
+    meter: &RunningLevelMeter,
+) -> Option<InnerOutcome> {
+    if stop_flag.load(Ordering::Acquire) {
+        return Some(InnerOutcome::Done(stopped_report(
+            track_id,
+            frames_out,
+            output_sample_rate,
+            output_sample_rate,
+            meter,
+        )));
+    }
+    match drain_pending_cmd(cmd_rx, stop_flag) {
+        PendingCmd::Stop => Some(InnerOutcome::Done(stopped_report(
+            track_id,
+            frames_out,
+            output_sample_rate,
+            output_sample_rate,
+            meter,
+        ))),
+        PendingCmd::Seek(secs) => Some(InnerOutcome::Seek(secs)),
+        PendingCmd::None if seek_seq.load(Ordering::Acquire) != iter_seek_seq => {
+            for _ in 0..8 {
+                if stop_flag.load(Ordering::Acquire) {
+                    return Some(InnerOutcome::Done(stopped_report(
+                        track_id,
+                        frames_out,
+                        output_sample_rate,
+                        output_sample_rate,
+                        meter,
+                    )));
+                }
+                match drain_pending_cmd(cmd_rx, stop_flag) {
+                    PendingCmd::Stop => {
+                        return Some(InnerOutcome::Done(stopped_report(
+                            track_id,
+                            frames_out,
+                            output_sample_rate,
+                            output_sample_rate,
+                            meter,
+                        )));
+                    }
+                    PendingCmd::Seek(secs) => return Some(InnerOutcome::Seek(secs)),
+                    PendingCmd::None => std::thread::yield_now(),
+                }
+            }
+            None
+        }
+        PendingCmd::None => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_media_inner(
     track_id: u64,
@@ -937,7 +1071,8 @@ fn decode_media_inner(
     producer: &mut Producer<f32>,
     cmd_rx: &Receiver<DecoderCommand>,
     stop_flag: &AtomicBool,
-    wake_flag: &AtomicBool,
+    seek_seq: &AtomicU64,
+    iter_seek_seq: u64,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
     initial_skip_secs: f64,
@@ -945,14 +1080,45 @@ fn decode_media_inner(
     let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     hint.with_extension(hint_ext);
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| AudioError::Decode(format!("probe failed: {e}")))?;
+    let probed = match symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(outcome) = check_stop_or_seek(
+                track_id,
+                output_sample_rate,
+                stop_flag,
+                seek_seq,
+                iter_seek_seq,
+                cmd_rx,
+                frames_out,
+                meter,
+            ) {
+                return Ok(outcome);
+            }
+            return Err(AudioError::Decode(format!(
+                "probe failed: {}",
+                crate::redact_error_string(&e.to_string())
+            )));
+        }
+    };
+
+    if let Some(outcome) = check_stop_or_seek(
+        track_id,
+        output_sample_rate,
+        stop_flag,
+        seek_seq,
+        iter_seek_seq,
+        cmd_rx,
+        frames_out,
+        meter,
+    ) {
+        return Ok(outcome);
+    }
 
     let mut format = probed.format;
     let track = format
@@ -986,22 +1152,17 @@ fn decode_media_inner(
     };
 
     loop {
-        if stop_flag.load(Ordering::Acquire) {
-            stopped_or_abandoned = true;
-            break;
-        }
-        if let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                DecoderCommand::Stop => {
-                    stop_flag.store(true, Ordering::Release);
-                    stopped_or_abandoned = true;
-                    break;
-                }
-                DecoderCommand::Seek(secs) if secs.is_finite() => {
-                    return Ok(InnerOutcome::Seek(secs));
-                }
-                DecoderCommand::Seek(_) => {}
-            }
+        if let Some(outcome) = check_stop_or_seek(
+            track_id,
+            output_sample_rate,
+            stop_flag,
+            seek_seq,
+            iter_seek_seq,
+            cmd_rx,
+            frames_out,
+            meter,
+        ) {
+            return Ok(outcome);
         }
         let packet = match format.next_packet() {
             Ok(p) => {
@@ -1009,38 +1170,32 @@ fn decode_media_inner(
                 p
             }
             Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if stop_flag.load(Ordering::Acquire) {
-                    stopped_or_abandoned = true;
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
                 }
                 break;
             }
-            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::Interrupted => {
-                if stop_flag.load(Ordering::Acquire) {
-                    stopped_or_abandoned = true;
-                    break;
-                }
-                wake_flag.store(false, Ordering::Release);
-                if let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        DecoderCommand::Stop => {
-                            stop_flag.store(true, Ordering::Release);
-                            stopped_or_abandoned = true;
-                            break;
-                        }
-                        DecoderCommand::Seek(secs) if secs.is_finite() => {
-                            return Ok(InnerOutcome::Seek(secs));
-                        }
-                        DecoderCommand::Seek(_) => continue,
-                    }
-                }
-                return Err(AudioError::Decode(crate::redact_error_string(
-                    &err.to_string(),
-                )));
-            }
             Err(SymphoniaError::IoError(err)) => {
-                if stop_flag.load(Ordering::Acquire) {
-                    stopped_or_abandoned = true;
-                    break;
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
                 }
                 return Err(AudioError::Decode(crate::redact_error_string(
                     &err.to_string(),
@@ -1051,6 +1206,18 @@ fn decode_media_inner(
                 continue;
             }
             Err(SymphoniaError::DecodeError(msg)) => {
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
+                }
                 consecutive_demux_errors += 1;
                 if consecutive_demux_errors > MAX_CONSECUTIVE_DEMUX_ERRORS {
                     return Err(AudioError::Decode(format!(
@@ -1060,6 +1227,18 @@ fn decode_media_inner(
                 continue;
             }
             Err(err) => {
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
+                }
                 return Err(AudioError::Decode(crate::redact_error_string(
                     &err.to_string(),
                 )));
@@ -1076,21 +1255,50 @@ fn decode_media_inner(
                 continue;
             }
             Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if stop_flag.load(Ordering::Acquire) {
-                    stopped_or_abandoned = true;
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
                 }
                 break;
             }
             Err(SymphoniaError::IoError(err)) => {
-                if stop_flag.load(Ordering::Acquire) {
-                    stopped_or_abandoned = true;
-                    break;
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
                 }
                 return Err(AudioError::Decode(crate::redact_error_string(
                     &err.to_string(),
                 )));
             }
             Err(err) => {
+                if let Some(outcome) = check_stop_or_seek(
+                    track_id,
+                    output_sample_rate,
+                    stop_flag,
+                    seek_seq,
+                    iter_seek_seq,
+                    cmd_rx,
+                    frames_out,
+                    meter,
+                ) {
+                    return Ok(outcome);
+                }
                 return Err(AudioError::Decode(crate::redact_error_string(
                     &err.to_string(),
                 )));
@@ -1712,7 +1920,7 @@ mod tests {
         let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(48_000 * 2);
         let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let stop = AtomicBool::new(false);
-        let wake = AtomicBool::new(false);
+        let seek_seq = AtomicU64::new(0);
         let frames_out = AtomicU64::new(0);
         let mut meter = RunningLevelMeter::default();
         let reader_thread = std::thread::spawn(move || {
@@ -1734,7 +1942,8 @@ mod tests {
             &mut prod,
             &cmd_rx,
             &stop,
-            &wake,
+            &seek_seq,
+            0,
             &frames_out,
             &mut meter,
             0.0,
@@ -1786,7 +1995,7 @@ mod tests {
         let (mut prod2, _cons2) = rtrb::RingBuffer::<f32>::new(48_000 * 2);
         let (_cmd_tx2, cmd_rx2) = std::sync::mpsc::channel();
         let stop2 = AtomicBool::new(false);
-        let wake2 = AtomicBool::new(false);
+        let seek_seq2 = AtomicU64::new(0);
         let frames_out2 = AtomicU64::new(0);
         let mut meter2 = RunningLevelMeter::default();
         let err_res = decode_media_inner(
@@ -1800,11 +2009,105 @@ mod tests {
             &mut prod2,
             &cmd_rx2,
             &stop2,
-            &wake2,
+            &seek_seq2,
+            0,
             &frames_out2,
             &mut meter2,
             0.0,
         );
         assert!(err_res.is_err(), "expected Err on non-EOF IoError");
+    }
+
+    #[test]
+    fn seek_and_stop_during_header_probe_exit_cleanly_without_spin_or_failure() {
+        // 1. Seek while `get_probe().format()` is blocked inside `read_buf_exact` waiting for header bytes.
+        let (_tx, rx) = sync_channel::<Result<Vec<u8>, AudioError>>(1);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seek_seq = Arc::new(AtomicU64::new(0));
+        let source = ChannelMediaSource::from_prefix_and_receiver_with_seek_seq(
+            Vec::new(),
+            rx,
+            Arc::clone(&stop),
+            Arc::clone(&seek_seq),
+            0,
+        );
+        let seek_seq_t = Arc::clone(&seek_seq);
+        let start = std::time::Instant::now();
+        let join = std::thread::spawn(move || {
+            let (mut prod, _cons) = rtrb::RingBuffer::<f32>::new(1024);
+            let frames_out = AtomicU64::new(0);
+            let mut meter = RunningLevelMeter::default();
+            decode_media_inner(
+                7,
+                Box::new(source),
+                "mp3",
+                48_000,
+                &mut prod,
+                &cmd_rx,
+                &stop,
+                &seek_seq_t,
+                0,
+                &frames_out,
+                &mut meter,
+                0.0,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cmd_tx.send(DecoderCommand::Seek(5.0)).unwrap();
+        seek_seq.fetch_add(1, Ordering::Release);
+        let outcome = join.join().unwrap().expect("seek abort must not fail");
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "seek abort took too long: {:?}",
+            start.elapsed()
+        );
+        match outcome {
+            InnerOutcome::Seek(secs) => assert!((secs - 5.0).abs() < 1e-6),
+            other => panic!("expected Seek(5.0), got {other:?}"),
+        }
+
+        // 2. Stop while `get_probe().format()` is blocked returns Done { eof_reached: false }, not Failed or Eof.
+        let (_tx2, rx2) = sync_channel::<Result<Vec<u8>, AudioError>>(1);
+        let (cmd_tx2, cmd_rx2) = std::sync::mpsc::channel();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let seek_seq2 = Arc::new(AtomicU64::new(0));
+        let source2 = ChannelMediaSource::from_prefix_and_receiver_with_seek_seq(
+            Vec::new(),
+            rx2,
+            Arc::clone(&stop2),
+            Arc::clone(&seek_seq2),
+            0,
+        );
+        let stop2_t = Arc::clone(&stop2);
+        let start2 = std::time::Instant::now();
+        let join2 = std::thread::spawn(move || {
+            let (mut prod, _cons) = rtrb::RingBuffer::<f32>::new(1024);
+            let frames_out = AtomicU64::new(0);
+            let mut meter = RunningLevelMeter::default();
+            decode_media_inner(
+                8,
+                Box::new(source2),
+                "mp3",
+                48_000,
+                &mut prod,
+                &cmd_rx2,
+                &stop2_t,
+                &seek_seq2,
+                0,
+                &frames_out,
+                &mut meter,
+                0.0,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        stop2.store(true, Ordering::Release);
+        let _ = cmd_tx2.send(DecoderCommand::Stop);
+        let outcome2 = join2.join().unwrap().expect("stop abort must not fail");
+        assert!(start2.elapsed() < Duration::from_millis(250));
+        match outcome2 {
+            InnerOutcome::Done(report) => assert!(!report.eof_reached),
+            other => panic!("expected Done(eof=false), got {other:?}"),
+        }
     }
 }

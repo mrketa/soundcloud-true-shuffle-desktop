@@ -1075,3 +1075,58 @@ fn mpeg_ts_interleaved_second_audio_pid_preserves_primary_continuation() {
     assert!(extracted[..175].iter().all(|&b| b == 0xAA));
     assert!(extracted[175..].iter().all(|&b| b == 0xCC));
 }
+
+#[test]
+fn abandoned_single_sample_standby_counts_as_drained_and_rejects_swap() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, _garb_rx, tel) = setup_mixer(sr);
+    let (mut pa, ca) = RingBuffer::new(4_096);
+    for _ in 0..512 {
+        pa.push(0.3).unwrap();
+        pa.push(0.3).unwrap();
+    }
+    let (mut pb, cb) = RingBuffer::new(16);
+    // Single orphan sample then producer drops -> cannot form a stereo frame, must be drained.
+    pb.push(0.9).unwrap();
+    drop(pb);
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::B,
+            consumer: cb,
+            auto_level_gain: 1.0,
+            make_active: false,
+            generation: 2,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::StartCrossfade {
+            duration_secs: 0.1,
+            curve: CrossfadeCurve::Smooth,
+        })
+        .unwrap();
+    cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();
+    cmd_tx
+        .push(MixerCommand::PreemptToStandbyWithFadeIn {
+            duration_secs: 0.1,
+            curve: CrossfadeCurve::Smooth,
+        })
+        .unwrap();
+
+    let mut out = vec![0.0_f32; 512 * 2];
+    mixer.render_stereo_f32(&mut out);
+
+    assert_eq!(tel.standby_rejected.load(Ordering::Relaxed), 3);
+    assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), 0);
+    assert_eq!(tel.preempt_swaps.load(Ordering::Relaxed), 0);
+    assert_eq!(tel.active_deck.load(Ordering::Relaxed), 0);
+}

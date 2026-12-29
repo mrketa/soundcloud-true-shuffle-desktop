@@ -35,7 +35,20 @@ pub(crate) fn redact_url_for_error(raw: &str) -> String {
         }
         return url.path().to_string();
     }
-    raw.split(['?', '#']).next().unwrap_or(raw).to_string()
+    raw.split(['?', '#'])
+        .next()
+        .map(|base| {
+            if let Some(scheme_end) = base.find("://") {
+                let after_scheme = &base[scheme_end + 3..];
+                let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+                let authority = &after_scheme[..authority_end];
+                if let Some(at_pos) = authority.rfind('@') {
+                    return format!("{}{}", &base[..scheme_end + 3], &after_scheme[at_pos + 1..]);
+                }
+            }
+            base.to_string()
+        })
+        .unwrap_or_else(|| raw.to_string())
 }
 
 pub(crate) fn redact_error_string(raw: &str) -> String {
@@ -107,6 +120,7 @@ pub struct EngineTelemetry {
     pub stream_errors: u64,
     pub crossfades_completed: u64,
     pub preempt_swaps: u64,
+    pub standby_rejected: u64,
     pub load_seq: u64,
     pub sample_rate: u32,
     pub peak_left: f32,
@@ -171,6 +185,7 @@ impl EngineTelemetry {
             stream_errors: shared.stream_errors.load(Ordering::Relaxed),
             crossfades_completed: shared.crossfades_completed.load(Ordering::Relaxed),
             preempt_swaps: shared.preempt_swaps.load(Ordering::Relaxed),
+            standby_rejected: shared.standby_rejected.load(Ordering::Relaxed),
             load_seq: shared.load_seq.load(Ordering::Relaxed),
             sample_rate: sr,
             peak_left,
@@ -206,12 +221,20 @@ impl EngineOutput {
 }
 
 enum RetireWhen {
-    CrossfadeCompleted(u64),
-    PreemptCompleted(u64),
+    CrossfadeCompleted {
+        deck: DeckId,
+        target: u64,
+        reject_target: u64,
+    },
+    PreemptCompleted {
+        deck: DeckId,
+        target: u64,
+        reject_target: u64,
+    },
 }
 
 struct RetiringDecoder {
-    handle: DecoderHandle,
+    handle: Option<DecoderHandle>,
     when: RetireWhen,
 }
 
@@ -294,25 +317,56 @@ impl AudioEngine {
     }
 
     /// Drops retired `rtrb::Consumer<f32>` buffers on the control thread so the audio callback never frees heap memory,
-    /// and signals stop on outgoing decoders whose transition has completed.
+    /// stops outgoing decoders whose transition completed, and restores active decoders if a standby swap was rejected.
     pub fn reap_retired_consumers(&mut self) {
         while let Ok(retired) = self.garbage_rx.pop() {
             drop(retired);
         }
         let xfades = self.telemetry.crossfades_completed.load(Ordering::Relaxed);
         let preempts = self.telemetry.preempt_swaps.load(Ordering::Relaxed);
-        self.retiring_decoders.retain(|ret| {
-            let done = match ret.when {
-                RetireWhen::CrossfadeCompleted(target) => xfades >= target,
-                RetireWhen::PreemptCompleted(target) => preempts >= target,
+        let rejected = self.telemetry.standby_rejected.load(Ordering::Relaxed);
+        let mut to_stop = Vec::new();
+        let mut to_restore = Vec::new();
+        let mut remaining = Vec::new();
+        for ret in self.retiring_decoders.drain(..) {
+            let (deck, completed, was_rejected) = match ret.when {
+                RetireWhen::CrossfadeCompleted {
+                    deck,
+                    target,
+                    reject_target,
+                } => (deck, xfades >= target, rejected >= reject_target),
+                RetireWhen::PreemptCompleted {
+                    deck,
+                    target,
+                    reject_target,
+                } => (deck, preempts >= target, rejected >= reject_target),
             };
-            if done {
-                ret.handle.signal_stop();
-                false
+            if completed {
+                if let Some(h) = ret.handle {
+                    to_stop.push(h);
+                }
+            } else if was_rejected {
+                to_restore.push((deck, ret.handle));
             } else {
-                true
+                remaining.push(ret);
             }
-        });
+        }
+        self.retiring_decoders = remaining;
+        for h in to_stop {
+            h.signal_stop();
+        }
+        for (deck, maybe_handle) in to_restore {
+            let slot = match deck {
+                DeckId::A => &mut self.deck_a,
+                DeckId::B => &mut self.deck_b,
+            };
+            if slot.is_none() {
+                *slot = maybe_handle;
+                self.logical_active_deck = deck;
+            } else if let Some(h) = maybe_handle {
+                h.signal_stop();
+            }
+        }
     }
 
     pub fn active_deck(&self) -> DeckId {
@@ -407,7 +461,9 @@ impl AudioEngine {
 
     fn stop_retiring_decoders(&mut self) {
         for ret in self.retiring_decoders.drain(..) {
-            ret.handle.signal_stop();
+            if let Some(h) = ret.handle {
+                h.signal_stop();
+            }
         }
     }
 
@@ -502,8 +558,11 @@ impl AudioEngine {
         source: AudioSource,
         auto_level_stats: Option<&AutoLevelStats>,
     ) -> Result<(), AudioError> {
-        ensure_not_crossfading(self.telemetry.crossfade_active.load(Ordering::Relaxed))?;
         self.reap_retired_consumers();
+        ensure_no_transition_active(
+            self.telemetry.crossfade_active.load(Ordering::Relaxed),
+            !self.retiring_decoders.is_empty(),
+        )?;
         {
             let tx = self
                 .cmd_tx
@@ -573,18 +632,22 @@ impl AudioEngine {
             return Ok(());
         }
         let baseline_xfades = self.telemetry.crossfades_completed.load(Ordering::Relaxed);
+        let baseline_rejected = self.telemetry.standby_rejected.load(Ordering::Relaxed);
         let old_active = self.logical_active_deck;
         self.send_cmd(MixerCommand::StartCrossfade {
             duration_secs,
             curve,
         })?;
         self.stop_retiring_decoders();
-        if let Some(h) = self.take_deck_handle(old_active) {
-            self.retiring_decoders.push(RetiringDecoder {
-                handle: h,
-                when: RetireWhen::CrossfadeCompleted(baseline_xfades + 1),
-            });
-        }
+        let h = self.take_deck_handle(old_active);
+        self.retiring_decoders.push(RetiringDecoder {
+            handle: h,
+            when: RetireWhen::CrossfadeCompleted {
+                deck: old_active,
+                target: baseline_xfades + 1,
+                reject_target: baseline_rejected + 1,
+            },
+        });
         self.logical_active_deck = Self::other_deck(old_active);
         self.standby_deck = None;
         Ok(())
@@ -633,15 +696,19 @@ impl AudioEngine {
             return Ok(());
         }
         let baseline_preempts = self.telemetry.preempt_swaps.load(Ordering::Relaxed);
+        let baseline_rejected = self.telemetry.standby_rejected.load(Ordering::Relaxed);
         let old_active = self.logical_active_deck;
         self.send_cmd(MixerCommand::PreemptToStandby)?;
         self.stop_retiring_decoders();
-        if let Some(h) = self.take_deck_handle(old_active) {
-            self.retiring_decoders.push(RetiringDecoder {
-                handle: h,
-                when: RetireWhen::PreemptCompleted(baseline_preempts + 1),
-            });
-        }
+        let h = self.take_deck_handle(old_active);
+        self.retiring_decoders.push(RetiringDecoder {
+            handle: h,
+            when: RetireWhen::PreemptCompleted {
+                deck: old_active,
+                target: baseline_preempts + 1,
+                reject_target: baseline_rejected + 1,
+            },
+        });
         self.logical_active_deck = Self::other_deck(old_active);
         self.standby_deck = None;
         Ok(())
@@ -766,10 +833,13 @@ impl Drop for AudioEngine {
     }
 }
 
-fn ensure_not_crossfading(crossfade_active: bool) -> Result<(), AudioError> {
-    if crossfade_active {
+fn ensure_no_transition_active(
+    crossfade_active: bool,
+    transition_pending: bool,
+) -> Result<(), AudioError> {
+    if crossfade_active || transition_pending {
         return Err(AudioError::Device(
-            "crossfade active; defer standby preload".to_string(),
+            "transition active; defer standby preload".to_string(),
         ));
     }
     Ok(())
@@ -780,9 +850,22 @@ mod guard_tests {
     use super::*;
 
     #[test]
-    fn preload_guard_rejects_when_crossfade_active() {
-        assert!(ensure_not_crossfading(false).is_ok());
-        assert!(ensure_not_crossfading(true).is_err());
+    fn preload_guard_rejects_when_transition_active() {
+        assert!(ensure_no_transition_active(false, false).is_ok());
+        assert!(ensure_no_transition_active(true, false).is_err());
+        assert!(ensure_no_transition_active(false, true).is_err());
+    }
+
+    #[test]
+    fn redact_url_for_error_strips_userinfo_in_unparseable_url() {
+        assert_eq!(
+            redact_url_for_error("https://alice:secret@bad host/stream?token=123#frag"),
+            "https://bad host/stream"
+        );
+        assert_eq!(
+            redact_url_for_error("https://user:pw@bad host"),
+            "https://bad host"
+        );
     }
 
     #[test]
@@ -996,5 +1079,160 @@ mod guard_tests {
             tail_avg > 0.35,
             "expected unmuted output after rejected try_seek, got tail_avg={tail_avg}"
         );
+    }
+
+    #[test]
+    fn manual_preempt_blocks_immediate_preload_until_swap_finishes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(
+            48_000,
+            2,
+            1.0,
+            false,
+            cmd_rx,
+            garbage_tx,
+            Arc::clone(&telemetry),
+        );
+        let mut engine = AudioEngine {
+            rt_handle: rt.handle().clone(),
+            http: Client::new(),
+            output: EngineOutput::Headless {
+                sample_rate: 48_000,
+            },
+            cmd_tx: Arc::new(Mutex::new(cmd_tx)),
+            garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
+            telemetry: Arc::clone(&telemetry),
+            deck_a: None,
+            deck_b: None,
+            standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
+        };
+
+        let src = |v: f32| AudioSource::SyntheticPcm {
+            sample_rate: 48_000,
+            samples_stereo: vec![v; 48_000 * 2],
+        };
+        engine.load_active(1, src(0.2), None).unwrap();
+        engine.preload_standby(2, src(0.6), None).unwrap();
+        engine.preempt_to_standby().unwrap();
+
+        // Immediate preload before the 5 ms preempt micro-fade finishes MUST be rejected without mutating state.
+        let err = engine.preload_standby(3, src(0.9), None);
+        assert!(err.is_err(), "expected defer error while preempt is pending");
+        assert!(!engine.has_standby_decoder());
+        assert_eq!(engine.standby_deck, None);
+
+        // Once the mixer renders past the 5 ms micro-fade, preempt completes and preload succeeds on Deck A.
+        let mut buf = vec![0.0_f32; 512 * 2];
+        mixer.render_stereo_f32(&mut buf);
+        assert_eq!(engine.telemetry().preempt_swaps, 1);
+        engine.preload_standby(3, src(0.9), None).unwrap();
+        assert_eq!(engine.standby_deck, Some(DeckId::A));
+        assert!(engine.has_standby_decoder());
+    }
+
+    #[test]
+    fn rejected_standby_swap_increments_telemetry_and_restores_active_decoder_without_stopping() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(
+            48_000,
+            2,
+            1.0,
+            false,
+            cmd_rx,
+            garbage_tx,
+            Arc::clone(&telemetry),
+        );
+        let mut engine = AudioEngine {
+            rt_handle: rt.handle().clone(),
+            http: Client::new(),
+            output: EngineOutput::Headless {
+                sample_rate: 48_000,
+            },
+            cmd_tx: Arc::new(Mutex::new(cmd_tx)),
+            garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
+            telemetry: Arc::clone(&telemetry),
+            deck_a: None,
+            deck_b: None,
+            standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
+        };
+
+        engine
+            .load_active(
+                1,
+                AudioSource::SyntheticPcm {
+                    sample_rate: 48_000,
+                    samples_stereo: vec![0.4; 48_000 * 2],
+                },
+                None,
+            )
+            .unwrap();
+        // Preload a standby whose producer drops immediately with 0 frames (simulates standby dying before swap).
+        let (dead_prod, dead_cons) = RingBuffer::<f32>::new(16);
+        drop(dead_prod);
+        let (dummy_prod, _dummy_cons) = RingBuffer::<f32>::new(16);
+        let dummy_handle = spawn_decoder_worker(
+            rt.handle().clone(),
+            Client::new(),
+            2,
+            AudioSource::SyntheticPcm {
+                sample_rate: 48_000,
+                samples_stereo: vec![0.8; 4_800 * 2],
+            },
+            48_000,
+            16,
+            dummy_prod,
+            Box::new(|_| {}),
+            None,
+        );
+        engine.deck_b = Some(dummy_handle);
+        engine.standby_deck = Some(DeckId::B);
+        engine
+            .send_cmd(MixerCommand::LoadDeck {
+                deck: DeckId::B,
+                consumer: dead_cons,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: 99,
+            })
+            .unwrap();
+
+        engine.preempt_to_standby().unwrap();
+        let mut buf = vec![0.0_f32; 512 * 2];
+        mixer.render_stereo_f32(&mut buf);
+
+        assert_eq!(engine.telemetry().standby_rejected, 1);
+        assert_eq!(engine.telemetry().preempt_swaps, 0);
+        engine.reap_retired_consumers();
+        assert_eq!(engine.logical_active_deck, DeckId::A);
+        let active_h = engine.deck_a.as_ref().expect("Deck A handle restored");
+        assert!(
+            !active_h.stop_flag.load(Ordering::Acquire),
+            "still-live active decoder must NOT be stopped on standby rejection"
+        );
+        assert!(engine.retiring_decoders.is_empty());
     }
 }
