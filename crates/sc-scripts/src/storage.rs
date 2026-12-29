@@ -103,6 +103,14 @@ impl ScriptStorage {
         Ok(())
     }
 
+    /// Drops cached in-memory stores for scripts that are no longer active/enabled.
+    pub fn retain_scripts(&mut self, active_ids: &std::collections::HashSet<&str>) {
+        self.stores.retain(|id, _| active_ids.contains(id.as_str()));
+        if self.stores.capacity() > 64 && self.stores.capacity() > self.stores.len() * 4 {
+            self.stores.shrink_to_fit();
+        }
+    }
+
     pub fn get(&self, script_id: &str, key: &str) -> Option<Value> {
         let safe_id = sanitize_script_id(script_id)?;
         if let Some(map) = self.stores.get(&safe_id) {

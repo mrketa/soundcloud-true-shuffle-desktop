@@ -21,9 +21,9 @@ use tokio::sync::watch;
 use crate::AudioError;
 use crate::dsp::RunningLevelMeter;
 use crate::hls::{
-    ChannelMediaSource, ContainerKind, HlsPlan, fetch_and_parse_hls_cancellable,
-    fetch_bytes_with_retry, fetch_segment_bytes_cancellable, send_get_with_retry, sniff_container,
-    sniff_container_from_extracted, wait_any_cancel,
+    ChannelMediaSource, ContainerKind, HlsPlan, MAX_HLS_INIT_BYTES,
+    fetch_and_parse_hls_cancellable, fetch_bytes_with_retry, fetch_segment_bytes_cancellable,
+    send_get_with_retry, sniff_container, sniff_container_from_extracted, wait_any_cancel,
 };
 use crate::mpeg_ts::{TS_PACKET_SIZE, extract_audio_pes, is_mpeg_ts};
 
@@ -32,6 +32,9 @@ const RESAMPLER_CHUNK_FRAMES: usize = 1024;
 /// Container-EOF anti-click fade-out window (~45 ms).
 const EOF_FADE_MS: u64 = 45;
 const MAX_CONSECUTIVE_DEMUX_ERRORS: u32 = 8;
+const MAX_CONSECUTIVE_RESETS: u32 = 4;
+const MAX_HLS_INIT_CACHE_ENTRIES: usize = 8;
+const AUTO_LEVEL_MIN_SECS: u64 = 15;
 const PROGRESSIVE_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
 const PROGRESSIVE_SNIFF_BYTES: usize = TS_PACKET_SIZE * 3;
 
@@ -137,6 +140,12 @@ impl DecoderHandle {
     }
 }
 
+impl Drop for DecoderHandle {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
 /// Callback used when a seek completes inside the decoder worker and produces a fresh producer/consumer pair.
 pub type SeekSwapCallback = Box<dyn Fn(rtrb::Consumer<f32>) + Send + 'static>;
 
@@ -148,7 +157,7 @@ pub fn spawn_decoder_worker(
     source: AudioSource,
     output_sample_rate: u32,
     ring_capacity_samples: usize,
-    mut producer: Producer<f32>,
+    producer: Producer<f32>,
     on_seek_swap: SeekSwapCallback,
     on_auto_level: Option<Box<dyn FnOnce(AutoLevelStats) + Send + 'static>>,
 ) -> DecoderHandle {
@@ -178,7 +187,7 @@ pub fn spawn_decoder_worker(
                 samples_stereo,
                 output_sample_rate,
                 ring_capacity_samples,
-                &mut producer,
+                producer,
                 &cmd_rx,
                 &stop_t,
                 &frames_t,
@@ -193,7 +202,7 @@ pub fn spawn_decoder_worker(
                     &stream.url,
                     output_sample_rate,
                     ring_capacity_samples,
-                    &mut producer,
+                    producer,
                     &cmd_rx,
                     &stop_t,
                     &seek_seq_t,
@@ -209,7 +218,7 @@ pub fn spawn_decoder_worker(
                     &stream.url,
                     output_sample_rate,
                     ring_capacity_samples,
-                    &mut producer,
+                    producer,
                     &cmd_rx,
                     &stop_t,
                     &seek_seq_t,
@@ -226,7 +235,11 @@ pub fn spawn_decoder_worker(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Some(cb) = on_auto_level
+        let enough_audio = res.as_ref().is_ok_and(|r| {
+            r.eof_reached || r.decoded_frames >= output_sample_rate as u64 * AUTO_LEVEL_MIN_SECS
+        });
+        if enough_audio
+            && let Some(cb) = on_auto_level
             && let Some(stats) = meter.finalize(track_id, now_unix)
         {
             cb(stats);
@@ -272,7 +285,7 @@ fn run_synthetic_pcm(
     samples_stereo: Vec<f32>,
     output_sample_rate: u32,
     ring_capacity_samples: usize,
-    producer: &mut Producer<f32>,
+    mut producer: Producer<f32>,
     cmd_rx: &Receiver<DecoderCommand>,
     stop_flag: &AtomicBool,
     frames_out: &AtomicU64,
@@ -284,8 +297,6 @@ fn run_synthetic_pcm(
     let mut start_frame = 0usize;
     let mut decoded_frames = 0u64;
     let mut resampled_frames = 0u64;
-    let mut active_prod: Option<Producer<f32>>;
-    let mut cur_prod = &mut *producer;
     let mut stopped_or_abandoned = false;
 
     loop {
@@ -348,7 +359,7 @@ fn run_synthetic_pcm(
                         .map_err(|e| AudioError::Decode(e.to_string()))?;
                     pending_l.clear();
                     pending_r.clear();
-                    match push_stereo_slice(cur_prod, &out[0], &out[1], stop_flag, cmd_rx) {
+                    match push_stereo_slice(&mut producer, &out[0], &out[1], stop_flag, cmd_rx) {
                         PushStatus::Pushed => {
                             resampled_frames += out[0].len() as u64;
                             frames_out.store(resampled_frames, Ordering::Relaxed);
@@ -370,7 +381,7 @@ fn run_synthetic_pcm(
                 } else {
                     1.0
                 };
-                match push_single_frame(cur_prod, l * gain, r * gain, stop_flag, cmd_rx) {
+                match push_single_frame(&mut producer, l * gain, r * gain, stop_flag, cmd_rx) {
                     PushStatus::Pushed => {
                         resampled_frames += 1;
                         frames_out.store(resampled_frames, Ordering::Relaxed);
@@ -399,8 +410,7 @@ fn run_synthetic_pcm(
                 rs.reset();
             }
             let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-            active_prod = Some(new_p);
-            cur_prod = active_prod.as_mut().unwrap();
+            producer = new_p;
             on_seek_swap(new_c);
             resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
             continue;
@@ -427,7 +437,7 @@ fn run_synthetic_pcm(
                     } else {
                         1.0
                     };
-                    match push_single_frame(cur_prod, out[0][k] * g, out[1][k] * g, stop_flag, cmd_rx)
+                    match push_single_frame(&mut producer, out[0][k] * g, out[1][k] * g, stop_flag, cmd_rx)
                     {
                         PushStatus::Pushed => {
                             resampled_frames += 1;
@@ -454,8 +464,7 @@ fn run_synthetic_pcm(
             let target_frame = (clamped * source_sample_rate as f64).round() as usize;
             start_frame = target_frame.min(total_frames);
             let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-            active_prod = Some(new_p);
-            cur_prod = active_prod.as_mut().unwrap();
+            producer = new_p;
             on_seek_swap(new_c);
             resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
             continue;
@@ -483,7 +492,7 @@ fn run_progressive(
     url: &str,
     output_sample_rate: u32,
     ring_capacity_samples: usize,
-    producer: &mut Producer<f32>,
+    mut producer: Producer<f32>,
     cmd_rx: &Receiver<DecoderCommand>,
     stop_flag: &Arc<AtomicBool>,
     seek_seq: &Arc<AtomicU64>,
@@ -493,7 +502,6 @@ fn run_progressive(
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<DecodeReport, AudioError> {
     let mut skip_in_secs = 0.0_f64;
-    let mut active_prod = None::<Producer<f32>>;
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -506,7 +514,7 @@ fn run_progressive(
             PendingCmd::Seek(target_secs) => {
                 skip_in_secs = target_secs.max(0.0);
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                active_prod = Some(new_p);
+                producer = new_p;
                 on_seek_swap(new_c);
                 continue;
             }
@@ -657,7 +665,6 @@ fn run_progressive(
             }))
         };
 
-        let cur_prod = active_prod.as_mut().unwrap_or(producer);
         let source = ChannelMediaSource::from_prefix_and_receiver_with_seek_seq(
             prefix,
             rx,
@@ -670,7 +677,7 @@ fn run_progressive(
             Box::new(source),
             hint,
             output_sample_rate,
-            cur_prod,
+            &mut producer,
             cmd_rx,
             stop_flag,
             seek_seq,
@@ -693,7 +700,7 @@ fn run_progressive(
                 }
                 skip_in_secs = target_secs.max(0.0);
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                active_prod = Some(new_p);
+                producer = new_p;
                 on_seek_swap(new_c);
                 continue;
             }
@@ -725,7 +732,7 @@ fn run_hls(
     manifest_url: &str,
     output_sample_rate: u32,
     ring_capacity_samples: usize,
-    producer: &mut Producer<f32>,
+    mut producer: Producer<f32>,
     cmd_rx: &Receiver<DecoderCommand>,
     stop_flag: &Arc<AtomicBool>,
     seek_seq: &Arc<AtomicU64>,
@@ -740,10 +747,9 @@ fn run_hls(
         return Err(AudioError::Hls("media playlist has 0 segments".to_string()));
     }
     let mut key_cache = HashMap::new();
-    let mut init_cache: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut init_cache: HashMap<Arc<str>, Vec<u8>> = HashMap::new();
     let mut start_seg = 0usize;
     let mut skip_in_seg_secs = 0.0_f64;
-    let mut active_prod = None::<Producer<f32>>;
     let mut total_segments_fetched = 0usize;
 
     loop {
@@ -759,7 +765,7 @@ fn run_hls(
                 start_seg = next_seg;
                 skip_in_seg_secs = offset_secs;
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                active_prod = Some(new_p);
+                producer = new_p;
                 on_seek_swap(new_c);
                 continue;
             }
@@ -776,10 +782,14 @@ fn run_hls(
                     http,
                     map_url,
                     "init segment",
+                    MAX_HLS_INIT_BYTES,
                     global_cancel,
                     &mut iter_cancel_rx,
                 ))?;
-                init_cache.insert(map_url.clone(), fetched.clone());
+                if init_cache.len() >= MAX_HLS_INIT_CACHE_ENTRIES {
+                    init_cache.clear();
+                }
+                init_cache.insert(Arc::clone(map_url), fetched.clone());
                 fetched
             }
         } else {
@@ -835,11 +845,15 @@ fn run_hls(
                                 &http_f,
                                 map_url,
                                 "init segment",
+                                MAX_HLS_INIT_BYTES,
                                 &mut g_cancel_f,
                                 &mut l_cancel_f,
                             ))
                             .map(|b| {
-                                init_cache_f.insert(map_url.clone(), b.clone());
+                                if init_cache_f.len() >= MAX_HLS_INIT_CACHE_ENTRIES {
+                                    init_cache_f.clear();
+                                }
+                                init_cache_f.insert(Arc::clone(map_url), b.clone());
                                 b
                             })
                         };
@@ -892,7 +906,6 @@ fn run_hls(
             count
         });
 
-        let cur_prod = active_prod.as_mut().unwrap_or(producer);
         let source = ChannelMediaSource::from_prefix_and_receiver_with_seek_seq(
             prefix,
             rx,
@@ -905,7 +918,7 @@ fn run_hls(
             Box::new(source),
             hint,
             output_sample_rate,
-            cur_prod,
+            &mut producer,
             cmd_rx,
             stop_flag,
             seek_seq,
@@ -928,7 +941,7 @@ fn run_hls(
                 start_seg = next_seg;
                 skip_in_seg_secs = offset_secs;
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-                active_prod = Some(new_p);
+                producer = new_p;
                 on_seek_swap(new_c);
                 continue;
             }
@@ -1144,6 +1157,7 @@ fn decode_media_inner(
     let mut decoded_frames = 0u64;
     let mut resampled_frames = 0u64;
     let mut consecutive_demux_errors = 0u32;
+    let mut consecutive_resets = 0u32;
     let mut stopped_or_abandoned = false;
     let mut skip_frames = if initial_skip_secs.is_finite() {
         (initial_skip_secs.max(0.0) * source_sr as f64).round() as u64
@@ -1167,6 +1181,7 @@ fn decode_media_inner(
         let packet = match format.next_packet() {
             Ok(p) => {
                 consecutive_demux_errors = 0;
+                consecutive_resets = 0;
                 p
             }
             Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1202,6 +1217,12 @@ fn decode_media_inner(
                 )));
             }
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_resets += 1;
+                if consecutive_resets > MAX_CONSECUTIVE_RESETS {
+                    return Err(AudioError::Decode(format!(
+                        "demux exceeded {MAX_CONSECUTIVE_RESETS} consecutive resets"
+                    )));
+                }
                 decoder.reset();
                 continue;
             }
@@ -1251,6 +1272,12 @@ fn decode_media_inner(
             Ok(buf) => buf,
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_resets += 1;
+                if consecutive_resets > MAX_CONSECUTIVE_RESETS {
+                    return Err(AudioError::Decode(format!(
+                        "decoder exceeded {MAX_CONSECUTIVE_RESETS} consecutive resets"
+                    )));
+                }
                 decoder.reset();
                 continue;
             }

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::{Database, StorageError};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+pub const MAX_ARTWORK_DISK_ENTRIES: usize = 5_000;
 
 pub struct ArtworkCache {
     dir: PathBuf,
@@ -16,6 +17,14 @@ pub struct ArtworkCache {
 impl ArtworkCache {
     pub fn new(dir: PathBuf, max_bytes: u64) -> Result<Self, StorageError> {
         std::fs::create_dir_all(&dir)?;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
         Ok(Self { dir, max_bytes })
     }
 
@@ -36,6 +45,12 @@ impl ArtworkCache {
         bytes: &[u8],
         now_unix: u64,
     ) -> Result<PathBuf, StorageError> {
+        if bytes.is_empty() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "artwork payload is empty",
+            )));
+        }
         if bytes.len() as u64 > self.max_bytes {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -55,7 +70,7 @@ impl ArtworkCache {
             return Err(StorageError::Io(err));
         }
 
-        db.conn().execute(
+        if let Err(err) = db.conn().execute(
             "INSERT INTO artwork_cache (url_hash, url, file_name, size_bytes, last_accessed_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(url_hash) DO UPDATE SET
@@ -63,7 +78,10 @@ impl ArtworkCache {
                size_bytes = excluded.size_bytes,
                last_accessed_at = excluded.last_accessed_at",
             params![hash, url, file_name, bytes.len() as i64, now_unix as i64],
-        )?;
+        ) {
+            let _ = std::fs::remove_file(&final_path);
+            return Err(StorageError::Sqlite(err));
+        }
 
         self.evict_if_needed(db, &hash)?;
         Ok(final_path)
@@ -138,44 +156,62 @@ impl ArtworkCache {
 
     fn evict_if_needed(&self, db: &Database, keep_hash: &str) -> Result<(), StorageError> {
         let mut total = self.total_bytes(db)?;
-        if total <= self.max_bytes {
+        let mut count = self.entry_count(db)?;
+        if total <= self.max_bytes && count <= MAX_ARTWORK_DISK_ENTRIES {
             return Ok(());
         }
 
-        let mut stmt = db.conn().prepare(
-            "SELECT url_hash, file_name, size_bytes
-             FROM artwork_cache WHERE url_hash != ?1
-             ORDER BY last_accessed_at ASC, url_hash ASC",
-        )?;
-        let rows = stmt.query_map(params![keep_hash], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?.max(0) as u64,
-            ))
-        })?;
-        let candidates: Vec<_> = rows.filter_map(Result::ok).collect();
-        drop(stmt);
-
-        let tx = db.conn().unchecked_transaction()?;
-        for (hash, file_name, size) in candidates {
-            if total <= self.max_bytes {
+        loop {
+            if total <= self.max_bytes && count <= MAX_ARTWORK_DISK_ENTRIES {
                 break;
             }
-            let removed = match std::fs::remove_file(self.dir.join(file_name)) {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => false,
-            };
-            if removed {
-                tx.execute(
-                    "DELETE FROM artwork_cache WHERE url_hash = ?1",
-                    params![hash],
-                )?;
-                total = total.saturating_sub(size);
+            let mut stmt = db.conn().prepare(
+                "SELECT url_hash, file_name, size_bytes
+                 FROM artwork_cache WHERE url_hash != ?1
+                 ORDER BY last_accessed_at ASC, url_hash ASC
+                 LIMIT 64",
+            )?;
+            let batch: Vec<(String, String, u64)> = stmt
+                .query_map(params![keep_hash], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                })?
+                .filter_map(Result::ok)
+                .collect();
+            drop(stmt);
+            if batch.is_empty() {
+                break;
+            }
+
+            let mut deleted_any = false;
+            let tx = db.conn().unchecked_transaction()?;
+            for (hash, file_name, size) in batch {
+                if total <= self.max_bytes && count <= MAX_ARTWORK_DISK_ENTRIES {
+                    break;
+                }
+                let removed = match std::fs::remove_file(self.dir.join(file_name)) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                };
+                if removed {
+                    tx.execute(
+                        "DELETE FROM artwork_cache WHERE url_hash = ?1",
+                        params![hash],
+                    )?;
+                    total = total.saturating_sub(size);
+                    count = count.saturating_sub(1);
+                    deleted_any = true;
+                }
+            }
+            tx.commit()?;
+            if !deleted_any {
+                break;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 }

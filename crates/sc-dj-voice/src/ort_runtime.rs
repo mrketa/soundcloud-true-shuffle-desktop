@@ -393,6 +393,12 @@ impl VoiceEngine {
             .context("failed to create ONNX SessionBuilder")?
             .with_optimization_level(GraphOptimizationLevel::All)
             .map_err(|e| anyhow::anyhow!("failed to set ONNX optimization level: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow::anyhow!("failed to disable ONNX memory pattern: {e}"))?
+            .with_execution_providers([ort::ep::CPU::default()
+                .with_arena_allocator(false)
+                .build()])
+            .map_err(|e| anyhow::anyhow!("failed to configure ONNX CPU arena: {e}"))?
             .with_intra_threads(2)
             .map_err(|e| anyhow::anyhow!("failed to set ONNX intra threads: {e}"))?
             .commit_from_file(&model_path)
@@ -424,10 +430,12 @@ impl VoiceEngine {
     }
 
     fn synthesize(&mut self, text: &str, voice_id_str: &str, user_speed: f32) -> Result<(u32, String, f32)> {
-        let cleaned = text.trim();
-        if cleaned.is_empty() {
+        let cleaned_raw = text.trim();
+        if cleaned_raw.is_empty() {
             bail!("empty speech text");
         }
+        let cleaned: String = cleaned_raw.chars().take(1_000).collect();
+        let cleaned = cleaned.as_str();
         let voice = DjVoiceId::from_id(voice_id_str);
         let speed_mul = if user_speed.is_finite() {
             user_speed.clamp(0.85, 1.25)

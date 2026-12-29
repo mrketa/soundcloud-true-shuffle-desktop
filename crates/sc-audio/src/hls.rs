@@ -24,6 +24,11 @@ const HTTP_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(2),
 ];
 const CHANNEL_RECV_TIMEOUT: Duration = Duration::from_millis(50);
+pub(crate) const MAX_HLS_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_HLS_KEY_BYTES: usize = 1024;
+pub(crate) const MAX_HLS_INIT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_HLS_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_HLS_KEY_CACHE_ENTRIES: usize = 32;
 
 fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
@@ -38,7 +43,6 @@ pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
             return;
         }
     }
-    std::future::pending::<()>().await;
 }
 
 pub(crate) async fn wait_any_cancel(
@@ -105,6 +109,7 @@ pub(crate) async fn fetch_bytes_with_retry(
     http: &Client,
     url: &str,
     label: &str,
+    max_bytes: usize,
     global_cancel: &mut watch::Receiver<bool>,
     local_cancel: &mut watch::Receiver<bool>,
 ) -> Result<Vec<u8>, AudioError> {
@@ -120,7 +125,7 @@ pub(crate) async fn fetch_bytes_with_retry(
             }
         };
         let err = match send_res {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status();
                 if !status.is_success() {
                     let msg = format!("{label} returned HTTP {status}");
@@ -128,17 +133,36 @@ pub(crate) async fn fetch_bytes_with_retry(
                         return Err(AudioError::Network(msg));
                     }
                     AudioError::Network(msg)
+                } else if resp
+                    .content_length()
+                    .is_some_and(|len| len > max_bytes as u64)
+                {
+                    return Err(AudioError::Network(format!(
+                        "{label} exceeded size limit ({max_bytes} bytes)"
+                    )));
                 } else {
-                    let body_res = tokio::select! {
-                        res = resp.bytes() => res,
-                        _ = wait_any_cancel(global_cancel, local_cancel) => {
-                            return Err(AudioError::Network(format!("{label} cancelled")));
+                    let mut out = Vec::new();
+                    let read_err = loop {
+                        let next_chunk = tokio::select! {
+                            res = resp.chunk() => res,
+                            _ = wait_any_cancel(global_cancel, local_cancel) => {
+                                return Err(AudioError::Network(format!("{label} cancelled")));
+                            }
+                        };
+                        match next_chunk {
+                            Ok(Some(chunk)) => {
+                                if out.len().saturating_add(chunk.len()) > max_bytes {
+                                    return Err(AudioError::Network(format!(
+                                        "{label} exceeded size limit ({max_bytes} bytes)"
+                                    )));
+                                }
+                                out.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => return Ok(out),
+                            Err(e) => break AudioError::Network(crate::redact_reqwest_error(&e)),
                         }
                     };
-                    match body_res {
-                        Ok(bytes) => return Ok(bytes.to_vec()),
-                        Err(e) => AudioError::Network(crate::redact_reqwest_error(&e)),
-                    }
+                    read_err
                 }
             }
             Err(e) => AudioError::Network(crate::redact_reqwest_error(&e)),
@@ -185,8 +209,8 @@ pub struct HlsSegmentPlan {
     pub start_secs: f64,
     pub duration_secs: f32,
     pub media_sequence: u64,
-    pub init_map_url: Option<String>,
-    pub key_uri: Option<String>,
+    pub init_map_url: Option<Arc<str>>,
+    pub key_uri: Option<Arc<str>>,
     pub key_iv: Option<[u8; 16]>,
 }
 
@@ -279,9 +303,15 @@ pub async fn fetch_and_parse_hls_cancellable(
     let (_local_tx, mut local_cancel) = watch::channel(false);
     let mut current_url = manifest_url.to_string();
     for _depth in 0..3 {
-        let body =
-            fetch_bytes_with_retry(http, &current_url, "HLS manifest", cancel, &mut local_cancel)
-                .await?;
+        let body = fetch_bytes_with_retry(
+            http,
+            &current_url,
+            "HLS manifest",
+            MAX_HLS_MANIFEST_BYTES,
+            cancel,
+            &mut local_cancel,
+        )
+        .await?;
         let base = Url::parse(&current_url).map_err(|e| AudioError::Hls(e.to_string()))?;
         let parsed = m3u8_rs::parse_playlist_res(&body)
             .map_err(|e| AudioError::Hls(format!("failed to parse m3u8: {e:?}")))?;
@@ -299,8 +329,8 @@ pub async fn fetch_and_parse_hls_cancellable(
                     .to_string();
             }
             Playlist::MediaPlaylist(media) => {
-                let mut active_init_map_url: Option<String> = None;
-                let mut active_key_uri: Option<String> = None;
+                let mut active_init_map_url: Option<Arc<str>> = None;
+                let mut active_key_uri: Option<Arc<str>> = None;
                 let mut active_key_iv: Option<[u8; 16]> = None;
                 let mut is_encrypted_aes128 = false;
                 let mut segments = Vec::with_capacity(media.segments.len());
@@ -308,11 +338,11 @@ pub async fn fetch_and_parse_hls_cancellable(
 
                 for (idx, seg) in media.segments.iter().enumerate() {
                     if let Some(map) = &seg.map {
-                        active_init_map_url = Some(
+                        active_init_map_url = Some(Arc::<str>::from(
                             base.join(&map.uri)
                                 .map_err(|e| AudioError::Hls(e.to_string()))?
-                                .to_string(),
-                        );
+                                .as_str(),
+                        ));
                     }
                     if let Some(key) = &seg.key {
                         match &key.method {
@@ -329,11 +359,11 @@ pub async fn fetch_and_parse_hls_cancellable(
                                     .ok_or_else(|| {
                                         AudioError::Hls("AES-128 HLS key missing URI".to_string())
                                     })?;
-                                active_key_uri = Some(
+                                active_key_uri = Some(Arc::<str>::from(
                                     base.join(uri)
                                         .map_err(|e| AudioError::Hls(e.to_string()))?
-                                        .to_string(),
-                                );
+                                        .as_str(),
+                                ));
                                 active_key_iv = match &key.iv {
                                     Some(iv_str) => Some(parse_hls_iv(iv_str)?),
                                     None => None,
@@ -362,7 +392,9 @@ pub async fn fetch_and_parse_hls_cancellable(
                     cursor_secs += seg.duration as f64;
                 }
 
-                let init_map_url = segments.first().and_then(|s| s.init_map_url.clone());
+                let init_map_url = segments
+                    .first()
+                    .and_then(|s| s.init_map_url.as_deref().map(str::to_string));
                 return Ok(HlsPlan {
                     init_map_url,
                     segments,
@@ -438,15 +470,28 @@ pub async fn fetch_segment_bytes_cancellable(
     global_cancel: &mut watch::Receiver<bool>,
     local_cancel: &mut watch::Receiver<bool>,
 ) -> Result<Vec<u8>, AudioError> {
-    let raw =
-        fetch_bytes_with_retry(http, &seg.url, "HLS segment", global_cancel, local_cancel).await?;
+    let raw = fetch_bytes_with_retry(
+        http,
+        &seg.url,
+        "HLS segment",
+        MAX_HLS_SEGMENT_BYTES,
+        global_cancel,
+        local_cancel,
+    )
+    .await?;
     if let Some(key_uri) = &seg.key_uri {
-        let key = if let Some(cached) = key_cache.get(key_uri) {
+        let key = if let Some(cached) = key_cache.get(key_uri.as_ref()) {
             *cached
         } else {
-            let k_bytes =
-                fetch_bytes_with_retry(http, key_uri, "HLS key", global_cancel, local_cancel)
-                    .await?;
+            let k_bytes = fetch_bytes_with_retry(
+                http,
+                key_uri,
+                "HLS key",
+                MAX_HLS_KEY_BYTES,
+                global_cancel,
+                local_cancel,
+            )
+            .await?;
             if k_bytes.len() != 16 {
                 return Err(AudioError::Hls(format!(
                     "expected 16-byte AES-128 key, got {}",
@@ -455,7 +500,10 @@ pub async fn fetch_segment_bytes_cancellable(
             }
             let mut key_arr = [0u8; 16];
             key_arr.copy_from_slice(&k_bytes);
-            key_cache.insert(key_uri.clone(), key_arr);
+            if key_cache.len() >= MAX_HLS_KEY_CACHE_ENTRIES {
+                key_cache.clear();
+            }
+            key_cache.insert(key_uri.to_string(), key_arr);
             key_arr
         };
         let iv = seg.key_iv.unwrap_or_else(|| sequence_iv(seg.media_sequence));

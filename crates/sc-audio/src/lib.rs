@@ -88,7 +88,8 @@ pub(crate) fn redact_reqwest_error(err: &reqwest::Error) -> String {
 
 const RING_SECONDS: usize = 4;
 const CMD_QUEUE_CAPACITY: usize = 64;
-const GARBAGE_QUEUE_CAPACITY: usize = 256;
+const GARBAGE_QUEUE_CAPACITY: usize = 64;
+const AUTO_LEVEL_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -244,7 +245,7 @@ pub struct AudioEngine {
     output: EngineOutput,
     cmd_tx: Arc<Mutex<Producer<MixerCommand>>>,
     garbage_rx: Consumer<Consumer<f32>>,
-    auto_level_tx: mpsc::Sender<AutoLevelStats>,
+    auto_level_tx: mpsc::SyncSender<AutoLevelStats>,
     auto_level_rx: mpsc::Receiver<AutoLevelStats>,
     telemetry: Arc<MixerSharedTelemetry>,
     deck_a: Option<DecoderHandle>,
@@ -253,6 +254,7 @@ pub struct AudioEngine {
     logical_active_deck: DeckId,
     next_deck_gen: u64,
     retiring_decoders: Vec<RetiringDecoder>,
+    detached_joins: Vec<std::thread::JoinHandle<Result<DecodeReport, AudioError>>>,
 }
 
 impl AudioEngine {
@@ -265,7 +267,7 @@ impl AudioEngine {
     ) -> Result<Self, AudioError> {
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
 
         let mixer = DualDeckMixer::new(
@@ -293,6 +295,7 @@ impl AudioEngine {
             logical_active_deck: DeckId::A,
             next_deck_gen: 0,
             retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
         })
     }
 
@@ -353,7 +356,7 @@ impl AudioEngine {
         }
         self.retiring_decoders = remaining;
         for h in to_stop {
-            h.signal_stop();
+            self.stop_and_track_decoder(h);
         }
         for (deck, maybe_handle) in to_restore {
             let slot = match deck {
@@ -364,7 +367,31 @@ impl AudioEngine {
                 *slot = maybe_handle;
                 self.logical_active_deck = deck;
             } else if let Some(h) = maybe_handle {
-                h.signal_stop();
+                self.stop_and_track_decoder(h);
+            }
+        }
+        self.reap_detached_joins();
+    }
+
+    fn stop_and_track_decoder(&mut self, mut h: DecoderHandle) {
+        h.signal_stop();
+        if let Some(j) = h.join.take() {
+            if j.is_finished() {
+                let _ = j.join();
+            } else if self.detached_joins.len() < 32 {
+                self.detached_joins.push(j);
+            }
+        }
+    }
+
+    fn reap_detached_joins(&mut self) {
+        let mut i = 0;
+        while i < self.detached_joins.len() {
+            if self.detached_joins[i].is_finished() {
+                let j = self.detached_joins.swap_remove(i);
+                let _ = j.join();
+            } else {
+                i += 1;
             }
         }
     }
@@ -455,14 +482,15 @@ impl AudioEngine {
             DeckId::B => self.deck_b.replace(handle),
         };
         if let Some(prev) = old {
-            prev.signal_stop();
+            self.stop_and_track_decoder(prev);
         }
     }
 
     fn stop_retiring_decoders(&mut self) {
-        for ret in self.retiring_decoders.drain(..) {
+        let retiring: Vec<RetiringDecoder> = self.retiring_decoders.drain(..).collect();
+        for ret in retiring {
             if let Some(h) = ret.handle {
-                h.signal_stop();
+                self.stop_and_track_decoder(h);
             }
         }
     }
@@ -512,7 +540,7 @@ impl AudioEngine {
                 }
             }),
             Some(Box::new(move |stats| {
-                let _ = al_tx.send(stats);
+                let _ = al_tx.try_send(stats);
             })),
         );
 
@@ -537,7 +565,7 @@ impl AudioEngine {
             }
         };
         if let Err(err) = push_res {
-            handle.signal_stop();
+            self.stop_and_track_decoder(handle);
             return Err(err);
         }
 
@@ -545,7 +573,7 @@ impl AudioEngine {
         self.stop_retiring_decoders();
         self.replace_decoder(target_deck, handle);
         if let Some(stale) = self.take_deck_handle(other_deck) {
-            stale.signal_stop();
+            self.stop_and_track_decoder(stale);
         }
         self.standby_deck = None;
         self.logical_active_deck = target_deck;
@@ -600,7 +628,7 @@ impl AudioEngine {
                 }
             }),
             Some(Box::new(move |stats| {
-                let _ = al_tx.send(stats);
+                let _ = al_tx.try_send(stats);
             })),
         );
 
@@ -612,7 +640,7 @@ impl AudioEngine {
             generation,
         });
         if let Err(err) = push_res {
-            handle.signal_stop();
+            self.stop_and_track_decoder(handle);
             return Err(err);
         }
 
@@ -659,10 +687,19 @@ impl AudioEngine {
         curve: CrossfadeCurve,
     ) -> Result<(), AudioError> {
         self.reap_retired_consumers();
-        self.send_cmd(MixerCommand::StartFadeOut {
+        let res = self.send_cmd(MixerCommand::StartFadeOut {
             duration_secs,
             curve,
-        })
+        });
+        if res.is_ok() {
+            if let Some(standby) = self.standby_deck.take()
+                && let Some(h) = self.take_deck_handle(standby)
+            {
+                self.stop_and_track_decoder(h);
+            }
+            self.stop_retiring_decoders();
+        }
+        res
     }
 
     /// Instant swap to warm standby deck with curve-shaped fade-in (for DRM -> Native crossfade).
@@ -824,10 +861,17 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop_retiring_decoders();
         if let Some(h) = self.deck_a.take() {
-            h.signal_stop();
+            self.stop_and_track_decoder(h);
         }
         if let Some(h) = self.deck_b.take() {
-            h.signal_stop();
+            self.stop_and_track_decoder(h);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !self.detached_joins.is_empty() && std::time::Instant::now() < deadline {
+            self.reap_detached_joins();
+            if !self.detached_joins.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         self.reap_retired_consumers();
     }
@@ -933,7 +977,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -961,6 +1005,7 @@ mod guard_tests {
             logical_active_deck: DeckId::A,
             next_deck_gen: 0,
             retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
         };
 
         let make_const_source = |val: f32| AudioSource::SyntheticPcm {
@@ -1021,7 +1066,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1049,6 +1094,7 @@ mod guard_tests {
             logical_active_deck: DeckId::A,
             next_deck_gen: 0,
             retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
         };
 
         // Short 4,800-frame (100 ms) track reaches EOF cleanly while exceeding the 45 ms EOF fade.
@@ -1089,7 +1135,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1117,6 +1163,7 @@ mod guard_tests {
             logical_active_deck: DeckId::A,
             next_deck_gen: 0,
             retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
         };
 
         let src = |v: f32| AudioSource::SyntheticPcm {
@@ -1150,7 +1197,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1178,6 +1225,7 @@ mod guard_tests {
             logical_active_deck: DeckId::A,
             next_deck_gen: 0,
             retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
         };
 
         engine

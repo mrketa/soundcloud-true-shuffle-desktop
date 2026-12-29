@@ -443,6 +443,14 @@ impl DualDeckMixer {
                     curve,
                 } => {
                     if self.playing {
+                        if self.crossfade_active || self.preempt_pending {
+                            let inactive = Self::other(self.active_deck);
+                            let old_cons = self.slot_mut(inactive).consumer.take();
+                            self.retire_consumer(old_cons);
+                            self.telemetry
+                                .standby_rejected
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         self.crossfade_active = false;
                         self.preempt_pending = false;
                         self.preempt_fade.set_immediate(1.0);

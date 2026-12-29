@@ -79,6 +79,7 @@ pub struct ArtworkMemoryCache {
     order: VecDeque<String>,
     in_flight: HashSet<String>,
     pinned: HashSet<String>,
+    current_track_pinned: HashSet<String>,
     failed_at: HashMap<String, Instant>,
     max_entries: usize,
 }
@@ -112,6 +113,19 @@ impl ArtworkMemoryCache {
 
     pub fn set_pinned(&mut self, urls: HashSet<String>) {
         self.pinned = urls;
+    }
+
+    pub fn set_current_track_pinned(&mut self, urls: HashSet<String>) {
+        self.current_track_pinned = urls;
+    }
+
+    fn is_pinned(&self, url: &str) -> bool {
+        self.pinned.contains(url) || self.current_track_pinned.contains(url)
+    }
+
+    #[cfg(test)]
+    pub fn pinned_len(&self) -> usize {
+        self.pinned.len() + self.current_track_pinned.len()
     }
 
     pub fn should_fetch(&mut self, url: &str) -> bool {
@@ -175,14 +189,17 @@ impl ArtworkMemoryCache {
             let Some(candidate) = self.order.pop_front() else {
                 break;
             };
-            if self.pinned.contains(&candidate) && self.handles.len() < hard_cap {
+            if self.is_pinned(&candidate) && self.handles.len() < hard_cap {
                 skipped.push_back(candidate);
             } else {
+                self.pinned.remove(&candidate);
+                self.current_track_pinned.remove(&candidate);
                 self.handles.remove(&candidate);
             }
         }
-        while let Some(item) = skipped.pop_back() {
-            self.order.push_front(item);
+        // Promote surviving pinned entries to the back so UI covers do not sit at the front forever.
+        while let Some(item) = skipped.pop_front() {
+            self.order.push_back(item);
         }
     }
 }
@@ -275,5 +292,26 @@ mod tests {
         assert!(cache.should_fetch(bad));
         cache.mark_finished(bad, None);
         assert!(!cache.should_fetch(bad));
+    }
+
+    #[test]
+    fn current_track_pinned_replaces_previous_without_leaking() {
+        let mut cache = ArtworkMemoryCache::with_capacity(4);
+        let pfp = "https://i1.sndcdn.com/avatars-pfp-t200x200.jpg";
+        cache.pin(pfp);
+        assert!(cache.should_fetch(pfp));
+        cache.mark_finished(pfp, Some(fake_jpeg()));
+
+        for i in 0..500u32 {
+            let url = format!("https://i1.sndcdn.com/track-{i}-t200x200.jpg");
+            let mut cur_pins = HashSet::new();
+            cur_pins.insert(url.clone());
+            cache.set_current_track_pinned(cur_pins);
+            assert!(cache.should_fetch(&url));
+            cache.mark_finished(&url, Some(fake_jpeg()));
+        }
+
+        assert!(cache.pinned_len() <= 2, "pinned leaked: {}", cache.pinned_len());
+        assert!(cache.get(pfp).is_some(), "UI avatar pin must survive 500 tracks");
     }
 }

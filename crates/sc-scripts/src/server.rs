@@ -28,6 +28,9 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_CMDS_PER_SEC: usize = 60;
 pub const MAX_BATCH_COMMANDS: usize = 16;
+pub const MAX_CMD_QUEUE_CAPACITY: usize = 256;
+pub const MAX_SEARCH_QUEUE_CAPACITY: usize = 32;
+pub const MAX_LOOKUP_QUEUE_CAPACITY: usize = 32;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
@@ -36,6 +39,8 @@ const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(8);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(90);
 const MIN_TOKEN_LEN: usize = 16;
 const MAX_NOW_PLAYING_FMT_CHARS: usize = 160;
 const MAX_SEARCH_QUERY_CHARS: usize = 200;
@@ -147,21 +152,23 @@ impl RateLimiter {
 pub struct CompanionServerExtras {
     pub artwork: Arc<RwLock<Option<CompanionArtwork>>>,
     pub diagnostics: Arc<RwLock<CompanionDiagnosticsSnapshot>>,
-    pub search_tx: Option<mpsc::UnboundedSender<CompanionSearchRequest>>,
-    pub lookup_tx: Option<mpsc::UnboundedSender<CompanionLookupRequest>>,
+    pub search_tx: Option<mpsc::Sender<CompanionSearchRequest>>,
+    pub lookup_tx: Option<mpsc::Sender<CompanionLookupRequest>>,
 }
 
 struct ServerContext {
     bound_port: u16,
     token: String,
     shared_state: Arc<RwLock<ScriptStateSnapshot>>,
-    cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
+    cmd_tx: mpsc::Sender<(String, ScriptCommand)>,
     event_tx: broadcast::Sender<ScriptEvent>,
     artwork: Arc<RwLock<Option<CompanionArtwork>>>,
     diagnostics: Arc<RwLock<CompanionDiagnosticsSnapshot>>,
-    search_tx: Option<mpsc::UnboundedSender<CompanionSearchRequest>>,
-    lookup_tx: Option<mpsc::UnboundedSender<CompanionLookupRequest>>,
+    search_tx: Option<mpsc::Sender<CompanionSearchRequest>>,
+    lookup_tx: Option<mpsc::Sender<CompanionLookupRequest>>,
     search_timeout: Duration,
+    ws_ping_interval: Duration,
+    ws_pong_timeout: Duration,
     rate_limiter: RateLimiter,
 }
 
@@ -182,7 +189,7 @@ impl CompanionServerHandle {
         port: u16,
         token: String,
         shared_state: Arc<RwLock<ScriptStateSnapshot>>,
-        cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
+        cmd_tx: mpsc::Sender<(String, ScriptCommand)>,
         event_tx: broadcast::Sender<ScriptEvent>,
     ) -> Result<Self, String> {
         Self::start_with_extras(
@@ -201,7 +208,7 @@ impl CompanionServerHandle {
         port: u16,
         token: String,
         shared_state: Arc<RwLock<ScriptStateSnapshot>>,
-        cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
+        cmd_tx: mpsc::Sender<(String, ScriptCommand)>,
         event_tx: broadcast::Sender<ScriptEvent>,
         extras: CompanionServerExtras,
     ) -> Result<Self, String> {
@@ -214,6 +221,8 @@ impl CompanionServerHandle {
             event_tx,
             extras,
             SEARCH_TIMEOUT,
+            WS_PING_INTERVAL,
+            WS_PONG_TIMEOUT,
         )
     }
 
@@ -223,10 +232,12 @@ impl CompanionServerHandle {
         port: u16,
         token: String,
         shared_state: Arc<RwLock<ScriptStateSnapshot>>,
-        cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
+        cmd_tx: mpsc::Sender<(String, ScriptCommand)>,
         event_tx: broadcast::Sender<ScriptEvent>,
         extras: CompanionServerExtras,
         search_timeout: Duration,
+        ws_ping_interval: Duration,
+        ws_pong_timeout: Duration,
     ) -> Result<Self, String> {
         if token.len() < MIN_TOKEN_LEN {
             return Err(format!(
@@ -264,6 +275,8 @@ impl CompanionServerHandle {
             search_tx: extras.search_tx,
             lookup_tx: extras.lookup_tx,
             search_timeout,
+            ws_ping_interval,
+            ws_pong_timeout,
             rate_limiter: RateLimiter::new(),
         });
         let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -1407,7 +1420,7 @@ async fn handle_connection(
             };
             let (reply_tx, reply_rx) = oneshot::channel();
             if search_tx
-                .send(CompanionSearchRequest {
+                .try_send(CompanionSearchRequest {
                     query: query.clone(),
                     limit,
                     reply_tx,
@@ -1515,7 +1528,7 @@ async fn handle_connection(
             };
             let (reply_tx, reply_rx) = oneshot::channel();
             if lookup_tx
-                .send(CompanionLookupRequest {
+                .try_send(CompanionLookupRequest {
                     kind: CompanionLookupKind::TrackById { track_id },
                     reply_tx,
                 })
@@ -1633,7 +1646,7 @@ async fn handle_connection(
             };
             let (reply_tx, reply_rx) = oneshot::channel();
             if lookup_tx
-                .send(CompanionLookupRequest {
+                .try_send(CompanionLookupRequest {
                     kind: CompanionLookupKind::ResolveUrl { url: url.clone() },
                     reply_tx,
                 })
@@ -1778,7 +1791,7 @@ async fn handle_connection(
             let duration_secs = (track.duration_ms > 0).then_some(track.duration_ms as f64 / 1000.0);
             let (reply_tx, reply_rx) = oneshot::channel();
             if lookup_tx
-                .send(CompanionLookupRequest {
+                .try_send(CompanionLookupRequest {
                     kind: CompanionLookupKind::EnrichTrack {
                         track_id: Some(track.id),
                         artist,
@@ -1888,7 +1901,7 @@ async fn handle_connection(
             };
             let (reply_tx, reply_rx) = oneshot::channel();
             if lookup_tx
-                .send(CompanionLookupRequest {
+                .try_send(CompanionLookupRequest {
                     kind: CompanionLookupKind::EnrichTrack {
                         track_id: None,
                         artist,
@@ -2012,7 +2025,7 @@ async fn handle_connection(
                 return;
             }
             let mut s = reader.into_inner();
-            if ctx.cmd_tx.send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
+            if ctx.cmd_tx.try_send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
                 send_json_error(
                     &mut s,
                     503,
@@ -2101,7 +2114,7 @@ async fn handle_connection(
                             continue;
                         }
                     };
-                if ctx.cmd_tx.send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
+                if ctx.cmd_tx.try_send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
                     results.push(batch_item_error(
                         req_id.as_deref(),
                         "command receiver unavailable",
@@ -2246,11 +2259,28 @@ async fn handle_ws(
         return;
     }
 
+    let mut last_seen = Instant::now();
+    let mut ping_ticker = tokio::time::interval(ctx.ws_ping_interval);
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_ticker.tick().await;
+
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     let _ = timeout(HTTP_WRITE_TIMEOUT, ws.close(None)).await;
+                    break;
+                }
+            }
+            _ = ping_ticker.tick() => {
+                if last_seen.elapsed() >= ctx.ws_pong_timeout {
+                    let _ = timeout(HTTP_WRITE_TIMEOUT, ws.close(None)).await;
+                    break;
+                }
+                if !matches!(
+                    timeout(HTTP_WRITE_TIMEOUT, ws.send(Message::Ping(Vec::new().into()))).await,
+                    Ok(Ok(()))
+                ) {
                     break;
                 }
             }
@@ -2275,6 +2305,7 @@ async fn handle_ws(
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
                         if text.len() > MAX_WS_FRAME_BYTES {
                             let err = ws_error_frame(None, "frame exceeds size limit");
                             let _ = ws_send_json(&mut ws, &err).await;
@@ -2398,7 +2429,7 @@ async fn handle_ws(
                             }
                             continue;
                         }
-                        if ctx.cmd_tx.send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
+                        if ctx.cmd_tx.try_send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
                             let err = ws_error_frame(
                                 req_id.as_deref(),
                                 "command receiver unavailable",
@@ -2412,17 +2443,22 @@ async fn handle_ws(
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {
+                        last_seen = Instant::now();
                         let err = ws_error_frame(None, "expected JSON text frame");
                         if !ws_send_json(&mut ws, &err).await {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(_))) => {
+                        last_seen = Instant::now();
                         if !matches!(timeout(HTTP_WRITE_TIMEOUT, ws.flush()).await, Ok(Ok(()))) {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+                        last_seen = Instant::now();
+                        continue;
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
                 }
@@ -2623,7 +2659,7 @@ mod tests {
     #[tokio::test]
     async fn start_rejects_short_or_control_char_token() {
         let state = Arc::new(RwLock::new(ScriptStateSnapshot::default()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(8);
         let rt = tokio::runtime::Handle::current();
 
@@ -2648,7 +2684,7 @@ mod tests {
     async fn http_auth_security_routes_cors_and_command_delivery() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
 
         let mut server = CompanionServerHandle::start(
@@ -2810,7 +2846,7 @@ mod tests {
     async fn websocket_auth_hello_events_commands_and_clean_shutdown() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
 
         let mut server = CompanionServerHandle::start(
@@ -2937,7 +2973,7 @@ mod tests {
     async fn v2_http_endpoints_enforce_bearer_auth_host_origin_and_methods() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
 
         let mut server = CompanionServerHandle::start_with_extras(
@@ -3025,7 +3061,7 @@ mod tests {
     async fn waveform_levels_and_diagnostics_endpoints_return_expected_json() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
         let diagnostics = Arc::new(RwLock::new(CompanionDiagnosticsSnapshot {
             app_version: "2.0.0".to_string(),
@@ -3127,7 +3163,7 @@ mod tests {
     async fn artwork_current_serves_allowed_images_and_rejects_unsafe_types() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
         let artwork = Arc::new(RwLock::new(None));
 
@@ -3216,7 +3252,7 @@ mod tests {
     async fn now_playing_txt_formats_placeholders_handles_idle_and_strips_crlf() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
 
         let mut server = CompanionServerHandle::start(
@@ -3332,7 +3368,7 @@ mod tests {
     async fn search_endpoint_validates_clamps_handles_503_504_and_rate_limits() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
 
         // 1. Without search_tx -> 503
@@ -3358,7 +3394,7 @@ mod tests {
         server_no_search.shutdown();
 
         // 2. With live search bridge and short test timeout (120ms)
-        let (search_tx, mut search_rx) = mpsc::unbounded_channel::<CompanionSearchRequest>();
+        let (search_tx, mut search_rx) = mpsc::channel::<CompanionSearchRequest>(MAX_SEARCH_QUEUE_CAPACITY);
         let mut server = CompanionServerHandle::start_internal(
             &tokio::runtime::Handle::current(),
             0,
@@ -3373,6 +3409,8 @@ mod tests {
                 lookup_tx: None,
             },
             Duration::from_millis(120),
+            WS_PING_INTERVAL,
+            WS_PONG_TIMEOUT,
         )
         .expect("start search server");
         let addr = server.bound_addr();
@@ -3506,7 +3544,7 @@ mod tests {
     async fn batch_commands_validates_limit_per_item_results_and_rate_limit() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
 
         let mut server = CompanionServerHandle::start(
@@ -3606,7 +3644,7 @@ mod tests {
     async fn websocket_subscribe_filter_audio_levels_opt_in_and_request_ids() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(32);
 
         let mut server = CompanionServerHandle::start(
@@ -3889,9 +3927,9 @@ mod tests {
     async fn v21_lookup_now_playing_resolve_and_metadata_endpoints() {
         let token = generate_api_token();
         let state = Arc::new(RwLock::new(sample_state()));
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
         let (event_tx, _event_rx) = broadcast::channel(16);
-        let (lookup_tx, mut lookup_rx) = mpsc::unbounded_channel::<CompanionLookupRequest>();
+        let (lookup_tx, mut lookup_rx) = mpsc::channel::<CompanionLookupRequest>(MAX_LOOKUP_QUEUE_CAPACITY);
 
         tokio::spawn(async move {
             while let Some(req) = lookup_rx.recv().await {
@@ -4013,6 +4051,59 @@ mod tests {
         let (status, _, _) = send_raw_http(addr, &req).await;
         assert_eq!(status, 404);
 
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ws_heartbeat_reaps_dead_half_open_clients_and_reclaims_permits() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        let mut server = CompanionServerHandle::start_internal(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx,
+            CompanionServerExtras::default(),
+            SEARCH_TIMEOUT,
+            Duration::from_millis(60),
+            Duration::from_millis(180),
+        )
+        .expect("start server with fast heartbeat");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        // Fill all MAX_CONNECTIONS (32) slots with silent WebSocket clients that never send Pong.
+        let mut dead_sockets = Vec::with_capacity(MAX_CONNECTIONS);
+        for _ in 0..MAX_CONNECTIONS {
+            let mut stream = TcpStream::connect(addr).await.expect("connect dead ws");
+            let req = format!(
+                "GET /api/v1/ws?token={token} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.expect("write upgrade");
+            dead_sockets.push(stream);
+        }
+
+        // Wait past ping_interval (60ms) + pong_timeout (180ms) + scheduling slack.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        let health_req = format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let (status, _, body) = send_raw_http(addr, &health_req).await;
+        assert_eq!(status, 200, "expected dead WS permits to be reclaimed, body={body}");
+        assert!(body.contains("\"ok\":true"));
+
+        drop(dead_sockets);
         server.shutdown();
     }
 }

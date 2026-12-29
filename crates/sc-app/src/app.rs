@@ -81,6 +81,11 @@ const MAX_SCRIPT_SNAPSHOT_PLAYLIST_TRACKS_MAP: usize = 20;
 const MAX_SCRIPT_SNAPSHOT_TRACKS_PER_PLAYLIST: usize = 250;
 const MAX_SCRIPT_QUEUE_APPEND: usize = 500;
 const MAX_SCRIPT_SEARCH_CACHE: usize = 500;
+const MAX_LOADED_PLAYLISTS: usize = 32;
+const MAX_SCRIPT_LOADING_PLAYLISTS: usize = 8;
+const MAX_WAVEFORM_BODY_BYTES: usize = 512 * 1024;
+const MAX_ARTWORK_BODY_BYTES: usize = 8 * 1024 * 1024;
+const DB_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MAX_SCRIPT_CLIPBOARD_BYTES: usize = 16 * 1024;
 const SCRIPT_PROGRESS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
 const SCRIPT_AUDIO_LEVELS_INTERVAL: Duration = Duration::from_millis(180);
@@ -812,6 +817,8 @@ pub struct App {
     resolved_title: String,
     resolved_url: Option<String>,
     loaded_playlists: std::collections::HashMap<u64, Playlist>,
+    loaded_playlist_order: VecDeque<u64>,
+    last_db_checkpoint: Instant,
     output_devices: Vec<String>,
     artwork_disk_mb: f64,
     artwork_disk_entries: usize,
@@ -915,15 +922,15 @@ pub struct App {
     script_manager: ScriptManagerHandle,
     script_shared_state: Arc<std::sync::RwLock<ScriptStateSnapshot>>,
     script_event_tx: tokio::sync::broadcast::Sender<ScriptEvent>,
-    companion_cmd_tx: tokio::sync::mpsc::UnboundedSender<(String, ScriptCommand)>,
-    companion_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<(String, ScriptCommand)>,
+    companion_cmd_tx: tokio::sync::mpsc::Sender<(String, ScriptCommand)>,
+    companion_cmd_rx: tokio::sync::mpsc::Receiver<(String, ScriptCommand)>,
     companion_artwork: Arc<std::sync::RwLock<Option<CompanionArtwork>>>,
     companion_artwork_is_large: bool,
     companion_diagnostics: Arc<std::sync::RwLock<CompanionDiagnosticsSnapshot>>,
-    companion_search_tx: tokio::sync::mpsc::UnboundedSender<CompanionSearchRequest>,
-    companion_search_rx: Option<tokio::sync::mpsc::UnboundedReceiver<CompanionSearchRequest>>,
-    companion_lookup_tx: tokio::sync::mpsc::UnboundedSender<CompanionLookupRequest>,
-    companion_lookup_rx: Option<tokio::sync::mpsc::UnboundedReceiver<CompanionLookupRequest>>,
+    companion_search_tx: tokio::sync::mpsc::Sender<CompanionSearchRequest>,
+    companion_search_rx: Option<tokio::sync::mpsc::Receiver<CompanionSearchRequest>>,
+    companion_lookup_tx: tokio::sync::mpsc::Sender<CompanionLookupRequest>,
+    companion_lookup_rx: Option<tokio::sync::mpsc::Receiver<CompanionLookupRequest>>,
     enrichment_cache: Arc<tokio::sync::Mutex<crate::metadata::EnrichmentCache>>,
     external_http: reqwest::Client,
     script_search_cache: Arc<Mutex<VecDeque<Track>>>,
@@ -985,10 +992,11 @@ impl App {
             })
             .unwrap_or((0, 0));
 
+        crate::drm_deck::sweep_stale_drm_temp_dirs();
         let http = reqwest::Client::builder()
             .user_agent(sc_api::DEFAULT_USER_AGENT)
-            .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();
 
@@ -1038,9 +1046,12 @@ impl App {
         let script_manager = ScriptManagerHandle::new(scripts_dir, None);
         let script_shared_state = Arc::new(std::sync::RwLock::new(ScriptStateSnapshot::default()));
         let (script_event_tx, _) = tokio::sync::broadcast::channel(128);
-        let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (companion_search_tx, companion_search_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (companion_lookup_tx, companion_lookup_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (companion_cmd_tx, companion_cmd_rx) =
+            tokio::sync::mpsc::channel(sc_scripts::server::MAX_CMD_QUEUE_CAPACITY);
+        let (companion_search_tx, companion_search_rx) =
+            tokio::sync::mpsc::channel(sc_scripts::server::MAX_SEARCH_QUEUE_CAPACITY);
+        let (companion_lookup_tx, companion_lookup_rx) =
+            tokio::sync::mpsc::channel(sc_scripts::server::MAX_LOOKUP_QUEUE_CAPACITY);
         let enrichment_cache = Arc::new(tokio::sync::Mutex::new(
             crate::metadata::EnrichmentCache::default(),
         ));
@@ -1093,6 +1104,8 @@ impl App {
             resolved_title: "Paste a SoundCloud URL".to_string(),
             resolved_url: None,
             loaded_playlists: std::collections::HashMap::new(),
+            loaded_playlist_order: VecDeque::new(),
+            last_db_checkpoint: Instant::now(),
             output_devices,
             artwork_disk_mb: art_bytes as f64 / (1024.0 * 1024.0),
             artwork_disk_entries: art_entries,
@@ -1483,13 +1496,21 @@ impl App {
                     let search_cache = Arc::clone(&self.script_search_cache);
                     handle.spawn(async move {
                         let sem = Arc::new(tokio::sync::Semaphore::new(4));
-                        while let Some(req) = search_rx.recv().await {
-                            let sem_clone = Arc::clone(&sem);
+                        while let Some(mut req) = search_rx.recv().await {
+                            if req.reply_tx.is_closed() {
+                                continue;
+                            }
+                            let Ok(permit) = sem.clone().acquire_owned().await else {
+                                break;
+                            };
+                            if req.reply_tx.is_closed() {
+                                continue;
+                            }
                             let cache_clone = Arc::clone(&search_cache);
                             tokio::spawn(async move {
-                                let _permit = sem_clone.acquire_owned().await.ok();
+                                let _permit = permit;
                                 let limit = req.limit.clamp(1, 25);
-                                let res = async {
+                                let work = async {
                                     let mut client =
                                         ScClient::new(KeyringCredentialStore::default())
                                             .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
@@ -1503,9 +1524,13 @@ impl App {
                                         items.iter().map(track_to_script_info).collect();
                                     cache_script_search_tracks(&cache_clone, items);
                                     Ok(infos)
+                                };
+                                tokio::select! {
+                                    _ = req.reply_tx.closed() => {}
+                                    res = work => {
+                                        let _ = req.reply_tx.send(res);
+                                    }
                                 }
-                                .await;
-                                let _ = req.reply_tx.send(res);
                             });
                         }
                     });
@@ -1516,21 +1541,32 @@ impl App {
                     let external_http = self.external_http.clone();
                     handle.spawn(async move {
                         let sem = Arc::new(tokio::sync::Semaphore::new(4));
-                        while let Some(req) = lookup_rx.recv().await {
-                            let sem_clone = Arc::clone(&sem);
+                        while let Some(mut req) = lookup_rx.recv().await {
+                            if req.reply_tx.is_closed() {
+                                continue;
+                            }
+                            let Ok(permit) = sem.clone().acquire_owned().await else {
+                                break;
+                            };
+                            if req.reply_tx.is_closed() {
+                                continue;
+                            }
                             let cache_clone = Arc::clone(&search_cache);
                             let enrich_clone = Arc::clone(&enrichment_cache);
                             let http_clone = external_http.clone();
                             tokio::spawn(async move {
-                                let _permit = sem_clone.acquire_owned().await.ok();
-                                let res = handle_companion_lookup(
-                                    req.kind,
-                                    &cache_clone,
-                                    &enrich_clone,
-                                    &http_clone,
-                                )
-                                .await;
-                                let _ = req.reply_tx.send(res);
+                                let _permit = permit;
+                                tokio::select! {
+                                    _ = req.reply_tx.closed() => {}
+                                    res = handle_companion_lookup(
+                                        req.kind,
+                                        &cache_clone,
+                                        &enrich_clone,
+                                        &http_clone,
+                                    ) => {
+                                        let _ = req.reply_tx.send(res);
+                                    }
+                                }
                             });
                         }
                     });
@@ -1605,6 +1641,7 @@ impl App {
                     self.playback_api_client = new_playback_api_client();
                     self.refresh_drm_session_after_auth();
                     self.loaded_playlists.clear();
+                    self.loaded_playlist_order.clear();
                     self.status_line = format!("Signed in as {}", me.username);
                     self.me = Some(me);
                     self.loading = true;
@@ -1827,7 +1864,7 @@ impl App {
                 let pid = playlist.id;
                 let title = playlist.title.clone();
                 let tracks = playlist.tracks.clone();
-                self.loaded_playlists.insert(pid, playlist);
+                self.insert_loaded_playlist(playlist);
                 self.script_loading_playlists.remove(&pid);
                 if self.settings.scripts_enabled || self.companion_server.is_some() {
                     self.push_script_state_and_event(None);
@@ -4408,7 +4445,7 @@ impl App {
                 self.script_loading_playlists.remove(&playlist_id);
                 match result {
                     Ok(playlist) => {
-                        self.loaded_playlists.insert(playlist.id, playlist);
+                        self.insert_loaded_playlist(playlist);
                         if self.settings.scripts_enabled || self.companion_server.is_some() {
                             self.push_script_state_and_event(None);
                         }
@@ -4530,6 +4567,11 @@ impl App {
         self.dj_voice_client.shutdown();
         self.drm_deck.shutdown();
         self.engine = None;
+        if let Some(st) = &self.storage
+            && let Ok(guard) = st.lock()
+        {
+            let _ = guard.db.checkpoint();
+        }
         if let Some(p) = self.platform.take() {
             p.shutdown();
         }
@@ -4601,6 +4643,7 @@ impl App {
         self.playlists.clear();
         self.feed.clear();
         self.loaded_playlists.clear();
+        self.loaded_playlist_order.clear();
         self.script_loading_playlists.clear();
         self.search_results.clear();
         self.resolved_tracks.clear();
@@ -4852,7 +4895,10 @@ impl App {
         self.drm_load_started_at = None;
         self.drm_last_progress_at = None;
         self.drm_user_paused = true;
-        if self.settings.keep_drm_engine_warm && self.settings.drm_webview_playback_enabled {
+        if self.settings.keep_drm_engine_warm
+            && self.settings.drm_webview_playback_enabled
+            && !self.drm_deck.should_recycle_on_idle()
+        {
             self.drm_deck.stop_idle();
         } else {
             self.drm_deck.shutdown();
@@ -5577,6 +5623,7 @@ impl App {
             srv.shutdown();
             crate::diagnostics::info("scripts", format!("companion API server stopped ({addr})"));
         }
+        while self.companion_cmd_rx.try_recv().is_ok() {}
     }
 
     fn execute_script_command(&mut self, source: &str, cmd: ScriptCommand) -> Task<Message> {
@@ -5724,6 +5771,7 @@ impl App {
                 crate::diagnostics::record_breadcrumb(format!("[{source}] search_and_play"));
                 Task::perform(
                     async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
                         let mut client = ScClient::new(KeyringCredentialStore::default())
                             .map_err(|e| e.to_string())?;
                         let page = client
@@ -5747,6 +5795,7 @@ impl App {
                 crate::diagnostics::record_breadcrumb(format!("[{source}] play_url"));
                 Task::perform(
                     async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
                         let mut client = ScClient::new(KeyringCredentialStore::default())
                             .map_err(|e| e.to_string())?;
                         client
@@ -5857,6 +5906,7 @@ impl App {
                 let q_for_task = q.clone();
                 Task::perform(
                     async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
                         let mut client = ScClient::new(KeyringCredentialStore::default())
                             .map_err(|e| e.to_string())?;
                         client
@@ -5874,6 +5924,7 @@ impl App {
             }
             ScriptCommand::LibraryLoadPlaylist { playlist_id } => {
                 if self.loaded_playlists.contains_key(&playlist_id)
+                    || self.script_loading_playlists.len() >= MAX_SCRIPT_LOADING_PLAYLISTS
                     || !self.script_loading_playlists.insert(playlist_id)
                 {
                     return Task::none();
@@ -5885,6 +5936,7 @@ impl App {
                     .and_then(|p| p.secret_token.clone());
                 Task::perform(
                     async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
                         let mut client = ScClient::new(KeyringCredentialStore::default())
                             .map_err(|e| e.to_string())?;
                         client
@@ -5915,7 +5967,10 @@ impl App {
                     "[{source}] library_get_track id={track_id}"
                 ));
                 Task::perform(
-                    fetch_sc_track_by_id(track_id),
+                    async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
+                        fetch_sc_track_by_id(track_id).await
+                    },
                     move |result| Message::ScriptTrackInfoFinished {
                         request_id: req_id,
                         track_id,
@@ -5940,7 +5995,10 @@ impl App {
                 crate::diagnostics::record_breadcrumb(format!("[{source}] library_resolve_url"));
                 let url_for_task = trimmed.clone();
                 Task::perform(
-                    resolve_sc_url_summary(url_for_task),
+                    async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
+                        resolve_sc_url_summary(url_for_task).await
+                    },
                     move |result| Message::ScriptUrlResolvedFinished {
                         request_id: req_id,
                         url: trimmed,
@@ -6021,6 +6079,7 @@ impl App {
                 let search_cache = Arc::clone(&self.script_search_cache);
                 Task::perform(
                     async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
                         let (artist_q, title_q, dur_q) = if needs_remote_track {
                             let id = resolved_track_id.unwrap_or(0);
                             let track = fetch_sc_track_by_id(id).await?;
@@ -6465,6 +6524,17 @@ impl App {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
         {
             self.flush_dirty_settings();
+        }
+        if self.last_db_checkpoint.elapsed() >= DB_CHECKPOINT_INTERVAL {
+            self.last_db_checkpoint = Instant::now();
+            if let Some(st) = &self.storage {
+                let st_clone = Arc::clone(st);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(guard) = st_clone.lock() {
+                        let _ = guard.db.checkpoint();
+                    }
+                });
+            }
         }
 
         let (voice_status_ev, voice_clip) = self.dj_voice_client.poll();
@@ -7652,8 +7722,9 @@ impl App {
         self.push_platform_now_playing(true);
 
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
-        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
-        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
+        self.pin_current_track_artwork(track.effective_artwork_url());
+        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), false);
+        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), false);
         Task::batch([wf_task, art_task, hero_task])
     }
 
@@ -7749,8 +7820,9 @@ impl App {
         self.push_platform_now_playing(true);
 
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
-        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
-        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
+        self.pin_current_track_artwork(track.effective_artwork_url());
+        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), false);
+        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), false);
         Task::batch([wf_task, art_task, hero_task])
     }
 
@@ -7835,8 +7907,9 @@ impl App {
             0,
         );
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
-        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
-        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
+        self.pin_current_track_artwork(track.effective_artwork_url());
+        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), false);
+        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), false);
         let q_art_task = self.queue_visible_queue_artwork_fetches();
         Task::batch([resolve_task, wf_task, art_task, hero_task, q_art_task])
     }
@@ -7888,8 +7961,9 @@ impl App {
             track.id
         ));
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
-        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
-        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
+        self.pin_current_track_artwork(track.effective_artwork_url());
+        let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), false);
+        let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), false);
         let dur_secs = track.duration as f64 / 1000.0;
         let preload_task = if !self.is_swap_in_flight()
             && dur_secs > 0.0
@@ -8163,7 +8237,7 @@ impl App {
                     .and_then(|t| t.effective_artwork_url())
                     .map(str::to_string)
                 {
-                    tasks.push(self.fetch_large_artwork_if_needed(Some(&raw), true));
+                    tasks.push(self.fetch_large_artwork_if_needed(Some(&raw), false));
                 }
                 if let Some(raw) = self
                     .queue
@@ -8248,6 +8322,34 @@ impl App {
             tasks.push(self.fetch_large_artwork_if_needed(Some(&raw), true));
         }
         Task::batch(tasks)
+    }
+
+    fn insert_loaded_playlist(&mut self, playlist: Playlist) {
+        let pid = playlist.id;
+        self.loaded_playlist_order.retain(|&id| id != pid);
+        self.loaded_playlist_order.push_back(pid);
+        self.loaded_playlists.insert(pid, playlist);
+        while self.loaded_playlists.len() > MAX_LOADED_PLAYLISTS {
+            let Some(evict_idx) = self.loaded_playlist_order.iter().position(|&id| {
+                !matches!(&self.active_nav, ActiveNav::Playlist(active_id) if *active_id == id)
+            }) else {
+                break;
+            };
+            if let Some(old_id) = self.loaded_playlist_order.remove(evict_idx) {
+                self.loaded_playlists.remove(&old_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn pin_current_track_artwork(&mut self, raw_url: Option<&str>) {
+        let mut pins = HashSet::new();
+        if let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
+            pins.insert(thumbnail_url(raw));
+            pins.insert(large_artwork_url(raw));
+        }
+        self.artwork_cache.set_current_track_pinned(pins);
     }
 
     fn fetch_artwork_if_needed(&mut self, raw_url: Option<&str>, pin: bool) -> Task<Message> {
@@ -14557,6 +14659,30 @@ fn resolve_stream_task(
     )
 }
 
+fn script_net_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static SCRIPT_NET_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SCRIPT_NET_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+        .clone()
+}
+
+async fn read_reqwest_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
+}
+
 fn fetch_waveform_task(http: reqwest::Client, track: Track) -> Task<Message> {
     let Some(wf_url) = track.waveform_url.clone() else {
         return Task::none();
@@ -14564,7 +14690,17 @@ fn fetch_waveform_task(http: reqwest::Client, track: Track) -> Task<Message> {
     let tid = track.id;
     Task::perform(
         async move {
-            let text = http.get(&wf_url).send().await.ok()?.text().await.ok()?;
+            let resp = http
+                .get(&wf_url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = read_reqwest_body_capped(resp, MAX_WAVEFORM_BODY_BYTES).await?;
+            let text = String::from_utf8_lossy(&bytes);
             parse_and_downsample_waveform(&text, WAVEFORM_BARS)
         },
         move |bars_opt| Message::WaveformLoaded {
@@ -14610,12 +14746,18 @@ fn fetch_artwork_task(
 
             'candidates: for candidate in fallback_urls {
                 for attempt in 0..2 {
-                    match http.get(&candidate).send().await {
+                    match http
+                        .get(&candidate)
+                        .timeout(Duration::from_secs(15))
+                        .send()
+                        .await
+                    {
                         Ok(resp) if resp.status().is_success() => {
-                            if let Ok(b) = resp.bytes().await
+                            if let Some(b) =
+                                read_reqwest_body_capped(resp, MAX_ARTWORK_BODY_BYTES).await
                                 && is_valid_image_bytes(&b)
                             {
-                                found_bytes = Some(b.to_vec());
+                                found_bytes = Some(b);
                                 break 'candidates;
                             }
                             break;
@@ -15888,9 +16030,12 @@ mod tests {
             std::process::id()
         ));
         let (script_event_tx, _) = tokio::sync::broadcast::channel(16);
-        let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (companion_search_tx, companion_search_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (companion_lookup_tx, companion_lookup_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (companion_cmd_tx, companion_cmd_rx) =
+            tokio::sync::mpsc::channel(sc_scripts::server::MAX_CMD_QUEUE_CAPACITY);
+        let (companion_search_tx, companion_search_rx) =
+            tokio::sync::mpsc::channel(sc_scripts::server::MAX_SEARCH_QUEUE_CAPACITY);
+        let (companion_lookup_tx, companion_lookup_rx) =
+            tokio::sync::mpsc::channel(sc_scripts::server::MAX_LOOKUP_QUEUE_CAPACITY);
         let initial_script_eq = compute_script_eq_info(&settings);
         let initial_script_crossfade = compute_script_crossfade_info(&settings, None, None);
         let initial_script_auto_level = settings.auto_level_enabled;
@@ -15929,6 +16074,8 @@ mod tests {
             resolved_title: String::new(),
             resolved_url: None,
             loaded_playlists: std::collections::HashMap::new(),
+            loaded_playlist_order: VecDeque::new(),
+            last_db_checkpoint: Instant::now(),
             output_devices: Vec::new(),
             artwork_disk_mb: 0.0,
             artwork_disk_entries: 0,

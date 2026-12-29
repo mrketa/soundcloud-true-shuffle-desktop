@@ -636,20 +636,44 @@ pub fn build_api_v2_url(
     Ok(url)
 }
 
-async fn classify_response(resp: Response) -> Result<ApiRawResponse, ApiError> {
+const MAX_API_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+async fn classify_response(mut resp: Response) -> Result<ApiRawResponse, ApiError> {
     let status = resp.status().as_u16();
     let x_dd_b = resp
         .headers()
         .get("x-dd-b")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body_text = resp
-        .text()
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_API_BODY_BYTES as u64)
+    {
+        return Err(ApiError::Network(
+            "API response exceeded size limit".to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
-    let challenge_url = serde_json::from_str::<serde_json::Value>(&body_text)
-        .ok()
-        .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_string));
+        .map_err(|e| ApiError::Network(e.without_url().to_string()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_API_BODY_BYTES {
+            return Err(ApiError::Network(
+                "API response exceeded size limit".to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body_text = String::from_utf8_lossy(&bytes).into_owned();
+    let challenge_url = if status == 403 {
+        serde_json::from_str::<serde_json::Value>(&body_text)
+            .ok()
+            .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_string))
+    } else {
+        None
+    };
     let datadome_challenge =
         is_datadome_challenge(status, x_dd_b.as_deref(), challenge_url.as_deref());
     Ok(ApiRawResponse {

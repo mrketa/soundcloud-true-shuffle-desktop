@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS track_meta_cache (
 );
 "#;
 
+const SCHEMA_V3: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_auto_level_updated ON auto_level_cache (updated_at ASC);
+CREATE INDEX IF NOT EXISTS idx_track_meta_updated ON track_meta_cache (updated_at ASC);
+CREATE INDEX IF NOT EXISTS idx_track_stats_rank ON track_stats (play_count DESC, total_played_ms DESC);
+"#;
+
+pub const MAX_CACHED_TRACK_ROWS: i64 = 20_000;
+const PRUNE_TRIGGER_ROWS: i64 = MAX_CACHED_TRACK_ROWS + 1_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedClientMeta {
     pub client_id: String,
@@ -69,11 +78,17 @@ impl Database {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_size_limit = 8388608; PRAGMA wal_autocheckpoint = 1000; PRAGMA cache_size = -4000;",
         )?;
         let mut db = Self { conn };
         db.migrate()?;
         Ok(db)
+    }
+
+    pub fn checkpoint(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
+        Ok(())
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
@@ -107,6 +122,12 @@ impl Database {
             let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V2)?;
             tx.pragma_update(None, "user_version", 2u32)?;
+            tx.commit()?;
+        }
+        if current < 3 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(SCHEMA_V3)?;
+            tx.pragma_update(None, "user_version", 3u32)?;
             tx.commit()?;
         }
         Ok(())
@@ -262,6 +283,37 @@ impl Database {
                updated_at = excluded.updated_at",
             params![track_id as i64, title, artist, now_unix as i64],
         )?;
+        self.prune_cache_table_if_needed("track_meta_cache", true)?;
+        Ok(())
+    }
+
+    fn prune_cache_table_if_needed(
+        &self,
+        table: &str,
+        preserve_tracked_stats: bool,
+    ) -> Result<(), StorageError> {
+        let count_sql = format!("SELECT COUNT(*) FROM {table}");
+        let count: i64 = self.conn.query_row(&count_sql, [], |r| r.get(0))?;
+        if count <= PRUNE_TRIGGER_ROWS {
+            return Ok(());
+        }
+        let excess = count - MAX_CACHED_TRACK_ROWS;
+        let sql = if preserve_tracked_stats {
+            format!(
+                "DELETE FROM {table} WHERE track_id IN (
+                    SELECT track_id FROM {table}
+                    WHERE track_id NOT IN (SELECT track_id FROM track_stats ORDER BY play_count DESC, total_played_ms DESC LIMIT 500)
+                    ORDER BY updated_at ASC LIMIT ?1
+                 )"
+            )
+        } else {
+            format!(
+                "DELETE FROM {table} WHERE track_id IN (
+                    SELECT track_id FROM {table} ORDER BY updated_at ASC LIMIT ?1
+                 )"
+            )
+        };
+        self.conn.execute(&sql, params![excess])?;
         Ok(())
     }
 
@@ -332,6 +384,7 @@ impl Database {
                 stats.updated_at_unix as i64,
             ],
         )?;
+        self.prune_cache_table_if_needed("auto_level_cache", false)?;
         Ok(())
     }
 
@@ -384,9 +437,9 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_crud_roundtrips() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.user_version().unwrap(), 2);
+        assert_eq!(db.user_version().unwrap(), 3);
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 2);
+        assert_eq!(db.user_version().unwrap(), 3);
 
         let mut settings = AppSettings::default();
         settings.theme = ThemeMode::SoundCloudOrange;
@@ -449,7 +502,7 @@ mod tests {
 
         let mut db = Database { conn };
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 2);
+        assert_eq!(db.user_version().unwrap(), 3);
 
         // Existing v1 rows remain intact.
         let summary = db.total_listening_summary().unwrap();

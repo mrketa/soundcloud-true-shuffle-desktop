@@ -53,6 +53,18 @@ impl NetClient {
         }
     }
 
+    /// Drops rate-limit windows for scripts that are no longer active/enabled.
+    pub fn prune_inactive(&self, active_ids: &std::collections::HashSet<&str>) {
+        let mut windows = self
+            .rate_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        windows.retain(|id, _| active_ids.contains(id.as_str()));
+        if windows.capacity() > 64 && windows.capacity() > windows.len() * 4 {
+            windows.shrink_to_fit();
+        }
+    }
+
     fn check_rate_limit(&self, script_id: &str) -> Result<(), String> {
         let mut windows = self
             .rate_windows

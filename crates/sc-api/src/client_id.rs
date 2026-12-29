@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,9 @@ use crate::ApiError;
 
 const MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+const MAX_REJECTED_CLIENT_IDS: usize = 64;
+const MAX_PENDING_CLIENT_IDS: usize = 32;
+const REJECTED_CLIENT_ID_TTL: Duration = Duration::from_secs(3600);
 
 fn sc_version_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -89,7 +92,8 @@ pub struct ClientIdPool {
     active: Option<String>,
     app_version: Option<String>,
     rejected: HashSet<String>,
-    pending: Vec<(String, Option<String>)>,
+    rejected_order: VecDeque<(String, Instant)>,
+    pending: VecDeque<(String, Option<String>)>,
 }
 
 impl ClientIdPool {
@@ -98,7 +102,8 @@ impl ClientIdPool {
             active: active.filter(|s| sc_auth::is_valid_client_id(s)),
             app_version: app_version.filter(|s| !s.trim().is_empty()),
             rejected: HashSet::new(),
-            pending: Vec::new(),
+            rejected_order: VecDeque::new(),
+            pending: VecDeque::new(),
         }
     }
 
@@ -123,19 +128,50 @@ impl ClientIdPool {
         &self.rejected
     }
 
+    fn prune_rejected(&mut self) {
+        let now = Instant::now();
+        while let Some((_, ts)) = self.rejected_order.front() {
+            if now.duration_since(*ts) >= REJECTED_CLIENT_ID_TTL {
+                if let Some((cid, _)) = self.rejected_order.pop_front() {
+                    self.rejected.remove(&cid);
+                }
+            } else {
+                break;
+            }
+        }
+        while self.rejected_order.len() > MAX_REJECTED_CLIENT_IDS {
+            if let Some((cid, _)) = self.rejected_order.pop_front() {
+                self.rejected.remove(&cid);
+            }
+        }
+    }
+
     /// Reject a `client_id` ONLY on genuine global auth failures — never because a single
     /// private/geo-blocked track returned 401/403.
     pub fn mark_global_failure(&mut self, failed_cid: &str, is_global_auth_failure: bool) {
         if !is_global_auth_failure {
             return;
         }
-        self.rejected.insert(failed_cid.to_string());
+        self.prune_rejected();
+        if self.rejected.contains(failed_cid) {
+            self.rejected_order.retain(|(c, _)| c != failed_cid);
+        } else {
+            while self.rejected_order.len() >= MAX_REJECTED_CLIENT_IDS {
+                if let Some((cid, _)) = self.rejected_order.pop_front() {
+                    self.rejected.remove(&cid);
+                }
+            }
+            self.rejected.insert(failed_cid.to_string());
+        }
+        self.rejected_order
+            .push_back((failed_cid.to_string(), Instant::now()));
         if self.active.as_deref() == Some(failed_cid) {
             self.active = None;
         }
     }
 
     pub fn try_jwt_fallback(&mut self, oauth_token: &str) -> Option<String> {
+        self.prune_rejected();
         let jwt_cid = sc_auth::extract_jwt_client_id(oauth_token)?;
         if self.rejected.contains(&jwt_cid) {
             return None;
@@ -148,20 +184,24 @@ impl ClientIdPool {
     }
 
     pub fn enqueue_candidates(&mut self, candidates: Vec<DiscoveredClientId>) {
+        self.prune_rejected();
         for disc in candidates {
+            if self.pending.len() >= MAX_PENDING_CLIENT_IDS {
+                break;
+            }
             if !sc_auth::is_valid_client_id(&disc.client_id)
                 || self.rejected.contains(&disc.client_id)
                 || self.pending.iter().any(|(c, _)| c == &disc.client_id)
             {
                 continue;
             }
-            self.pending.push((disc.client_id, disc.app_version));
+            self.pending.push_back((disc.client_id, disc.app_version));
         }
     }
 
     pub fn pop_next_candidate(&mut self) -> Option<(String, Option<String>)> {
-        while !self.pending.is_empty() {
-            let (cid, av) = self.pending.remove(0);
+        self.prune_rejected();
+        while let Some((cid, av)) = self.pending.pop_front() {
             if !self.rejected.contains(&cid) {
                 return Some((cid, av));
             }
@@ -180,6 +220,8 @@ impl ClientIdPool {
         for cid in newly_rejected {
             self.rejected.remove(cid);
         }
+        self.rejected_order
+            .retain(|(c, _)| !newly_rejected.iter().any(|n| n == c));
         if sc_auth::is_valid_client_id(&original_cid) {
             self.active = Some(original_cid);
         }

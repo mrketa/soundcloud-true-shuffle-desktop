@@ -14,6 +14,8 @@ use sc_model::{DrmPolicy, QueueSnapshot, Track};
 use serde::{Deserialize, Serialize};
 
 const MAX_HISTORY: usize = 500;
+pub const MAX_QUEUE_TRACKS: usize = 10_000;
+const SINGLE_TRACK_RETAIN_BEHIND: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceId {
@@ -232,6 +234,7 @@ impl TrueShuffleQueue {
         self.current_index = if self.order.is_empty() { None } else { Some(0) };
         self.current_removed = false;
         self.current_removed_is_play_next = false;
+        self.shrink_oversized_collections();
         self.invalidate_and_prepare_next_round();
     }
 
@@ -284,6 +287,7 @@ impl TrueShuffleQueue {
                 self.current_index = Some(0);
                 self.current_removed = false;
             }
+            self.prune_played_ephemeral_and_enforce_cap();
             self.invalidate_and_prepare_next_round();
         }
         added
@@ -303,10 +307,10 @@ impl TrueShuffleQueue {
             let id = track.id;
             if existing_ids.insert(id) {
                 self.tracks.insert(id, track);
-                self.source_membership
-                    .entry(id)
-                    .or_default()
-                    .insert(SourceId::SingleTrack(id));
+                let set = self.source_membership.entry(id).or_default();
+                if set.is_empty() {
+                    set.insert(SourceId::SingleTrack(id));
+                }
                 self.order.push(id);
                 added += 1;
             } else if self.tracks.get(&id).is_some_and(Track::is_stub) && !track.is_stub() {
@@ -319,6 +323,7 @@ impl TrueShuffleQueue {
             self.current_removed = false;
         }
         if added > 0 {
+            self.prune_played_ephemeral_and_enforce_cap();
             self.invalidate_and_prepare_next_round();
         }
         added
@@ -342,6 +347,7 @@ impl TrueShuffleQueue {
             self.tracks.remove(id);
         }
         self.prune_removed_ids(&to_remove);
+        self.shrink_oversized_collections();
         removed_count
     }
 
@@ -614,7 +620,8 @@ impl TrueShuffleQueue {
                 self.current_index = Some(idx);
                 self.current_removed = false;
                 self.current_removed_is_play_next = false;
-                self.invalidate_and_prepare_next_round();
+                self.prune_played_ephemeral_and_enforce_cap();
+                self.ensure_next_round_prepared();
                 return self.tracks.get(&cand_id);
             }
         }
@@ -713,10 +720,10 @@ impl TrueShuffleQueue {
         if !keep_existing {
             self.tracks.insert(id, track);
         }
-        self.source_membership
-            .entry(id)
-            .or_default()
-            .insert(SourceId::SingleTrack(id));
+        let set = self.source_membership.entry(id).or_default();
+        if set.is_empty() {
+            set.insert(SourceId::SingleTrack(id));
+        }
 
         if self.current_index.is_none() || self.order.is_empty() {
             self.order.clear();
@@ -792,6 +799,7 @@ impl TrueShuffleQueue {
                 .play_next_count
                 .min(self.order.len().saturating_sub(new_cur + 1));
         }
+        self.prune_played_ephemeral_and_enforce_cap();
         self.invalidate_and_prepare_next_round();
         self.tracks.get(&id)
     }
@@ -814,10 +822,10 @@ impl TrueShuffleQueue {
         if !keep_existing {
             self.tracks.insert(id, track);
         }
-        self.source_membership
-            .entry(id)
-            .or_default()
-            .insert(SourceId::SingleTrack(id));
+        let set = self.source_membership.entry(id).or_default();
+        if set.is_empty() {
+            set.insert(SourceId::SingleTrack(id));
+        }
 
         if self.current_index.is_none() || self.order.is_empty() {
             self.order.clear();
@@ -850,6 +858,12 @@ impl TrueShuffleQueue {
             self.order.insert(target, id);
         }
         self.play_next_count += 1;
+        if let Some(cur) = self.current_index {
+            self.play_next_count = self
+                .play_next_count
+                .min(self.order.len().saturating_sub(cur + 1));
+        }
+        self.prune_played_ephemeral_and_enforce_cap();
         if let Some(cur) = self.current_index {
             self.play_next_count = self
                 .play_next_count
@@ -964,6 +978,130 @@ impl TrueShuffleQueue {
         self.current_removed = false;
         self.current_removed_is_play_next = false;
         self.next_round_order = None;
+        self.shrink_oversized_collections();
+    }
+
+    fn shrink_oversized_collections(&mut self) {
+        if self.tracks.capacity() > 1024 && self.tracks.capacity() > self.tracks.len() * 4 {
+            self.tracks.shrink_to_fit();
+        }
+        if self.source_membership.capacity() > 1024
+            && self.source_membership.capacity() > self.source_membership.len() * 4
+        {
+            self.source_membership.shrink_to_fit();
+        }
+        if self.order.capacity() > 1024 && self.order.capacity() > self.order.len() * 4 {
+            self.order.shrink_to_fit();
+        }
+        if let Some(next) = self.next_round_order.as_mut()
+            && next.capacity() > 1024
+            && next.capacity() > next.len() * 4
+        {
+            next.shrink_to_fit();
+        }
+        if self.history.capacity() > 1024 && self.history.capacity() > self.history.len() * 4 {
+            self.history.shrink_to_fit();
+        }
+    }
+
+    fn prune_played_ephemeral_and_enforce_cap(&mut self) {
+        let Some(mut cur) = self.current_index else {
+            return;
+        };
+        let mut removed_ids = HashSet::new();
+        let prune_before = cur.saturating_sub(SINGLE_TRACK_RETAIN_BEHIND);
+        if prune_before > 0 {
+            let mut new_order = Vec::with_capacity(self.order.len());
+            let mut removed_before_cur = 0usize;
+            for (idx, &id) in self.order.iter().enumerate() {
+                let is_single_only = self
+                    .source_membership
+                    .get(&id)
+                    .is_some_and(|s| s.len() == 1 && s.contains(&SourceId::SingleTrack(id)));
+                if idx < prune_before && is_single_only {
+                    removed_ids.insert(id);
+                    removed_before_cur += 1;
+                } else {
+                    new_order.push(id);
+                }
+            }
+            if !removed_ids.is_empty() {
+                self.order = new_order;
+                cur = cur.saturating_sub(removed_before_cur);
+                self.current_index = Some(cur);
+            }
+        }
+
+        if self.order.len() > MAX_QUEUE_TRACKS {
+            let mut excess = self.order.len() - MAX_QUEUE_TRACKS;
+            let mut drop_indices = HashSet::new();
+            // Pass 1: oldest played ephemeral (SingleTrack / Search-only) behind `cur`.
+            for idx in 0..cur {
+                if excess == 0 {
+                    break;
+                }
+                let id = self.order[idx];
+                let ephemeral = self.source_membership.get(&id).is_some_and(|s| {
+                    !s.is_empty()
+                        && s.iter()
+                            .all(|src| matches!(src, SourceId::SingleTrack(_) | SourceId::Search(_)))
+                });
+                if ephemeral && drop_indices.insert(idx) {
+                    excess -= 1;
+                }
+            }
+            // Pass 2: oldest played tracks behind `cur`.
+            for idx in 0..cur {
+                if excess == 0 {
+                    break;
+                }
+                if drop_indices.insert(idx) {
+                    excess -= 1;
+                }
+            }
+            // Pass 3: furthest upcoming tracks beyond play_next window if queue grew purely ahead.
+            let protect_end = (cur + 1 + self.play_next_count).min(self.order.len());
+            if excess > 0 {
+                for idx in (protect_end..self.order.len()).rev() {
+                    if excess == 0 {
+                        break;
+                    }
+                    if drop_indices.insert(idx) {
+                        excess -= 1;
+                    }
+                }
+            }
+            if !drop_indices.is_empty() {
+                let mut new_order = Vec::with_capacity(self.order.len() - drop_indices.len());
+                let mut removed_before_cur = 0usize;
+                for (idx, &id) in self.order.iter().enumerate() {
+                    if drop_indices.contains(&idx) {
+                        removed_ids.insert(id);
+                        if idx < cur {
+                            removed_before_cur += 1;
+                        }
+                    } else {
+                        new_order.push(id);
+                    }
+                }
+                self.order = new_order;
+                cur = cur.saturating_sub(removed_before_cur);
+                self.current_index = if self.order.is_empty() {
+                    None
+                } else {
+                    Some(cur.min(self.order.len() - 1))
+                };
+            }
+        }
+
+        if !removed_ids.is_empty() {
+            for id in &removed_ids {
+                self.tracks.remove(id);
+                self.source_membership.remove(id);
+            }
+            self.history.retain(|id| !removed_ids.contains(id));
+            self.next_round_order = None;
+        }
     }
 
     pub fn reorder_by_ids(&mut self, ids: &[u64]) {

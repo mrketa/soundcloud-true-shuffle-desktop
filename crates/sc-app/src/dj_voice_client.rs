@@ -166,6 +166,7 @@ impl DjVoiceClient {
             crate::diagnostics::error("dj-voice", msg.as_str());
             msg
         })?;
+        crate::drm_deck::attach_child_to_kill_job(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         if let Some(stderr) = child.stderr.take() {

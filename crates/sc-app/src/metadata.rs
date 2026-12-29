@@ -63,7 +63,7 @@ impl EnrichmentCache {
 /// Supports `[mm:ss.xx]`, `[mm:ss.xxx]`, and multi-timestamp lines (`[00:10.00][01:05.50]Chorus`).
 pub fn parse_lrc_lyrics(raw: &str) -> Vec<ScriptSyncedLyricLine> {
     let mut lines = Vec::new();
-    for raw_line in raw.lines() {
+    'outer: for raw_line in raw.lines() {
         let mut rest = raw_line.trim();
         let mut timestamps = Vec::new();
         while rest.starts_with('[') {
@@ -92,12 +92,13 @@ pub fn parse_lrc_lyrics(raw: &str) -> Vec<ScriptSyncedLyricLine> {
                 text: text.clone(),
             });
             if lines.len() >= MAX_LYRIC_LINES * 2 {
-                break;
+                break 'outer;
             }
         }
     }
     lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
     lines.truncate(MAX_LYRIC_LINES);
+    lines.shrink_to_fit();
     lines
 }
 

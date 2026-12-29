@@ -1,12 +1,137 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static DRM_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+const DRM_STDIN_QUEUE_CAPACITY: usize = 16;
+const DRM_RECYCLE_AFTER_TRACKS: u32 = 40;
+const DRM_RECYCLE_AFTER_UPTIME: Duration = Duration::from_secs(3 * 3600);
+const STALE_DRM_DIR_MAX_AGE: Duration = Duration::from_secs(300);
+
+#[cfg(windows)]
+pub(crate) fn attach_child_to_kill_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    static KILL_JOB: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(job_raw) = *KILL_JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            return None;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        Some(job.0 as usize)
+    }) else {
+        return;
+    };
+    unsafe {
+        let job = HANDLE(job_raw as *mut _);
+        let proc_handle = HANDLE(child.as_raw_handle());
+        let _ = AssignProcessToJobObject(job, proc_handle);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn attach_child_to_kill_job(_child: &Child) {}
+
+/// Best-effort cleanup of stale `sc-desktop-drm-wv2-*` profile directories left behind by crashes.
+pub fn sweep_stale_drm_temp_dirs() {
+    let my_pid = std::process::id().to_string();
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix("sc-desktop-drm-wv2-") else {
+            continue;
+        };
+        let owner_pid = rest.split('-').next().unwrap_or("");
+        if owner_pid == my_pid {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let is_old = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_some_and(|age| age >= STALE_DRM_DIR_MAX_AGE);
+        if is_old {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn read_line_capped<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> Option<String> {
+    buf.clear();
+    let mut overflowed = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(data) => data,
+            Err(_) => return None,
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflowed {
+                let take = (pos + 1).min(max_bytes.saturating_sub(buf.len()));
+                buf.extend_from_slice(&available[..take]);
+            }
+            reader.consume(pos + 1);
+            break;
+        } else {
+            let len = available.len();
+            if !overflowed {
+                let space = max_bytes.saturating_sub(buf.len());
+                if space == 0 {
+                    overflowed = true;
+                } else {
+                    let take = len.min(space);
+                    buf.extend_from_slice(&available[..take]);
+                    if take < len {
+                        overflowed = true;
+                    }
+                }
+            }
+            reader.consume(len);
+        }
+    }
+    if overflowed {
+        return Some(String::new());
+    }
+    Some(String::from_utf8_lossy(buf).into_owned())
+}
 
 use sc_model::CrossfadeCurve;
 use serde::{Deserialize, Serialize};
@@ -192,10 +317,14 @@ pub fn serialize_drm_cmd(cmd: &DrmCmd<'_>) -> Result<String, String> {
 
 pub struct DrmDeck {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<SyncSender<String>>,
+    stdin_broken: Arc<AtomicBool>,
+    stdin_handle: Option<JoinHandle<()>>,
     reader_handle: Option<JoinHandle<()>>,
     user_data_dir: Option<PathBuf>,
     state: Arc<Mutex<SharedDrmState>>,
+    started_at: Option<Instant>,
+    tracks_played: u32,
     last_gen: u64,
     unexpected_exit: bool,
 }
@@ -210,13 +339,24 @@ impl DrmDeck {
     pub fn new() -> Self {
         Self {
             child: None,
-            stdin: None,
+            stdin_tx: None,
+            stdin_broken: Arc::new(AtomicBool::new(false)),
+            stdin_handle: None,
             reader_handle: None,
             user_data_dir: None,
             state: Arc::new(Mutex::new(SharedDrmState::default())),
+            started_at: None,
+            tracks_played: 0,
             last_gen: 0,
             unexpected_exit: false,
         }
+    }
+
+    pub fn should_recycle_on_idle(&self) -> bool {
+        self.tracks_played >= DRM_RECYCLE_AFTER_TRACKS
+            || self
+                .started_at
+                .is_some_and(|t| t.elapsed() >= DRM_RECYCLE_AFTER_UPTIME)
     }
 
     pub fn has_child(&self) -> bool {
@@ -229,7 +369,7 @@ impl DrmDeck {
         };
         match child.try_wait() {
             Ok(None) => {
-                if self.stdin.is_none() {
+                if self.stdin_tx.is_none() || self.stdin_broken.load(Ordering::Acquire) {
                     let err_gen = self.last_gen;
                     self.shutdown();
                     if err_gen > 0 {
@@ -245,7 +385,9 @@ impl DrmDeck {
                     self.unexpected_exit = true;
                 }
                 self.child = None;
-                self.stdin = None;
+                self.stdin_tx = None;
+                self.started_at = None;
+                self.tracks_played = 0;
                 self.wait_briefly_for_reader();
                 self.cleanup_user_data_dir_async();
                 false
@@ -295,25 +437,59 @@ impl DrmDeck {
             }
         };
 
+        attach_child_to_kill_job(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         if let Some(stderr) = child.stderr.take() {
             let _ = thread::Builder::new()
                 .name("sc-drm-stderr".to_string())
                 .spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().take(200) {
-                        let Ok(line) = line else {
-                            break;
-                        };
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            let clipped: String = trimmed.chars().take(1024).collect();
-                            crate::diagnostics::warn("drm-stderr", clipped);
+                    let mut reader = BufReader::new(stderr);
+                    let mut buf = Vec::with_capacity(512);
+                    let mut logged = 0usize;
+                    while let Some(line) = read_line_capped(&mut reader, &mut buf, MAX_IPC_LINE_BYTES)
+                    {
+                        if logged < 200 {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                logged += 1;
+                                let clipped: String = trimmed.chars().take(1024).collect();
+                                crate::diagnostics::warn("drm-stderr", clipped);
+                            }
                         }
                     }
                 });
         }
+
+        let stdin_broken = Arc::new(AtomicBool::new(false));
+        let (stdin_tx, stdin_handle) = if let Some(mut stdin_pipe) = stdin {
+            let (tx, rx) = mpsc::sync_channel::<String>(DRM_STDIN_QUEUE_CAPACITY);
+            let broken_t = Arc::clone(&stdin_broken);
+            match thread::Builder::new()
+                .name("sc-drm-stdin".to_string())
+                .spawn(move || {
+                    for line in rx {
+                        if writeln!(stdin_pipe, "{line}").is_err() || stdin_pipe.flush().is_err() {
+                            broken_t.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    drop(stdin_pipe);
+                }) {
+                Ok(h) => (Some(tx), Some(h)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = remove_dir_with_retries(&temp_dir);
+                    let msg = format!("failed to spawn DRM stdin thread: {e}");
+                    crate::diagnostics::error("drm", msg.as_str());
+                    return Err(msg);
+                }
+            }
+        } else {
+            stdin_broken.store(true, Ordering::Release);
+            (None, None)
+        };
 
         let shared = Arc::new(Mutex::new(SharedDrmState::default()));
         let shared_t = Arc::clone(&shared);
@@ -322,11 +498,10 @@ impl DrmDeck {
             match thread::Builder::new()
                 .name("sc-drm-stdout".to_string())
                 .spawn(move || {
-                    let reader = BufReader::new(out);
-                    for line in reader.lines() {
-                        let Ok(line) = line else {
-                            break;
-                        };
+                    let mut reader = BufReader::new(out);
+                    let mut buf = Vec::with_capacity(512);
+                    while let Some(line) = read_line_capped(&mut reader, &mut buf, MAX_IPC_LINE_BYTES)
+                    {
                         let Some(ev) = parse_drm_event(&line) else {
                             continue;
                         };
@@ -398,7 +573,10 @@ impl DrmDeck {
                 }) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    drop(stdin);
+                    drop(stdin_tx);
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = remove_dir_with_retries(&temp_dir);
@@ -413,9 +591,13 @@ impl DrmDeck {
 
         self.state = shared;
         self.child = Some(child);
-        self.stdin = stdin;
+        self.stdin_tx = stdin_tx;
+        self.stdin_broken = stdin_broken;
+        self.stdin_handle = stdin_handle;
         self.reader_handle = reader_handle;
         self.user_data_dir = Some(temp_dir);
+        self.started_at = Some(Instant::now());
+        self.tracks_played = 0;
         self.unexpected_exit = false;
         Ok(())
     }
@@ -429,6 +611,7 @@ impl DrmDeck {
         expected_duration_ms: Option<u64>,
     ) -> Result<(), String> {
         self.ensure_warm()?;
+        self.tracks_played = self.tracks_played.saturating_add(1);
         self.last_gen = playback_gen;
         self.unexpected_exit = false;
         if let Ok(mut guard) = self.state.lock() {
@@ -464,6 +647,7 @@ impl DrmDeck {
         expected_duration_ms: Option<u64>,
     ) -> Result<(), String> {
         self.ensure_warm()?;
+        self.tracks_played = self.tracks_played.saturating_add(1);
         self.last_gen = playback_gen;
         self.unexpected_exit = false;
         if let Ok(mut guard) = self.state.lock() {
@@ -581,16 +765,36 @@ impl DrmDeck {
     pub fn shutdown(&mut self) {
         self.last_gen = 0;
         self.unexpected_exit = false;
-        if let Some(mut stdin) = self.stdin.take() {
+        self.started_at = None;
+        self.tracks_played = 0;
+        if let Some(tx) = self.stdin_tx.take() {
             if let Ok(json) = serialize_drm_cmd(&DrmCmd::Quit) {
-                let _ = writeln!(stdin, "{json}");
-                let _ = stdin.flush();
+                let _ = tx.try_send(json);
             }
-            drop(stdin);
+            drop(tx);
+        }
+        if let Some(h) = self.stdin_handle.take()
+            && h.is_finished()
+        {
+            let _ = h.join();
+        }
+        if let Some(child) = self.child.as_mut() {
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.child = None;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(15)),
+                    Err(_) => break,
+                }
+            }
         }
         self.reap_resources_async();
         // Swap state so a dying helper's reader EOF never taints a subsequent idle poll.
         self.state = Arc::new(Mutex::new(SharedDrmState::default()));
+        self.stdin_broken = Arc::new(AtomicBool::new(false));
     }
 
     pub fn poll(&mut self) -> DrmPollResult {
@@ -635,8 +839,8 @@ impl DrmDeck {
             out.telemetry.buffering = false;
             let err_gen = self.last_gen;
             self.last_gen = 0;
-            if stdout_closed && (self.child.is_some() || self.stdin.is_some()) {
-                drop(self.stdin.take());
+            if stdout_closed && (self.child.is_some() || self.stdin_tx.is_some()) {
+                drop(self.stdin_tx.take());
                 self.reap_resources_async();
             }
             if out.error.is_none() {
@@ -688,7 +892,16 @@ impl DrmDeck {
     fn send_cmd(&mut self, cmd: &DrmCmd<'_>) -> Result<(), String> {
         let json = serialize_drm_cmd(cmd)?;
         let is_teardown = matches!(cmd, DrmCmd::Stop | DrmCmd::Quit);
-        let Some(stdin) = self.stdin.as_mut() else {
+        if self.stdin_broken.load(Ordering::Acquire) {
+            let err_gen = self.last_gen;
+            self.shutdown();
+            if !is_teardown && err_gen > 0 {
+                self.last_gen = err_gen;
+                self.unexpected_exit = true;
+            }
+            return Err("DRM helper stdin is broken".to_string());
+        }
+        let Some(tx) = self.stdin_tx.as_ref() else {
             if self.child.is_some() {
                 let err_gen = self.last_gen;
                 self.shutdown();
@@ -699,14 +912,21 @@ impl DrmDeck {
             }
             return Err("DRM helper stdin is not open".to_string());
         };
-        if let Err(err) = writeln!(stdin, "{json}").and_then(|_| stdin.flush()) {
+        if let Err(err) = tx.try_send(json) {
             let err_gen = self.last_gen;
-            self.shutdown();
-            if !is_teardown && err_gen > 0 {
-                self.last_gen = err_gen;
-                self.unexpected_exit = true;
+            match err {
+                mpsc::TrySendError::Full(_) => {
+                    return Err("DRM helper command queue full".to_string());
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    self.shutdown();
+                    if !is_teardown && err_gen > 0 {
+                        self.last_gen = err_gen;
+                        self.unexpected_exit = true;
+                    }
+                    return Err("failed to send DRM command: channel disconnected".to_string());
+                }
             }
-            return Err(format!("failed to send DRM command: {err}"));
         }
         Ok(())
     }
@@ -965,7 +1185,7 @@ mod tests {
     #[test]
     fn is_running_preserves_crash_for_poll_after_exit() {
         let mut child = spawn_fast_exit_child();
-        let stdin = child.stdin.take();
+        let _stdin = child.stdin.take();
         let deadline = Instant::now() + Duration::from_secs(5);
         while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
@@ -973,8 +1193,9 @@ mod tests {
         assert!(matches!(child.try_wait(), Ok(Some(_))));
 
         let mut deck = DrmDeck::new();
+        let (tx, _rx) = mpsc::sync_channel(DRM_STDIN_QUEUE_CAPACITY);
         deck.child = Some(child);
-        deck.stdin = stdin;
+        deck.stdin_tx = Some(tx);
         deck.last_gen = 7;
         if let Ok(mut g) = deck.state.lock() {
             g.telemetry.playback_gen = 7;
@@ -1015,7 +1236,7 @@ mod tests {
         let child = spawn_sleeping_child();
         let mut deck = DrmDeck::new();
         deck.child = Some(child);
-        deck.stdin = None;
+        deck.stdin_tx = None;
         deck.last_gen = 0;
 
         assert!(!deck.is_running());
@@ -1024,14 +1245,11 @@ mod tests {
 
     #[test]
     fn send_cmd_error_shuts_down_broken_child_and_preserves_crash_gen() {
-        let mut child = spawn_sleeping_child();
-        let stdin = child.stdin.take();
+        let child = spawn_sleeping_child();
         let mut deck = DrmDeck::new();
         deck.child = Some(child);
-        deck.stdin = stdin;
+        deck.stdin_tx = None;
         deck.last_gen = 9;
-        // Drop stdin without using shutdown to simulate a broken stdin handle.
-        deck.stdin = None;
         let err = deck.send_cmd(&DrmCmd::Play).unwrap_err();
         assert!(err.contains("stdin is not open"));
         assert!(!deck.has_child());
@@ -1046,7 +1264,7 @@ mod tests {
         let child = spawn_sleeping_child();
         let mut deck = DrmDeck::new();
         deck.child = Some(child);
-        deck.stdin = None;
+        deck.stdin_tx = None;
         deck.last_gen = 9;
 
         assert!(!deck.is_running());
@@ -1062,7 +1280,7 @@ mod tests {
         let child = spawn_sleeping_child();
         let mut deck = DrmDeck::new();
         deck.child = Some(child);
-        deck.stdin = None;
+        deck.stdin_tx = None;
         deck.last_gen = 9;
 
         let _ = deck.send_cmd(&DrmCmd::Stop);

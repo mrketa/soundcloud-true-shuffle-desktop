@@ -111,6 +111,15 @@ struct RollingLogFile {
     bytes_written: u64,
 }
 
+const MAX_DIAG_MSG_CHARS: usize = 4_096;
+
+fn clip_diag_msg(s: String) -> String {
+    if s.chars().count() <= MAX_DIAG_MSG_CHARS {
+        return s;
+    }
+    s.chars().take(MAX_DIAG_MSG_CHARS).collect()
+}
+
 impl RollingLogFile {
     fn open(dir: &Path) -> Option<Self> {
         fs::create_dir_all(dir).ok()?;
@@ -140,13 +149,22 @@ impl RollingLogFile {
             }
             rotate_log_files(&self.dir);
             let path = self.dir.join(LOG_FILE_NAME);
+            self.bytes_written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             self.writer = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
                 .ok()
                 .map(BufWriter::new);
-            self.bytes_written = 0;
+        } else if self.writer.is_none() {
+            let path = self.dir.join(LOG_FILE_NAME);
+            self.bytes_written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.writer = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok()
+                .map(BufWriter::new);
         }
         if let Some(w) = self.writer.as_mut() {
             if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
@@ -269,7 +287,7 @@ pub fn flush() {
 }
 
 pub fn record_breadcrumb(event: impl Into<String>) {
-    let cleaned = sanitize_single_line(&redact_secrets(&event.into()));
+    let cleaned = clip_diag_msg(sanitize_single_line(&redact_secrets(&event.into())));
     if cleaned.is_empty() {
         return;
     }
@@ -298,7 +316,7 @@ pub fn log(level: Level, category: &str, message: impl Into<String>) {
         .name()
         .unwrap_or("unnamed")
         .to_string();
-    let msg = sanitize_single_line(&redact_secrets(&message.into()));
+    let msg = clip_diag_msg(sanitize_single_line(&redact_secrets(&message.into())));
     let flush_now = matches!(level, Level::Warn | Level::Error | Level::Fatal);
 
     if let Ok(mut g) = state().lock() {

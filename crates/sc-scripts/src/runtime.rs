@@ -4,8 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,8 +51,37 @@ const MAX_LISTENERS_PER_EVENT: usize = 64;
 const MAX_JOBS_PER_TURN: usize = 1_000;
 const MAX_QUEUED_JOBS: usize = 2_000;
 const MAX_LOG_LINE_CHARS: usize = 512;
+const MAX_SETTING_TEXT_CHARS: usize = 1_024;
+const MAX_SELECT_OPTION_CHARS: usize = 128;
+const MAX_VM_INBOX_EVENTS: usize = 256;
+const VM_GC_EXTERNAL_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
+const VM_GC_PERIODIC_INTERVAL: Duration = Duration::from_secs(60);
 const VM_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const SETTING_STORAGE_PREFIX: &str = "__setting:";
+
+const KNOWN_SCRIPT_EVENTS: &[&str] = &[
+    "track_changed",
+    "track_ended",
+    "playback_state_changed",
+    "track_progress",
+    "queue_changed",
+    "volume_changed",
+    "audio_settings_changed",
+    "audio_levels",
+    "dj_spoke",
+    "search_results",
+    "track_info",
+    "url_resolved",
+    "track_enrichment",
+    "theme_changed",
+    "action_triggered",
+    "hotkey_triggered",
+    "setting_changed",
+];
+
+fn is_known_script_event(name: &str) -> bool {
+    KNOWN_SCRIPT_EVENTS.contains(&name)
+}
 
 struct BoundedJobExecutor {
     queue: RefCell<VecDeque<Job>>,
@@ -88,6 +116,7 @@ impl JobExecutor for BoundedJobExecutor {
     fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
         if self.overflowed.replace(false) {
             self.queue.borrow_mut().clear();
+            context.clear_kept_objects();
             return Err(JsNativeError::error()
                 .with_message("microtask job limit exceeded")
                 .into());
@@ -101,6 +130,7 @@ impl JobExecutor for BoundedJobExecutor {
             if ran >= MAX_JOBS_PER_TURN || self.overflowed.get() {
                 self.overflowed.set(false);
                 self.queue.borrow_mut().clear();
+                context.clear_kept_objects();
                 return Err(JsNativeError::error()
                     .with_message("microtask job limit exceeded")
                     .into());
@@ -114,9 +144,11 @@ impl JobExecutor for BoundedJobExecutor {
             if let Err(err) = res {
                 self.overflowed.set(false);
                 self.queue.borrow_mut().clear();
+                context.clear_kept_objects();
                 return Err(err);
             }
         }
+        context.clear_kept_objects();
         Ok(())
     }
 }
@@ -287,8 +319,82 @@ enum VmMsg {
     Shutdown,
 }
 
+#[derive(Default)]
+struct VmInbox {
+    control: VecDeque<VmMsg>,
+    events: VecDeque<ScriptEvent>,
+    latest_progress: Option<ScriptEvent>,
+    latest_audio_levels: Option<ScriptEvent>,
+    shutdown: bool,
+}
+
+#[derive(Clone)]
+struct VmMailbox(Arc<(Mutex<VmInbox>, Condvar)>);
+
+impl VmMailbox {
+    fn new() -> Self {
+        Self(Arc::new((Mutex::new(VmInbox::default()), Condvar::new())))
+    }
+
+    fn send(&self, msg: VmMsg) {
+        let (lock, cv) = &*self.0;
+        let mut inbox = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match msg {
+            VmMsg::Shutdown => {
+                inbox.shutdown = true;
+                inbox.events.clear();
+                inbox.latest_progress = None;
+                inbox.latest_audio_levels = None;
+            }
+            VmMsg::Event(ev @ ScriptEvent::TrackProgress { .. }) => {
+                inbox.latest_progress = Some(ev);
+            }
+            VmMsg::Event(ev @ ScriptEvent::AudioLevels { .. }) => {
+                inbox.latest_audio_levels = Some(ev);
+            }
+            VmMsg::Event(ev) => {
+                if inbox.events.len() >= MAX_VM_INBOX_EVENTS {
+                    inbox.events.pop_front();
+                }
+                inbox.events.push_back(ev);
+            }
+            ctrl => inbox.control.push_back(ctrl),
+        }
+        cv.notify_one();
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Option<VmMsg> {
+        let (lock, cv) = &*self.0;
+        let mut inbox = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(msg) = Self::pop_next(&mut inbox) {
+            return Some(msg);
+        }
+        let (mut inbox, _) = cv
+            .wait_timeout(inbox, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        Self::pop_next(&mut inbox)
+    }
+
+    fn pop_next(inbox: &mut VmInbox) -> Option<VmMsg> {
+        if inbox.shutdown {
+            inbox.shutdown = false;
+            return Some(VmMsg::Shutdown);
+        }
+        if let Some(ctrl) = inbox.control.pop_front() {
+            return Some(ctrl);
+        }
+        if let Some(ev) = inbox.events.pop_front() {
+            return Some(VmMsg::Event(ev));
+        }
+        if let Some(ev) = inbox.latest_progress.take() {
+            return Some(VmMsg::Event(ev));
+        }
+        inbox.latest_audio_levels.take().map(VmMsg::Event)
+    }
+}
+
 struct WorkerHandle {
-    tx: Sender<VmMsg>,
+    tx: VmMailbox,
     cancel_tx: watch::Sender<bool>,
     join: Option<JoinHandle<()>>,
 }
@@ -316,7 +422,7 @@ impl ScriptManagerHandle {
     pub fn set_rt_handle(&mut self, rt_handle: tokio::runtime::Handle) {
         self.rt_handle = Some(rt_handle.clone());
         if let Some(worker) = &self.worker {
-            let _ = worker.tx.send(VmMsg::SetRtHandle(rt_handle));
+            worker.tx.send(VmMsg::SetRtHandle(rt_handle));
         }
     }
 
@@ -379,7 +485,8 @@ impl ScriptManagerHandle {
         }
 
         if self.worker.is_none() {
-            let (tx, rx) = mpsc::channel();
+            let mailbox = VmMailbox::new();
+            let rx = mailbox.clone();
             let (cancel_tx, cancel_rx) = watch::channel(false);
             let scripts_dir = self.scripts_dir.clone();
             let rt_handle = self.rt_handle.clone();
@@ -390,7 +497,7 @@ impl ScriptManagerHandle {
                 .ok();
             if let Some(join) = join {
                 self.worker = Some(WorkerHandle {
-                    tx,
+                    tx: mailbox,
                     cancel_tx,
                     join: Some(join),
                 });
@@ -400,7 +507,7 @@ impl ScriptManagerHandle {
         }
 
         if let Some(worker) = &self.worker {
-            let _ = worker.tx.send(VmMsg::SyncConfig {
+            worker.tx.send(VmMsg::SyncConfig {
                 enabled_scripts: enabled_scripts.clone(),
                 force_reload,
             });
@@ -419,7 +526,7 @@ impl ScriptManagerHandle {
 
     pub fn emit_event(&self, event: ScriptEvent) {
         if let Some(worker) = &self.worker {
-            let _ = worker.tx.send(VmMsg::Event(event));
+            worker.tx.send(VmMsg::Event(event));
         }
     }
 
@@ -438,7 +545,7 @@ impl ScriptManagerHandle {
 
     pub fn trigger_action(&self, script_id: String, action_id: String, track_id: Option<u64>) {
         if let Some(worker) = &self.worker {
-            let _ = worker.tx.send(VmMsg::TriggerAction {
+            worker.tx.send(VmMsg::TriggerAction {
                 script_id,
                 action_id,
                 track_id,
@@ -448,7 +555,7 @@ impl ScriptManagerHandle {
 
     pub fn update_setting(&self, script_id: String, key: String, value: ScriptSettingValue) {
         if let Some(worker) = &self.worker {
-            let _ = worker.tx.send(VmMsg::UpdateSetting {
+            worker.tx.send(VmMsg::UpdateSetting {
                 script_id,
                 key,
                 value,
@@ -459,7 +566,7 @@ impl ScriptManagerHandle {
     pub fn shutdown(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             let _ = worker.cancel_tx.send(true);
-            let _ = worker.tx.send(VmMsg::Shutdown);
+            worker.tx.send(VmMsg::Shutdown);
             if let Some(join) = worker.join.take() {
                 let _ = join.join();
             }
@@ -497,6 +604,8 @@ struct ScriptHostState {
     next_timer_id: u64,
     next_search_id: u64,
     pending_search_ids: VecDeque<String>,
+    ui_dirty: bool,
+    external_bytes_allocated: Rc<Cell<usize>>,
 }
 
 impl ScriptHostState {
@@ -510,12 +619,14 @@ impl ScriptHostState {
             self.logs.pop_front();
         }
         self.logs.push_back(line);
+        self.ui_dirty = true;
     }
 
     fn push_error(&mut self, message: impl Into<String>) {
         let msg = truncate_chars(&message.into(), MAX_LOG_LINE_CHARS);
         self.push_log("[ERROR] ", &msg);
         self.error = Some(msg);
+        self.ui_dirty = true;
     }
 
     fn require_permission(&mut self, perm: ScriptPermission, api: &str) -> JsResult<()> {
@@ -562,13 +673,13 @@ impl ScriptHostState {
             .clone()
     }
 
+    fn read_snapshot<R>(&self, f: impl FnOnce(&ScriptStateSnapshot) -> R) -> R {
+        let bridge = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        f(&bridge.latest_snapshot)
+    }
+
     fn audio_levels_copy(&self) -> ScriptAudioLevels {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .latest_snapshot
-            .audio_levels
-            .clone()
+        self.read_snapshot(|s| s.audio_levels.clone())
     }
 }
 
@@ -600,18 +711,6 @@ unsafe impl Trace for CallbackRegistry {
         mark(&this.handlers);
         mark(&this.timers);
         mark(&this.search_callbacks);
-    });
-}
-
-#[derive(Clone)]
-struct JsonBody(String);
-
-impl Finalize for JsonBody {}
-
-// SAFETY: JsonBody contains only a plain Rust String with no GC-managed references.
-unsafe impl Trace for JsonBody {
-    boa_engine::gc::custom_trace!(this, _mark, {
-        let _ = this;
     });
 }
 
@@ -797,13 +896,17 @@ impl ActiveScript {
             }
         }
 
-        if pruned_any && let Ok(next_arr) = JsArray::new(&mut self.context) {
-            for entry in remaining {
-                let _ = next_arr.push(entry, &mut self.context);
+        if pruned_any {
+            if remaining.is_empty() {
+                let _ = self.handlers_obj.delete_property_or_throw(key, &mut self.context);
+            } else if let Ok(next_arr) = JsArray::new(&mut self.context) {
+                for entry in remaining {
+                    let _ = next_arr.push(entry, &mut self.context);
+                }
+                let _ = self
+                    .handlers_obj
+                    .set(key, next_arr, true, &mut self.context);
             }
-            let _ = self
-                .handlers_obj
-                .set(key, next_arr, true, &mut self.context);
         }
         out
     }
@@ -866,6 +969,7 @@ impl ActiveScript {
         if let Err(err) = self.context.run_jobs() {
             self.record_js_error("microtask", &err);
         }
+        self.context.clear_kept_objects();
     }
 
     fn record_js_error(&mut self, phase: &str, err: &JsError) {
@@ -888,28 +992,30 @@ fn run_vm_thread(
     scripts_dir: PathBuf,
     rt_handle: Option<tokio::runtime::Handle>,
     shared: Arc<Mutex<SharedBridge>>,
-    rx: mpsc::Receiver<VmMsg>,
+    rx: VmMailbox,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let storage = Rc::new(RefCell::new(ScriptStorage::new(&scripts_dir)));
     let net = Rc::new(NetClient::new());
     let rt_cell = Rc::new(RefCell::new(rt_handle));
+    let external_bytes = Rc::new(Cell::new(0usize));
 
     let mut records: BTreeMap<String, ScriptRecord> = BTreeMap::new();
     let mut next_timer_tick = Instant::now() + VM_TICK_INTERVAL;
+    let mut next_gc_tick = Instant::now() + VM_GC_PERIODIC_INTERVAL;
 
     loop {
         let wait = next_timer_tick.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
-            Ok(VmMsg::Shutdown) => break,
-            Ok(VmMsg::SetRtHandle(handle)) => {
+            Some(VmMsg::Shutdown) => break,
+            Some(VmMsg::SetRtHandle(handle)) => {
                 *rt_cell.borrow_mut() = Some(handle);
             }
-            Ok(VmMsg::SyncConfig {
+            Some(VmMsg::SyncConfig {
                 enabled_scripts,
                 force_reload,
             }) => {
-                sync_scripts(
+                let unloaded = sync_scripts(
                     &scripts_dir,
                     &enabled_scripts,
                     force_reload,
@@ -919,10 +1025,16 @@ fn run_vm_thread(
                     &net,
                     &rt_cell,
                     &cancel_rx,
+                    &external_bytes,
                 );
+                if unloaded {
+                    boa_engine::gc::force_collect();
+                    external_bytes.set(0);
+                    next_gc_tick = Instant::now() + VM_GC_PERIODIC_INTERVAL;
+                }
                 flush_ui_snapshot(&shared, &records);
             }
-            Ok(VmMsg::Event(event)) => {
+            Some(VmMsg::Event(event)) => {
                 match &event {
                     ScriptEvent::ActionTriggered { script_id, .. }
                     | ScriptEvent::HotkeyTriggered { script_id, .. }
@@ -941,9 +1053,11 @@ fn run_vm_thread(
                         }
                     }
                 }
-                flush_ui_snapshot(&shared, &records);
+                if take_any_ui_dirty(&records) {
+                    flush_ui_snapshot(&shared, &records);
+                }
             }
-            Ok(VmMsg::TriggerAction {
+            Some(VmMsg::TriggerAction {
                 script_id,
                 action_id,
                 track_id,
@@ -958,9 +1072,11 @@ fn run_vm_thread(
                 {
                     active.dispatch_event(&event);
                 }
-                flush_ui_snapshot(&shared, &records);
+                if take_any_ui_dirty(&records) {
+                    flush_ui_snapshot(&shared, &records);
+                }
             }
-            Ok(VmMsg::UpdateSetting {
+            Some(VmMsg::UpdateSetting {
                 script_id,
                 key,
                 value,
@@ -980,6 +1096,7 @@ fn run_vm_thread(
                             } else {
                                 let v = coerce_setting_value(&spec.kind, value);
                                 spec.value = v.clone();
+                                host.ui_dirty = true;
                                 Some(v)
                             }
                         } else {
@@ -1011,10 +1128,11 @@ fn run_vm_thread(
                         active.dispatch_event(&event);
                     }
                 }
-                flush_ui_snapshot(&shared, &records);
+                if take_any_ui_dirty(&records) {
+                    flush_ui_snapshot(&shared, &records);
+                }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            None => {}
         }
 
         let now = Instant::now();
@@ -1027,14 +1145,36 @@ fn run_vm_thread(
                     any_changed = true;
                 }
             }
-            if any_changed {
+            if any_changed || take_any_ui_dirty(&records) {
                 flush_ui_snapshot(&shared, &records);
             }
             next_timer_tick = now + VM_TICK_INTERVAL;
         }
+        if !records.is_empty()
+            && (external_bytes.get() >= VM_GC_EXTERNAL_BYTES_THRESHOLD || now >= next_gc_tick)
+        {
+            boa_engine::gc::force_collect();
+            external_bytes.set(0);
+            next_gc_tick = now + VM_GC_PERIODIC_INTERVAL;
+        }
     }
 
     records.clear();
+    boa_engine::gc::force_collect();
+}
+
+fn take_any_ui_dirty(records: &BTreeMap<String, ScriptRecord>) -> bool {
+    let mut dirty = false;
+    for rec in records.values() {
+        if let Some(active) = &rec.active {
+            let mut h = active.host.0.borrow_mut();
+            if h.ui_dirty {
+                h.ui_dirty = false;
+                dirty = true;
+            }
+        }
+    }
+    dirty
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1048,9 +1188,15 @@ fn sync_scripts(
     net: &Rc<NetClient>,
     rt_handle: &Rc<RefCell<Option<tokio::runtime::Handle>>>,
     cancel_rx: &watch::Receiver<bool>,
-) {
+    external_bytes: &Rc<Cell<usize>>,
+) -> bool {
     let discovered = discover_scripts(scripts_dir);
-    let mut next_records: BTreeMap<String, ScriptRecord> = BTreeMap::new();
+    let mut unloaded_any = false;
+
+    // Pre-drop disabled/replaced ActiveScript contexts BEFORE building replacements to avoid 2× GC peak.
+    let mut pending_sources: Vec<(ScriptManifest, bool, bool, Option<(String, String)>)> =
+        Vec::with_capacity(discovered.len());
+    let mut keep_ids: HashSet<String> = HashSet::new();
 
     for manifest in discovered {
         let approved_fp = enabled_scripts.get(&manifest.id);
@@ -1059,7 +1205,52 @@ fn sync_scripts(
             Some(_) => (false, true),
             None => (false, false),
         };
+        if !enabled {
+            if records.remove(&manifest.id).is_some() {
+                unloaded_any = true;
+            }
+            pending_sources.push((manifest, false, needs_reapproval, None));
+            continue;
+        }
+        let source_opt = read_script_file_bounded(&manifest.file_path).ok();
+        let source_hash = source_opt.as_deref().map(|s| sha256_hex(s.as_bytes()));
+        let reusable = !force_reload
+            && source_hash.as_deref().is_some_and(|h| {
+                records.get(&manifest.id).is_some_and(|existing| {
+                    existing.enabled
+                        && existing.manifest.permissions_fingerprint
+                            == manifest.permissions_fingerprint
+                        && existing.active.as_ref().is_some_and(|a| a.source_hash == h)
+                })
+            });
+        if reusable {
+            keep_ids.insert(manifest.id.clone());
+            pending_sources.push((manifest, true, false, None));
+        } else {
+            if records.remove(&manifest.id).is_some() {
+                unloaded_any = true;
+            }
+            pending_sources.push((
+                manifest,
+                true,
+                false,
+                source_opt.zip(source_hash),
+            ));
+        }
+    }
+    let old_keys: Vec<String> = records.keys().cloned().collect();
+    for k in old_keys {
+        if !keep_ids.contains(&k) {
+            records.remove(&k);
+            unloaded_any = true;
+        }
+    }
+    if unloaded_any {
+        boa_engine::gc::force_collect();
+    }
 
+    let mut next_records: BTreeMap<String, ScriptRecord> = BTreeMap::new();
+    for (manifest, enabled, needs_reapproval, source_pair) in pending_sources {
         if !enabled {
             next_records.insert(
                 manifest.id.clone(),
@@ -1072,10 +1263,19 @@ fn sync_scripts(
             );
             continue;
         }
-
-        let source = match read_script_file_bounded(&manifest.file_path) {
-            Ok(s) => s,
-            Err(err_msg) => {
+        if keep_ids.contains(&manifest.id)
+            && let Some(existing) = records.remove(&manifest.id)
+        {
+            next_records.insert(manifest.id.clone(), existing);
+            continue;
+        }
+        let (source, source_hash) = match source_pair {
+            Some(pair) => pair,
+            None => {
+                let err_msg = match read_script_file_bounded(&manifest.file_path) {
+                    Ok(_) => "Failed to read script source".to_string(),
+                    Err(e) => e,
+                };
                 let failed = build_failed_script(
                     manifest.clone(),
                     shared,
@@ -1083,6 +1283,7 @@ fn sync_scripts(
                     net,
                     rt_handle,
                     cancel_rx,
+                    external_bytes,
                     &err_msg,
                 );
                 next_records.insert(
@@ -1097,21 +1298,6 @@ fn sync_scripts(
                 continue;
             }
         };
-
-        let source_hash = sha256_hex(source.as_bytes());
-        if !force_reload
-            && let Some(existing) = records.remove(&manifest.id)
-            && existing.enabled
-            && existing.manifest.permissions_fingerprint == manifest.permissions_fingerprint
-            && existing
-                .active
-                .as_ref()
-                .is_some_and(|a| a.source_hash == source_hash)
-        {
-            next_records.insert(manifest.id.clone(), existing);
-            continue;
-        }
-
         let active = load_active_script(
             manifest.clone(),
             &source,
@@ -1121,6 +1307,7 @@ fn sync_scripts(
             net,
             rt_handle,
             cancel_rx,
+            external_bytes,
         );
         next_records.insert(
             manifest.id.clone(),
@@ -1134,6 +1321,14 @@ fn sync_scripts(
     }
 
     *records = next_records;
+    let active_ids: HashSet<&str> = records
+        .iter()
+        .filter(|(_, r)| r.enabled)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    storage.borrow_mut().retain_scripts(&active_ids);
+    net.prune_inactive(&active_ids);
+    unloaded_any
 }
 
 fn flush_ui_snapshot(shared: &Arc<Mutex<SharedBridge>>, records: &BTreeMap<String, ScriptRecord>) {
@@ -1184,6 +1379,7 @@ fn flush_ui_snapshot(shared: &Arc<Mutex<SharedBridge>>, records: &BTreeMap<Strin
     };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_failed_script(
     manifest: ScriptManifest,
     shared: &Arc<Mutex<SharedBridge>>,
@@ -1191,6 +1387,7 @@ fn build_failed_script(
     net: &Rc<NetClient>,
     rt_handle: &Rc<RefCell<Option<tokio::runtime::Handle>>>,
     cancel_rx: &watch::Receiver<bool>,
+    external_bytes: &Rc<Cell<usize>>,
     error_message: &str,
 ) -> ActiveScript {
     let mut context = new_sandbox_context().unwrap_or_default();
@@ -1217,6 +1414,8 @@ fn build_failed_script(
         next_timer_id: 1,
         next_search_id: 1,
         pending_search_ids: VecDeque::new(),
+        ui_dirty: true,
+        external_bytes_allocated: Rc::clone(external_bytes),
     })));
     host.0.borrow_mut().push_error(error_message);
     ActiveScript {
@@ -1247,6 +1446,7 @@ fn load_active_script(
     net: &Rc<NetClient>,
     rt_handle: &Rc<RefCell<Option<tokio::runtime::Handle>>>,
     cancel_rx: &watch::Receiver<bool>,
+    external_bytes: &Rc<Cell<usize>>,
 ) -> ActiveScript {
     let storage_load_err = storage.borrow_mut().load_script_store(&manifest.id).err();
 
@@ -1260,6 +1460,7 @@ fn load_active_script(
                 net,
                 rt_handle,
                 cancel_rx,
+                external_bytes,
                 &format!("Failed to initialize JS context: {err}"),
             );
         }
@@ -1285,6 +1486,8 @@ fn load_active_script(
         next_timer_id: 1,
         next_search_id: 1,
         pending_search_ids: VecDeque::new(),
+        ui_dirty: true,
+        external_bytes_allocated: Rc::clone(external_bytes),
     })));
     if let Some(err) = storage_load_err {
         host.0
@@ -1474,6 +1677,11 @@ fn register_event_listener(
     once: bool,
 ) -> JsResult<JsValue> {
     let event_name = required_string(args, 0, "event", ctx)?;
+    if !is_known_script_event(&event_name) {
+        return Err(JsNativeError::range()
+            .with_message(format!("Unknown script event: '{event_name}'"))
+            .into());
+    }
     let cb_val = args.get_or_undefined(1);
     let Some(cb_obj) = cb_val.as_object() else {
         return Err(JsNativeError::typ()
@@ -1536,6 +1744,7 @@ fn remove_event_listener(
         return Ok(JsValue::undefined());
     };
     let len = arr.length(ctx)?;
+    let mut kept = 0usize;
     let next_arr = JsArray::new(ctx)?;
     for i in 0..len {
         let item = arr.get(i, ctx)?;
@@ -1549,9 +1758,14 @@ fn remove_event_listener(
         };
         if keep {
             next_arr.push(item, ctx)?;
+            kept += 1;
         }
     }
-    registry.handlers.set(key, next_arr, true, ctx)?;
+    if kept == 0 {
+        let _ = registry.handlers.delete_property_or_throw(key, ctx);
+    } else {
+        registry.handlers.set(key, next_arr, true, ctx)?;
+    }
     Ok(JsValue::undefined())
 }
 
@@ -1600,7 +1814,10 @@ fn parse_setting_kind(val: &JsValue, ctx: &mut Context) -> JsResult<ScriptSettin
             }
             let mut options = Vec::with_capacity(len as usize);
             for i in 0..len {
-                let s = arr.get(i, ctx)?.to_string(ctx)?.to_std_string_escaped();
+                let s = truncate_chars(
+                    &arr.get(i, ctx)?.to_string(ctx)?.to_std_string_escaped(),
+                    MAX_SELECT_OPTION_CHARS,
+                );
                 options.push(s);
             }
             Ok(ScriptSettingKind::Select { options })
@@ -1657,9 +1874,10 @@ fn parse_setting_default(
             if val.is_null_or_undefined() {
                 Ok(ScriptSettingValue::String(String::new()))
             } else {
-                Ok(ScriptSettingValue::String(
-                    val.to_string(ctx)?.to_std_string_escaped(),
-                ))
+                Ok(ScriptSettingValue::String(truncate_chars(
+                    &val.to_string(ctx)?.to_std_string_escaped(),
+                    MAX_SETTING_TEXT_CHARS,
+                )))
             }
         }
     }
@@ -1865,7 +2083,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.playback.getWaveform",
                         )?;
-                        state.snapshot_copy().waveform
+                        state.read_snapshot(|s| s.waveform.clone())
                     };
                     struct_to_js(&waveform, ctx)
                 },
@@ -1883,7 +2101,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.playback.getCurrentTrack",
                         )?;
-                        state.snapshot_copy().current_track
+                        state.read_snapshot(|s| s.current_track.clone())
                     };
                     match track {
                         Some(t) => struct_to_js(&t, ctx),
@@ -1903,7 +2121,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.playback.isPlaying",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().playing))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.playing)))
                 },
                 host.clone(),
             ),
@@ -1918,7 +2136,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.playback.getPosition",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().position_secs))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.position_secs)))
                 },
                 host.clone(),
             ),
@@ -1933,7 +2151,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.playback.getDuration",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().duration_secs))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.duration_secs)))
                 },
                 host.clone(),
             ),
@@ -1948,7 +2166,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.playback.getVolume",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().volume as f64))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.volume as f64)))
                 },
                 host.clone(),
             ),
@@ -1963,7 +2181,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.playback.isMuted",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().muted))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.muted)))
                 },
                 host.clone(),
             ),
@@ -1978,7 +2196,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.playback.isShuffleEnabled",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().shuffle_enabled))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.shuffle_enabled)))
                 },
                 host.clone(),
             ),
@@ -2194,7 +2412,7 @@ fn install_script_globals(
                     let list = {
                         let mut state = h.0.borrow_mut();
                         state.require_permission(ScriptPermission::QueueRead, "sc.queue.get")?;
-                        state.snapshot_copy().queue
+                        state.read_snapshot(|s| s.queue.clone())
                     };
                     struct_to_js(&list, ctx)
                 },
@@ -2212,7 +2430,7 @@ fn install_script_globals(
                             ScriptPermission::QueueRead,
                             "sc.queue.getCurrentIndex",
                         )?;
-                        state.snapshot_copy().current_index
+                        state.read_snapshot(|s| s.current_index)
                     };
                     Ok(idx.map_or_else(JsValue::null, |i| JsValue::from(i as f64)))
                 },
@@ -2230,7 +2448,7 @@ fn install_script_globals(
                             ScriptPermission::QueueRead,
                             "sc.queue.getHistory",
                         )?;
-                        state.snapshot_copy().history
+                        state.read_snapshot(|s| s.history.clone())
                     };
                     struct_to_js(&history, ctx)
                 },
@@ -2388,7 +2606,7 @@ fn install_script_globals(
                     let eq = {
                         let mut state = h.0.borrow_mut();
                         state.require_permission(ScriptPermission::PlaybackRead, "sc.audio.getEq")?;
-                        state.snapshot_copy().eq
+                        state.read_snapshot(|s| s.eq.clone())
                     };
                     struct_to_js(&eq, ctx)
                 },
@@ -2406,7 +2624,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.audio.getEqPresets",
                         )?;
-                        state.snapshot_copy().eq_presets
+                        state.read_snapshot(|s| s.eq_presets.clone())
                     };
                     struct_to_js(&presets, ctx)
                 },
@@ -2442,7 +2660,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.audio.getCrossfade",
                         )?;
-                        state.snapshot_copy().crossfade
+                        state.read_snapshot(|s| s.crossfade.clone())
                     };
                     struct_to_js(&cf, ctx)
                 },
@@ -2459,7 +2677,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.audio.isAutoLevelEnabled",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().auto_level_enabled))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.auto_level_enabled)))
                 },
                 host.clone(),
             ),
@@ -2475,7 +2693,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.audio.getOutputDevices",
                         )?;
-                        state.snapshot_copy().output_devices
+                        state.read_snapshot(|s| s.output_devices.clone())
                     };
                     struct_to_js(&devices, ctx)
                 },
@@ -2493,7 +2711,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.audio.getActiveOutputDevice",
                         )?;
-                        state.snapshot_copy().active_output_device
+                        state.read_snapshot(|s| s.active_output_device.clone())
                     };
                     Ok(dev.map_or_else(JsValue::null, |d| JsValue::from(js_string!(d))))
                 },
@@ -2511,7 +2729,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.audio.getSleepTimerMinutesLeft",
                         )?;
-                        state.snapshot_copy().sleep_timer_minutes_left
+                        state.read_snapshot(|s| s.sleep_timer_minutes_left)
                     };
                     Ok(mins.map_or_else(JsValue::null, |m| JsValue::from(m as f64)))
                 },
@@ -2732,7 +2950,7 @@ fn install_script_globals(
                             ScriptPermission::LibraryRead,
                             "sc.library.getLikes",
                         )?;
-                        state.snapshot_copy().likes
+                        state.read_snapshot(|s| s.likes.clone())
                     };
                     struct_to_js(&likes, ctx)
                 },
@@ -2750,7 +2968,7 @@ fn install_script_globals(
                             ScriptPermission::LibraryRead,
                             "sc.library.getPlaylists",
                         )?;
-                        state.snapshot_copy().playlists
+                        state.read_snapshot(|s| s.playlists.clone())
                     };
                     struct_to_js(&playlists, ctx)
                 },
@@ -2770,10 +2988,7 @@ fn install_script_globals(
                             "sc.library.getPlaylistTracks",
                         )?;
                         let tracks = state
-                            .snapshot_copy()
-                            .playlist_tracks
-                            .get(&playlist_id)
-                            .cloned();
+                            .read_snapshot(|s| s.playlist_tracks.get(&playlist_id).cloned());
                         if tracks.is_none() {
                             state.enqueue_command(ScriptCommand::LibraryLoadPlaylist {
                                 playlist_id,
@@ -2800,7 +3015,7 @@ fn install_script_globals(
                             ScriptPermission::LibraryRead,
                             "sc.library.getFeed",
                         )?;
-                        state.snapshot_copy().feed
+                        state.read_snapshot(|s| s.feed.clone())
                     };
                     struct_to_js(&feed, ctx)
                 },
@@ -2818,7 +3033,7 @@ fn install_script_globals(
                             ScriptPermission::LibraryRead,
                             "sc.library.getStats",
                         )?;
-                        state.snapshot_copy().stats
+                        state.read_snapshot(|s| s.stats.clone())
                     };
                     struct_to_js(&stats, ctx)
                 },
@@ -2841,7 +3056,7 @@ fn install_script_globals(
                             ScriptPermission::LibraryRead,
                             "sc.library.getTopTracks",
                         )?;
-                        state.snapshot_copy().top_tracks
+                        state.read_snapshot(|s| s.top_tracks.clone())
                     };
                     if let Some(lim) = limit {
                         top.truncate(lim);
@@ -3238,7 +3453,7 @@ fn install_script_globals(
                 |_, _, h, _| {
                     let mut state = h.0.borrow_mut();
                     state.require_permission(ScriptPermission::PlaybackRead, "sc.dj.isEnabled")?;
-                    Ok(JsValue::from(state.snapshot_copy().dj_enabled))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.dj_enabled)))
                 },
                 host.clone(),
             ),
@@ -3253,7 +3468,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.dj.isVoiceEnabled",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().dj_voice_enabled))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.dj_voice_enabled)))
                 },
                 host.clone(),
             ),
@@ -3268,7 +3483,8 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.dj.getArchetype",
                     )?;
-                    Ok(JsValue::from(js_string!(state.snapshot_copy().dj_archetype)))
+                    let arch = state.read_snapshot(|s| s.dj_archetype.clone());
+                    Ok(JsValue::from(js_string!(arch)))
                 },
                 host.clone(),
             ),
@@ -3283,9 +3499,8 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.dj.getTalkFrequency",
                     )?;
-                    Ok(JsValue::from(js_string!(
-                        state.snapshot_copy().dj_talk_frequency
-                    )))
+                    let freq = state.read_snapshot(|s| s.dj_talk_frequency.clone());
+                    Ok(JsValue::from(js_string!(freq)))
                 },
                 host.clone(),
             ),
@@ -3300,7 +3515,7 @@ fn install_script_globals(
                         ScriptPermission::PlaybackRead,
                         "sc.dj.getVoiceVolume",
                     )?;
-                    Ok(JsValue::from(state.snapshot_copy().dj_voice_volume as f64))
+                    Ok(JsValue::from(state.read_snapshot(|s| s.dj_voice_volume as f64)))
                 },
                 host.clone(),
             ),
@@ -3316,7 +3531,7 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.dj.getVoices",
                         )?;
-                        state.snapshot_copy().dj_voices
+                        state.read_snapshot(|s| s.dj_voices.clone())
                     };
                     struct_to_js(&voices, ctx)
                 },
@@ -3424,7 +3639,8 @@ fn install_script_globals(
                 |_, _, h, _| {
                     let mut state = h.0.borrow_mut();
                     state.require_permission(ScriptPermission::PlaybackRead, "sc.theme.get")?;
-                    Ok(JsValue::from(js_string!(state.snapshot_copy().theme)))
+                    let theme = state.read_snapshot(|s| s.theme.clone());
+                    Ok(JsValue::from(js_string!(theme)))
                 },
                 host.clone(),
             ),
@@ -3564,6 +3780,7 @@ fn install_script_globals(
                             ))
                             .into());
                     }
+                    state.ui_dirty = true;
                     Ok(JsValue::undefined())
                 },
                 host.clone(),
@@ -3581,6 +3798,7 @@ fn install_script_globals(
                         "sc.ui.unregisterAction",
                     )?;
                     state.actions.retain(|a| a.action_id != action_id);
+                    state.ui_dirty = true;
                     Ok(JsValue::undefined())
                 },
                 host.clone(),
@@ -3632,6 +3850,7 @@ fn install_script_globals(
                             ))
                             .into());
                     }
+                    state.ui_dirty = true;
                     Ok(JsValue::from(js_string!(canonical)))
                 },
                 host.clone(),
@@ -3683,6 +3902,7 @@ fn install_script_globals(
                             ))
                             .into());
                     }
+                    state.ui_dirty = true;
                     Ok(JsValue::undefined())
                 },
                 host.clone(),
@@ -3734,6 +3954,7 @@ fn install_script_globals(
                         text: text.clone(),
                     })?;
                     state.status_badge = text;
+                    state.ui_dirty = true;
                     Ok(JsValue::undefined())
                 },
                 host.clone(),
@@ -3997,7 +4218,14 @@ fn install_script_globals(
                     };
 
                     let headers_js = struct_to_js(&res.headers, ctx)?;
-                    let body_js = js_string!(res.text.clone());
+                    {
+                        let host_ref = h.0.borrow();
+                        let prev = host_ref.external_bytes_allocated.get();
+                        host_ref
+                            .external_bytes_allocated
+                            .set(prev.saturating_add(res.text.len()));
+                    }
+                    let body_js = js_string!(res.text);
                     let resp_obj = ObjectInitializer::new(ctx)
                         .property(js_string!("ok"), JsValue::from(res.ok), Attribute::READONLY)
                         .property(
@@ -4009,16 +4237,22 @@ fn install_script_globals(
                         .property(js_string!("body"), body_js.clone(), Attribute::READONLY)
                         .property(js_string!("text"), body_js, Attribute::READONLY)
                         .function(
-                            NativeFunction::from_copy_closure_with_captures(
-                                |_, _, body, ctx| {
-                                    let parsed: Value = serde_json::from_str(&body.0).map_err(|e| {
-                                        JsNativeError::syntax()
-                                            .with_message(format!("Invalid JSON response: {e}"))
-                                    })?;
-                                    json_to_js(parsed, ctx)
-                                },
-                                JsonBody(res.text),
-                            ),
+                            NativeFunction::from_fn_ptr(|this, _, ctx| {
+                                let raw = this
+                                    .as_object()
+                                    .ok_or_else(|| {
+                                        JsNativeError::typ()
+                                            .with_message("json() must be called on response object")
+                                    })?
+                                    .get(js_string!("body"), ctx)?
+                                    .to_string(ctx)?
+                                    .to_std_string_escaped();
+                                let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                                    JsNativeError::syntax()
+                                        .with_message(format!("Invalid JSON response: {e}"))
+                                })?;
+                                json_to_js(parsed, ctx)
+                            }),
                             js_string!("json"),
                             0,
                         )

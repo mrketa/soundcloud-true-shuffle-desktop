@@ -1035,6 +1035,14 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
         audioElements.delete(el);
       }
     }
+    if (audioElements.size > 16) {
+      for (const el of audioElements) {
+        if (audioElements.size <= 16) break;
+        if (el !== activeAudio && el.paused && !el.isConnected) {
+          audioElements.delete(el);
+        }
+      }
+    }
   }
 
   function pickBestAudio() {
@@ -1513,6 +1521,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       manualPause = true;
       clearWatchdog();
       clearRamp();
+      clearStateTimer();
       for (const a of audioElements) {
         try { a.pause(); } catch (_) {}
       }
@@ -1562,7 +1571,8 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       for (const a of audioElements) {
         try { a.pause(); } catch (_) {}
       }
-      pruneDetachedAudio();
+      activeAudio = null;
+      audioElements.clear();
     }
   };
 
@@ -2088,6 +2098,41 @@ fn run_drm_player(args: Args) -> Result<()> {
     let mut active_is_cue = false;
     let suspend_wanted = Arc::new(AtomicBool::new(false));
     let idle_suspend_seq = Arc::new(AtomicU64::new(0));
+    let idle_timer_state = Arc::new((std::sync::Mutex::new(None::<(u64, std::time::Instant)>), std::sync::Condvar::new()));
+    {
+        let timer_state_t = Arc::clone(&idle_timer_state);
+        let wanted_t = Arc::clone(&suspend_wanted);
+        let seq_t = Arc::clone(&idle_suspend_seq);
+        let proxy_t = proxy_suspend.clone();
+        std::thread::spawn(move || {
+            let (lock, cv) = &*timer_state_t;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let Some((seq, deadline)) = *guard else {
+                    guard = match cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    *guard = None;
+                    drop(guard);
+                    if wanted_t.load(Ordering::Acquire) && seq_t.load(Ordering::Acquire) == seq {
+                        let _ = proxy_t.send_event(DrmUserEvent::IdleSuspend(seq));
+                    }
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let wait_for = deadline.saturating_duration_since(now);
+                    guard = cv
+                        .wait_timeout(guard, wait_for)
+                        .map(|(g, _)| g)
+                        .unwrap_or_else(|e| e.into_inner().0);
+                }
+            }
+        });
+    }
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -2283,17 +2328,11 @@ fn run_drm_player(args: Args) -> Result<()> {
                         let _ = wv.load_url("about:blank");
                         suspend_wanted.store(true, Ordering::Release);
                         let seq = idle_suspend_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                        let wanted_t = Arc::clone(&suspend_wanted);
-                        let seq_t = Arc::clone(&idle_suspend_seq);
-                        let proxy_t = proxy_suspend.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_secs(4));
-                            if wanted_t.load(Ordering::Acquire)
-                                && seq_t.load(Ordering::Acquire) == seq
-                            {
-                                let _ = proxy_t.send_event(DrmUserEvent::IdleSuspend(seq));
-                            }
-                        });
+                        let (lock, cv) = &*idle_timer_state;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = Some((seq, std::time::Instant::now() + Duration::from_secs(4)));
+                            cv.notify_one();
+                        }
                     }
                     DrmCmd::RefreshCookies => {
                         seed_session_cookies(wv);
