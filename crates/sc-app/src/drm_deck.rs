@@ -129,7 +129,6 @@ pub enum DrmCmd<'a> {
         muted: bool,
     },
     Stop,
-    #[allow(dead_code)] // Wired from app.rs in Task 4.
     RefreshCookies,
     Quit,
 }
@@ -421,16 +420,6 @@ impl DrmDeck {
         Ok(())
     }
 
-    pub fn load_track(
-        &mut self,
-        url: &str,
-        playback_gen: u64,
-        volume: f32,
-        muted: bool,
-    ) -> Result<(), String> {
-        self.load_track_with_duration(url, playback_gen, volume, muted, None)
-    }
-
     pub fn load_track_with_duration(
         &mut self,
         url: &str,
@@ -468,10 +457,6 @@ impl DrmDeck {
         })
     }
 
-    pub fn cue_track(&mut self, url: &str, playback_gen: u64) -> Result<(), String> {
-        self.cue_track_with_duration(url, playback_gen, None)
-    }
-
     pub fn cue_track_with_duration(
         &mut self,
         url: &str,
@@ -495,7 +480,6 @@ impl DrmDeck {
         })
     }
 
-    #[allow(dead_code)] // Wired from app.rs in Task 4.
     pub fn refresh_cookies(&mut self) -> Result<(), String> {
         if !self.is_running() {
             return Ok(());
