@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,6 +9,7 @@ use crate::{Database, StorageError};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub const MAX_ARTWORK_DISK_ENTRIES: usize = 5_000;
+const LAST_ACCESS_REFRESH_SECS: u64 = 3_600;
 
 pub struct ArtworkCache {
     dir: PathBuf,
@@ -30,6 +32,37 @@ impl ArtworkCache {
 
     pub fn dir(&self) -> &PathBuf {
         &self.dir
+    }
+
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes;
+    }
+
+    pub fn prune_orphans(&self, db: &Database) -> Result<usize, StorageError> {
+        let mut stmt = db.conn().prepare("SELECT file_name FROM artwork_cache")?;
+        let tracked: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let mut pruned = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str());
+                let is_orphan_tmp = ext == Some("tmp");
+                let is_orphan_img = ext == Some("img")
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !tracked.contains(n));
+                if (is_orphan_tmp || is_orphan_img) && std::fs::remove_file(&path).is_ok() {
+                    pruned += 1;
+                }
+            }
+        }
+        Ok(pruned)
     }
 
     pub fn hash_url(url: &str) -> String {
@@ -94,15 +127,15 @@ impl ArtworkCache {
         now_unix: u64,
     ) -> Result<Option<Vec<u8>>, StorageError> {
         let hash = Self::hash_url(url);
-        let file_name: Option<String> = db
+        let row: Option<(String, i64)> = db
             .conn()
             .query_row(
-                "SELECT file_name FROM artwork_cache WHERE url_hash = ?1",
+                "SELECT file_name, last_accessed_at FROM artwork_cache WHERE url_hash = ?1",
                 params![hash],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(name) = file_name else {
+        let Some((name, last_accessed_at)) = row else {
             return Ok(None);
         };
         let path = self.dir.join(name);
@@ -112,10 +145,12 @@ impl ArtworkCache {
             return Ok(None);
         }
         let bytes = std::fs::read(&path)?;
-        db.conn().execute(
-            "UPDATE artwork_cache SET last_accessed_at = ?1 WHERE url_hash = ?2",
-            params![now_unix as i64, hash],
-        )?;
+        if now_unix.saturating_sub(last_accessed_at.max(0) as u64) > LAST_ACCESS_REFRESH_SECS {
+            db.conn().execute(
+                "UPDATE artwork_cache SET last_accessed_at = ?1 WHERE url_hash = ?2",
+                params![now_unix as i64, hash],
+            )?;
+        }
         Ok(Some(bytes))
     }
 
@@ -146,7 +181,7 @@ impl ArtworkCache {
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+                if matches!(path.extension().and_then(|e| e.to_str()), Some("tmp" | "img")) {
                     let _ = std::fs::remove_file(path);
                 }
             }
@@ -161,6 +196,7 @@ impl ArtworkCache {
             return Ok(());
         }
 
+        let mut skip_offset: usize = 0;
         loop {
             if total <= self.max_bytes && count <= MAX_ARTWORK_DISK_ENTRIES {
                 break;
@@ -169,10 +205,10 @@ impl ArtworkCache {
                 "SELECT url_hash, file_name, size_bytes
                  FROM artwork_cache WHERE url_hash != ?1
                  ORDER BY last_accessed_at ASC, url_hash ASC
-                 LIMIT 64",
+                 LIMIT 64 OFFSET ?2",
             )?;
             let batch: Vec<(String, String, u64)> = stmt
-                .query_map(params![keep_hash], |r| {
+                .query_map(params![keep_hash, skip_offset as i64], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -186,8 +222,9 @@ impl ArtworkCache {
                 break;
             }
 
-            let mut deleted_any = false;
-            let tx = db.conn().unchecked_transaction()?;
+            let batch_len = batch.len();
+            // Perform filesystem removals outside the SQLite write transaction.
+            let mut removed_rows: Vec<(String, u64)> = Vec::new();
             for (hash, file_name, size) in batch {
                 if total <= self.max_bytes && count <= MAX_ARTWORK_DISK_ENTRIES {
                     break;
@@ -198,17 +235,24 @@ impl ArtworkCache {
                     Err(_) => false,
                 };
                 if removed {
+                    removed_rows.push((hash, size));
+                    total = total.saturating_sub(size);
+                    count = count.saturating_sub(1);
+                } else {
+                    skip_offset = skip_offset.saturating_add(1);
+                }
+            }
+
+            if !removed_rows.is_empty() {
+                let tx = db.conn().unchecked_transaction()?;
+                for (hash, _size) in removed_rows {
                     tx.execute(
                         "DELETE FROM artwork_cache WHERE url_hash = ?1",
                         params![hash],
                     )?;
-                    total = total.saturating_sub(size);
-                    count = count.saturating_sub(1);
-                    deleted_any = true;
                 }
-            }
-            tx.commit()?;
-            if !deleted_any {
+                tx.commit()?;
+            } else if batch_len < 64 {
                 break;
             }
         }
@@ -231,30 +275,53 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let cache = ArtworkCache::new(temp_dir.clone(), 25).unwrap();
 
-        let p1 = cache.put(&db, "https://i1.sndcdn.com/1.jpg", &[1u8; 10], 10).unwrap();
-        let p2 = cache.put(&db, "https://i1.sndcdn.com/2.jpg", &[2u8; 10], 20).unwrap();
-        // Touch entry 1 so entry 2 becomes least recently used.
-        assert_eq!(cache.get(&db, "https://i1.sndcdn.com/1.jpg", 30).unwrap().as_deref(), Some(&[1u8; 10][..]));
+        let p1 = cache.put(&db, "https://i1.sndcdn.com/1.jpg", &[1u8; 10], 10_000).unwrap();
+        let p2 = cache.put(&db, "https://i1.sndcdn.com/2.jpg", &[2u8; 10], 10_010).unwrap();
+        // Touch entry 1 when not stale -> last_accessed_at stays 10_000.
+        assert_eq!(cache.get(&db, "https://i1.sndcdn.com/1.jpg", 10_500).unwrap().as_deref(), Some(&[1u8; 10][..]));
+        let ts_before: i64 = db.conn().query_row(
+            "SELECT last_accessed_at FROM artwork_cache WHERE url_hash = ?1",
+            params![ArtworkCache::hash_url("https://i1.sndcdn.com/1.jpg")],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(ts_before, 10_000);
+        // Touch entry 1 once stale (> 3600s old) so entry 2 becomes least recently used.
+        assert_eq!(cache.get(&db, "https://i1.sndcdn.com/1.jpg", 14_000).unwrap().as_deref(), Some(&[1u8; 10][..]));
         // Inserting entry 3 (10 bytes -> total 30 > 25) must evict entry 2!
-        let p3 = cache.put(&db, "https://i1.sndcdn.com/3.jpg", &[3u8; 10], 40).unwrap();
+        let p3 = cache.put(&db, "https://i1.sndcdn.com/3.jpg", &[3u8; 10], 14_010).unwrap();
 
         assert!(p1.exists());
         assert!(!p2.exists());
         assert!(p3.exists());
         assert_eq!(cache.entry_count(&db).unwrap(), 2);
         assert_eq!(cache.total_bytes(&db).unwrap(), 20);
-        assert!(cache.get(&db, "https://i1.sndcdn.com/2.jpg", 50).unwrap().is_none());
+        assert!(cache.get(&db, "https://i1.sndcdn.com/2.jpg", 14_020).unwrap().is_none());
 
         // Oversize entries are rejected cleanly before writing or evicting existing items.
-        assert!(cache.put(&db, "https://i1.sndcdn.com/huge.jpg", &[9u8; 40], 60).is_err());
+        assert!(cache.put(&db, "https://i1.sndcdn.com/huge.jpg", &[9u8; 40], 14_030).is_err());
         assert_eq!(cache.entry_count(&db).unwrap(), 2);
 
         let orphan_tmp = temp_dir.join("orphan.123.0.tmp");
+        let orphan_img = temp_dir.join("deadbeef.img");
         std::fs::write(&orphan_tmp, b"tmp").unwrap();
+        std::fs::write(&orphan_img, b"img").unwrap();
+        assert_eq!(cache.prune_orphans(&db).unwrap(), 2);
+        assert!(!orphan_tmp.exists());
+        assert!(!orphan_img.exists());
+        assert!(p1.exists());
+        assert!(p3.exists());
 
+        let orphan_img2 = temp_dir.join("untracked.img");
+        std::fs::write(&orphan_img2, b"img2").unwrap();
         cache.clear(&db).unwrap();
         assert_eq!(cache.entry_count(&db).unwrap(), 0);
-        assert!(!orphan_tmp.exists());
+        assert!(!orphan_img2.exists());
+
+        // set_max_bytes allows dynamic cache budget updates.
+        let mut cache = cache;
+        cache.set_max_bytes(50);
+        assert!(cache.put(&db, "https://i1.sndcdn.com/big.jpg", &[7u8; 40], 15_000).is_ok());
+        assert_eq!(cache.total_bytes(&db).unwrap(), 40);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

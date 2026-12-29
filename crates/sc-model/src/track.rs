@@ -42,21 +42,21 @@ pub enum StreamPreference {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TranscodingFormat {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub protocol: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub mime_type: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Transcoding {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub preset: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub quality: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub snipped: bool,
     #[serde(default)]
     pub format: Option<TranscodingFormat>,
@@ -64,17 +64,17 @@ pub struct Transcoding {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackMedia {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub transcodings: Vec<Transcoding>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackUser {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub permalink_url: String,
     #[serde(default)]
     pub avatar_url: Option<String>,
@@ -82,12 +82,13 @@ pub struct TrackUser {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub duration: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub permalink_url: String,
     #[serde(default)]
     pub artwork_url: Option<String>,
@@ -117,9 +118,9 @@ pub struct Track {
     pub release_date: Option<String>,
     #[serde(default)]
     pub display_date: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub policy: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub track_authorization: String,
     #[serde(default)]
     pub user: Option<TrackUser>,
@@ -247,7 +248,7 @@ impl Track {
         }
         if let Some(media) = &self.media {
             for tr in &media.transcodings {
-                if tr.url.trim().is_empty() {
+                if !is_valid_http_url(&tr.url) {
                     continue;
                 }
                 let proto = tr.format.as_ref().map(|f| f.protocol.as_str()).unwrap_or("");
@@ -976,5 +977,70 @@ mod tests {
         let p10 = parse_clean_track_metadata("米津玄師 - Lemon [4K] (Lyrics)", "Reissue");
         assert_eq!(p10.clean_artist, "米津玄師");
         assert_eq!(p10.clean_title, "Lemon");
+    }
+
+    #[test]
+    fn track_deserializes_explicit_null_fields_and_validates_transcoding_urls() {
+        let json = r#"{
+            "id": null,
+            "title": null,
+            "duration": null,
+            "permalink_url": null,
+            "policy": null,
+            "track_authorization": null,
+            "user": { "id": null, "username": null, "permalink_url": null, "avatar_url": null },
+            "media": {
+                "transcodings": [
+                    {
+                        "url": null,
+                        "preset": null,
+                        "quality": null,
+                        "snipped": null,
+                        "format": { "protocol": null, "mime_type": null }
+                    }
+                ]
+            }
+        }"#;
+        let t: Track = serde_json::from_str(json).unwrap();
+        assert_eq!(t.id, 0);
+        assert_eq!(t.title, "");
+        assert_eq!(t.duration, 0);
+        assert_eq!(t.policy, "");
+        assert_eq!(t.user.as_ref().unwrap().username, "");
+        assert_eq!(t.media.as_ref().unwrap().transcodings.len(), 1);
+        assert!(!t.transcoding_summary().has_native_playable);
+
+        let null_transcodings: TrackMedia =
+            serde_json::from_str(r#"{"transcodings": null}"#).unwrap();
+        assert!(null_transcodings.transcodings.is_empty());
+
+        let non_http_tr = Track {
+            id: 5,
+            media: Some(TrackMedia {
+                transcodings: vec![
+                    Transcoding {
+                        url: "javascript:alert(1)".to_string(),
+                        format: Some(TranscodingFormat {
+                            protocol: "hls".to_string(),
+                            mime_type: "audio/mp4".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    Transcoding {
+                        url: "ftp://example.com/a.mp3".to_string(),
+                        format: Some(TranscodingFormat {
+                            protocol: "progressive".to_string(),
+                            mime_type: "audio/mpeg".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let s = non_http_tr.transcoding_summary();
+        assert!(!s.has_native_playable);
+        assert_eq!(s.hls_plain, 0);
+        assert_eq!(s.progressive, 0);
     }
 }

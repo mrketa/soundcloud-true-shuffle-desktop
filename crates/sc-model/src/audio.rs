@@ -26,7 +26,106 @@ impl Default for CrossfadeCurve {
     }
 }
 
+pub(crate) fn deserialize_crossfade_curve_or_default<'de, D>(
+    deserializer: D,
+) -> Result<CrossfadeCurve, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct CustomBezierFields {
+        linked: bool,
+        out_p1: (f32, f32),
+        out_p2: (f32, f32),
+        in_p1: (f32, f32),
+        in_p2: (f32, f32),
+    }
+
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = CrossfadeCurve;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a crossfade curve variant or fallback value")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<CrossfadeCurve, E> {
+            Ok(match v {
+                "Smooth" => CrossfadeCurve::Smooth,
+                "Clean" => CrossfadeCurve::Clean,
+                "Dj" => CrossfadeCurve::Dj,
+                _ => CrossfadeCurve::default(),
+            })
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<CrossfadeCurve, A::Error> {
+            let mut result = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "CustomBezier" && result.is_none() {
+                    let fields = map.next_value::<CustomBezierFields>().unwrap_or_default();
+                    result = Some(CrossfadeCurve::CustomBezier {
+                        linked: fields.linked,
+                        out_p1: fields.out_p1,
+                        out_p2: fields.out_p2,
+                        in_p1: fields.in_p1,
+                        in_p2: fields.in_p2,
+                    });
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(result.unwrap_or_default())
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<CrossfadeCurve, E> {
+            Ok(CrossfadeCurve::default())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<CrossfadeCurve, E> {
+            Ok(CrossfadeCurve::default())
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> Result<CrossfadeCurve, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<CrossfadeCurve, E> {
+            Ok(CrossfadeCurve::default())
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<CrossfadeCurve, E> {
+            Ok(CrossfadeCurve::default())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<CrossfadeCurve, E> {
+            Ok(CrossfadeCurve::default())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<CrossfadeCurve, E> {
+            Ok(CrossfadeCurve::default())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<CrossfadeCurve, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(CrossfadeCurve::default())
+        }
+    }
+
+    deserializer.deserialize_any(Visitor)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EqSettings {
     pub enabled: bool,
     pub bands_db: [f32; 5],
@@ -46,6 +145,7 @@ impl Default for EqSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrossfadePreset {
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_crossfade_curve_or_default")]
     pub curve: CrossfadeCurve,
 }
 

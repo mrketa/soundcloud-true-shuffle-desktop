@@ -63,21 +63,17 @@ pub fn take_platform_events() -> Option<UnboundedReceiver<PlatformEvent>> {
 }
 
 fn main() -> iced::Result {
-    diagnostics::init(&sc_storage::default_data_dir());
-    diagnostics::install_panic_hook();
-
     let instance_guard = match sc_platform::acquire_single_instance() {
         SingleInstanceOutcome::Primary(guard) => guard,
         SingleInstanceOutcome::AlreadyRunning => {
-            diagnostics::info(
-                "startup",
-                "another instance is already running; signaled existing window and exiting",
-            );
-            diagnostics::flush();
             // Existing instance was signaled via WakeEvent / Unix socket to restore/focus its window.
+            // Do not initialize or rotate diagnostics logs from a secondary launching process.
             return Ok(());
         }
     };
+
+    diagnostics::init(&sc_storage::default_data_dir());
+    diagnostics::install_panic_hook();
 
     diagnostics::info(
         "startup",

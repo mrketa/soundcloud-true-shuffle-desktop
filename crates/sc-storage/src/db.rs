@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS saved_mixes (
 );
 "#;
 
+const LATEST_SCHEMA_VERSION: u32 = 4;
 const MAX_SAVED_MIXES: i64 = 32;
 
 pub const MAX_CACHED_TRACK_ROWS: i64 = 20_000;
@@ -98,7 +99,7 @@ impl Database {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_size_limit = 8388608; PRAGMA wal_autocheckpoint = 1000; PRAGMA cache_size = -4000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 8388608; PRAGMA wal_autocheckpoint = 1000; PRAGMA cache_size = -4000;",
         )?;
         let mut db = Self { conn };
         db.migrate()?;
@@ -131,31 +132,32 @@ impl Database {
     }
 
     fn migrate(&mut self) -> Result<(), StorageError> {
-        let current = self.user_version()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current > LATEST_SCHEMA_VERSION {
+            return Err(StorageError::UnsupportedSchemaVersion {
+                found: current,
+                supported: LATEST_SCHEMA_VERSION,
+            });
+        }
         if current < 1 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V1)?;
-            tx.pragma_update(None, "user_version", 1u32)?;
-            tx.commit()?;
         }
         if current < 2 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V2)?;
-            tx.pragma_update(None, "user_version", 2u32)?;
-            tx.commit()?;
         }
         if current < 3 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V3)?;
-            tx.pragma_update(None, "user_version", 3u32)?;
-            tx.commit()?;
         }
         if current < 4 {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V4)?;
-            tx.pragma_update(None, "user_version", 4u32)?;
-            tx.commit()?;
         }
+        if current < LATEST_SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -553,23 +555,23 @@ impl Database {
             )));
         }
         let json = serde_json::to_string(sources)?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO saved_mixes (name, sources_json, created_at) VALUES (?1, ?2, ?3)",
             params![clean_name, json, now_unix as i64],
         )?;
-        let id = self.conn.last_insert_rowid();
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM saved_mixes", [], |r| r.get(0))?;
+        let id = tx.last_insert_rowid();
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM saved_mixes", [], |r| r.get(0))?;
         if count > MAX_SAVED_MIXES {
             let excess = count - MAX_SAVED_MIXES;
-            self.conn.execute(
+            tx.execute(
                 "DELETE FROM saved_mixes WHERE id IN (
-                    SELECT id FROM saved_mixes ORDER BY created_at ASC, id ASC LIMIT ?1
+                    SELECT id FROM saved_mixes WHERE id != ?2 ORDER BY created_at ASC, id ASC LIMIT ?1
                  )",
-                params![excess],
+                params![excess, id],
             )?;
         }
+        tx.commit()?;
         Ok(SavedMix {
             id,
             name: clean_name,
@@ -786,5 +788,36 @@ mod tests {
         assert_eq!(mixes.last().unwrap().name, "Mix 4");
         assert!(db.delete_saved_mix(last_id).unwrap());
         assert_eq!(db.load_saved_mixes().unwrap().len(), 31);
+    }
+
+    #[test]
+    fn rejects_future_schema_version_and_prevents_save_mix_self_eviction() {
+        use sc_model::SavedMixSourceKind;
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)
+            .unwrap();
+        let mut future_db = Database { conn };
+        let err = future_db.migrate().unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::UnsupportedSchemaVersion { found: 5, supported: 4 }
+        ));
+
+        let db = Database::open_in_memory().unwrap();
+        let src = vec![SavedMixSource {
+            kind: SavedMixSourceKind::Likes,
+            playlist_id: None,
+            label: "Likes".to_string(),
+        }];
+        for i in 0..32u64 {
+            db.save_mix(&format!("Existing {i}"), &src, 10_000 + i)
+                .unwrap();
+        }
+        // Backward clock skew: timestamp older than all 32 existing mixes must not self-evict.
+        let skewed = db.save_mix("Skewed Clock Mix", &src, 1).unwrap();
+        let mixes = db.load_saved_mixes().unwrap();
+        assert_eq!(mixes.len(), 32);
+        assert!(mixes.iter().any(|m| m.id == skewed.id && m.name == "Skewed Clock Mix"));
     }
 }

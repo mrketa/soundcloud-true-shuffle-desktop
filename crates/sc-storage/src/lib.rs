@@ -18,6 +18,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Database schema version {found} is newer than supported version {supported}")]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
 }
 
 pub fn resolve_data_dir(exe_dir: Option<&Path>, local_data_dir: PathBuf) -> PathBuf {
@@ -57,6 +59,7 @@ impl AppStorage {
         let artwork_dir = base_dir.join("cache").join("artwork");
         let db = Database::open(&db_path)?;
         let artwork = ArtworkCache::new(artwork_dir, artwork_max_bytes)?;
+        let _ = artwork.prune_orphans(&db)?;
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
             db,

@@ -65,6 +65,8 @@ pub struct TrueShuffleQueue {
     next_round_order: Option<Vec<u64>>,
     current_removed: bool,
     current_removed_is_play_next: bool,
+    current_removed_at_tail: bool,
+    revision: u64,
     blocked_tracks: HashSet<u64>,
     blocked_artists: HashSet<u64>,
 }
@@ -90,9 +92,23 @@ impl TrueShuffleQueue {
             next_round_order: None,
             current_removed: false,
             current_removed_is_play_next: false,
+            current_removed_at_tail: false,
+            revision: 0,
             blocked_tracks: HashSet::new(),
             blocked_artists: HashSet::new(),
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_current_removed(&self) -> bool {
+        self.current_removed
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_blocked(&self, track: &Track) -> bool {
@@ -104,6 +120,7 @@ impl TrueShuffleQueue {
     }
 
     pub fn set_blocklist(&mut self, tracks: HashSet<u64>, artists: HashSet<u64>) -> usize {
+        let blocklist_changed = self.blocked_tracks != tracks || self.blocked_artists != artists;
         self.blocked_tracks = tracks;
         self.blocked_artists = artists;
         let to_remove: HashSet<u64> = self
@@ -113,6 +130,9 @@ impl TrueShuffleQueue {
             .map(|(&id, _)| id)
             .collect();
         if to_remove.is_empty() {
+            if blocklist_changed {
+                self.bump_revision();
+            }
             return 0;
         }
         for id in &to_remove {
@@ -121,6 +141,7 @@ impl TrueShuffleQueue {
         }
         self.prune_removed_ids(&to_remove);
         self.shrink_oversized_collections();
+        self.bump_revision();
         to_remove.len()
     }
 
@@ -144,6 +165,7 @@ impl TrueShuffleQueue {
         if self.shuffle_enabled != enabled {
             self.shuffle_enabled = enabled;
             self.invalidate_and_prepare_next_round();
+            self.bump_revision();
         }
     }
 
@@ -153,6 +175,7 @@ impl TrueShuffleQueue {
         }
         if let Some(slot) = self.tracks.get_mut(&track.id) {
             *slot = track;
+            self.bump_revision();
         }
     }
 
@@ -267,8 +290,10 @@ impl TrueShuffleQueue {
         self.current_index = if self.order.is_empty() { None } else { Some(0) };
         self.current_removed = false;
         self.current_removed_is_play_next = false;
+        self.current_removed_at_tail = false;
         self.shrink_oversized_collections();
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
     }
 
     pub fn merge_source(
@@ -286,6 +311,7 @@ impl TrueShuffleQueue {
 
         let mut existing_ids: HashSet<u64> = self.order.iter().copied().collect();
         let mut new_ids = Vec::new();
+        let mut updated_any = false;
         for track in incoming {
             if track.id == 0 || self.is_blocked(&track) {
                 continue;
@@ -297,6 +323,7 @@ impl TrueShuffleQueue {
                 .is_some_and(|existing| !existing.is_stub() && track.is_stub());
             if !keep_existing {
                 self.tracks.insert(id, track);
+                updated_any = true;
             }
             let set = self.source_membership.entry(id).or_default();
             set.insert(source_id.clone());
@@ -319,9 +346,13 @@ impl TrueShuffleQueue {
             if self.current_index.is_none() && !self.order.is_empty() {
                 self.current_index = Some(0);
                 self.current_removed = false;
+                self.current_removed_at_tail = false;
             }
             self.prune_played_ephemeral_and_enforce_cap();
             self.invalidate_and_prepare_next_round();
+        }
+        if added > 0 || updated_any {
+            self.bump_revision();
         }
         added
     }
@@ -332,6 +363,7 @@ impl TrueShuffleQueue {
     pub fn append_tracks(&mut self, tracks: Vec<Track>) -> usize {
         let mut existing_ids: HashSet<u64> = self.order.iter().copied().collect();
         let mut added = 0usize;
+        let mut updated_any = false;
 
         for track in tracks {
             if track.id == 0 || self.is_blocked(&track) {
@@ -348,16 +380,21 @@ impl TrueShuffleQueue {
                 added += 1;
             } else if self.tracks.get(&id).is_some_and(Track::is_stub) && !track.is_stub() {
                 self.tracks.insert(id, track);
+                updated_any = true;
             }
         }
 
         if self.current_index.is_none() && !self.order.is_empty() {
             self.current_index = Some(0);
             self.current_removed = false;
+            self.current_removed_at_tail = false;
         }
         if added > 0 {
             self.prune_played_ephemeral_and_enforce_cap();
             self.invalidate_and_prepare_next_round();
+        }
+        if added > 0 || updated_any {
+            self.bump_revision();
         }
         added
     }
@@ -381,6 +418,7 @@ impl TrueShuffleQueue {
         }
         self.prune_removed_ids(&to_remove);
         self.shrink_oversized_collections();
+        self.bump_revision();
         removed_count
     }
 
@@ -390,7 +428,7 @@ impl TrueShuffleQueue {
         let mut newly_added = Vec::new();
 
         for track in latest {
-            if track.id == 0 || !latest_ids.insert(track.id) || self.is_blocked(&track) {
+            if track.id == 0 || self.is_blocked(&track) || !latest_ids.insert(track.id) {
                 continue;
             }
             let id = track.id;
@@ -424,6 +462,7 @@ impl TrueShuffleQueue {
             if self.current_index.is_none() && !self.order.is_empty() {
                 self.current_index = Some(0);
                 self.current_removed = false;
+                self.current_removed_at_tail = false;
             }
         }
 
@@ -445,6 +484,9 @@ impl TrueShuffleQueue {
             self.prune_removed_ids(&to_remove);
         } else if had_added {
             self.invalidate_and_prepare_next_round();
+        }
+        if diff.added > 0 || diff.removed > 0 || diff.updated > 0 {
+            self.bump_revision();
         }
         diff
     }
@@ -476,6 +518,7 @@ impl TrueShuffleQueue {
             self.play_next_count = 0;
             self.current_removed = false;
             self.current_removed_is_play_next = false;
+            self.current_removed_at_tail = false;
             None
         } else if let Some(cid) = prev_cur_id
             && let Some(new_pos) = self.order.iter().position(|&id| id == cid)
@@ -485,10 +528,12 @@ impl TrueShuffleQueue {
             let shifted_idx = prev_cur_idx.saturating_sub(removed_before_cur);
             if shifted_idx >= self.order.len() {
                 // Removed the active last track (and any items after it): keep pointer at the
-                // new tail without setting current_removed so the next advance wraps cleanly.
+                // new tail without setting current_removed so the next advance wraps cleanly
+                // without pushing the unplayed predecessor into history.
                 self.play_next_count = 0;
                 self.current_removed = false;
                 self.current_removed_is_play_next = false;
+                self.current_removed_at_tail = cur_removed;
                 Some(self.order.len() - 1)
             } else {
                 if cur_removed {
@@ -498,6 +543,7 @@ impl TrueShuffleQueue {
                     }
                     self.current_removed = true;
                     self.current_removed_is_play_next = landed_on_pn;
+                    self.current_removed_at_tail = false;
                 }
                 Some(shifted_idx)
             }
@@ -536,6 +582,7 @@ impl TrueShuffleQueue {
             self.order.shuffle(&mut rng);
         }
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
     }
 
     fn is_playable(&self, track_id: u64, drm_policy: DrmPolicy) -> bool {
@@ -622,7 +669,7 @@ impl TrueShuffleQueue {
             return None;
         }
         let cur_idx = self.current_index;
-        let prev_id = if self.current_removed {
+        let prev_id = if self.current_removed || self.current_removed_at_tail {
             None
         } else {
             cur_idx.and_then(|i| self.order.get(i).copied())
@@ -656,8 +703,10 @@ impl TrueShuffleQueue {
                 self.current_index = Some(idx);
                 self.current_removed = false;
                 self.current_removed_is_play_next = false;
+                self.current_removed_at_tail = false;
                 self.prune_played_ephemeral_and_enforce_cap();
                 self.ensure_next_round_prepared();
+                self.bump_revision();
                 return self.tracks.get(&cand_id);
             }
         }
@@ -692,7 +741,9 @@ impl TrueShuffleQueue {
             self.current_index = Some(first_any_idx);
             self.current_removed = false;
             self.current_removed_is_play_next = false;
+            self.current_removed_at_tail = false;
             self.ensure_next_round_prepared();
+            self.bump_revision();
             return self.tracks.get(&chosen_id);
         }
 
@@ -705,20 +756,25 @@ impl TrueShuffleQueue {
         self.current_index = Some(idx);
         self.current_removed = false;
         self.current_removed_is_play_next = false;
+        self.current_removed_at_tail = false;
         self.next_round_order = None;
+        self.bump_revision();
         self.tracks.get(&cand_id)
     }
 
     pub fn go_prev(&mut self) -> Option<&Track> {
         while let Some(prev_id) = self.history.pop() {
             if let Some(pos) = self.order.iter().position(|&id| id == prev_id)
-                && self.tracks.contains_key(&prev_id)
+                && let Some(track) = self.tracks.get(&prev_id)
+                && !self.is_blocked(track)
             {
                 self.current_index = Some(pos);
                 self.play_next_count = 0;
                 self.current_removed = false;
                 self.current_removed_is_play_next = false;
+                self.current_removed_at_tail = false;
                 self.invalidate_and_prepare_next_round();
+                self.bump_revision();
                 return self.tracks.get(&prev_id);
             }
         }
@@ -726,10 +782,13 @@ impl TrueShuffleQueue {
     }
 
     pub fn jump_to(&mut self, index: usize) -> Option<&Track> {
-        if index >= self.order.len() {
+        let id = *self.order.get(index)?;
+        let track = self.tracks.get(&id)?;
+        if self.is_blocked(track) {
             return None;
         }
         if !self.current_removed
+            && !self.current_removed_at_tail
             && let Some(cur_id) = self.current_index.and_then(|i| self.order.get(i).copied())
         {
             self.push_history(cur_id);
@@ -738,14 +797,15 @@ impl TrueShuffleQueue {
         self.play_next_count = 0;
         self.current_removed = false;
         self.current_removed_is_play_next = false;
+        self.current_removed_at_tail = false;
         self.invalidate_and_prepare_next_round();
-        let id = self.order[index];
+        self.bump_revision();
         self.tracks.get(&id)
     }
 
     /// Plays `track` immediately as current without disturbing existing FIFO Play-Next items.
     pub fn play_now(&mut self, track: Track) -> Option<&Track> {
-        if track.id == 0 {
+        if track.id == 0 || self.is_blocked(&track) {
             return None;
         }
         let id = track.id;
@@ -767,16 +827,20 @@ impl TrueShuffleQueue {
             self.current_index = Some(0);
             self.play_next_count = 0;
             self.current_removed = false;
+            self.current_removed_is_play_next = false;
+            self.current_removed_at_tail = false;
             self.invalidate_and_prepare_next_round();
+            self.bump_revision();
             return self.tracks.get(&id);
         }
 
         let cur = self.current_index.unwrap_or(0).min(self.order.len() - 1);
         if !self.current_removed && self.order[cur] == id {
             self.invalidate_and_prepare_next_round();
+            self.bump_revision();
             return self.tracks.get(&id);
         }
-        if !self.current_removed {
+        if !self.current_removed && !self.current_removed_at_tail {
             let prev_id = self.order[cur];
             self.push_history(prev_id);
         }
@@ -810,6 +874,7 @@ impl TrueShuffleQueue {
             }
             self.current_removed = false;
             self.current_removed_is_play_next = false;
+            self.current_removed_at_tail = false;
         } else {
             let pn_start = cur + 1;
             let pn_end = (pn_start + self.play_next_count).min(self.order.len());
@@ -828,6 +893,7 @@ impl TrueShuffleQueue {
             self.current_index = Some(target);
             self.current_removed = false;
             self.current_removed_is_play_next = false;
+            self.current_removed_at_tail = false;
         }
 
         if let Some(new_cur) = self.current_index {
@@ -837,18 +903,24 @@ impl TrueShuffleQueue {
         }
         self.prune_played_ephemeral_and_enforce_cap();
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
         self.tracks.get(&id)
     }
 
     /// Queue a track to play immediately next, preserving FIFO order among multiple Play-Next items.
     pub fn play_next(&mut self, track: Track) -> bool {
-        if track.id == 0 {
+        if track.id == 0 || self.is_blocked(&track) {
             return false;
         }
         let id = track.id;
         let cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
         if cur_id == Some(id) {
-            return self.current_removed;
+            if self.current_removed {
+                self.current_removed_is_play_next = true;
+                self.bump_revision();
+                return true;
+            }
+            return false;
         }
 
         let keep_existing = self
@@ -869,7 +941,43 @@ impl TrueShuffleQueue {
             self.current_index = Some(0);
             self.play_next_count = 0;
             self.current_removed = false;
+            self.current_removed_is_play_next = false;
+            self.current_removed_at_tail = false;
             self.invalidate_and_prepare_next_round();
+            self.bump_revision();
+            return true;
+        }
+
+        if self.current_removed && !self.current_removed_is_play_next {
+            let cur = self.current_index.unwrap_or(0).min(self.order.len() - 1);
+            if let Some(existing_pos) = self.order.iter().position(|&x| x == id) {
+                let pn_start = cur + 1;
+                let pn_end = (pn_start + self.play_next_count).min(self.order.len());
+                if existing_pos >= pn_start && existing_pos < pn_end {
+                    self.play_next_count = self.play_next_count.saturating_sub(1);
+                }
+                self.order.remove(existing_pos);
+                let target = if existing_pos < cur { cur - 1 } else { cur };
+                self.order.insert(target, id);
+                self.current_index = Some(target);
+            } else {
+                self.order.insert(cur, id);
+                self.current_index = Some(cur);
+            }
+            self.current_removed_is_play_next = true;
+            if let Some(new_cur) = self.current_index {
+                self.play_next_count = self
+                    .play_next_count
+                    .min(self.order.len().saturating_sub(new_cur + 1));
+            }
+            self.prune_played_ephemeral_and_enforce_cap();
+            if let Some(new_cur) = self.current_index {
+                self.play_next_count = self
+                    .play_next_count
+                    .min(self.order.len().saturating_sub(new_cur + 1));
+            }
+            self.invalidate_and_prepare_next_round();
+            self.bump_revision();
             return true;
         }
 
@@ -906,6 +1014,7 @@ impl TrueShuffleQueue {
                 .min(self.order.len().saturating_sub(cur + 1));
         }
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
         true
     }
 
@@ -924,11 +1033,13 @@ impl TrueShuffleQueue {
 
         let item = self.order.remove(from);
         self.order.insert(to, item);
-        if let Some(cid) = cur_id {
+        if !self.current_removed
+            && let Some(cid) = cur_id
+        {
             self.current_index = self.order.iter().position(|&id| id == cid);
         }
         if let (Some(old_cur), Some(new_cur)) = (prev_cur, self.current_index) {
-            if from == old_cur {
+            if !self.current_removed && from == old_cur {
                 self.play_next_count = 0;
             } else {
                 let new_pn_start = new_cur + 1;
@@ -951,6 +1062,7 @@ impl TrueShuffleQueue {
             }
         }
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
         true
     }
 
@@ -968,16 +1080,19 @@ impl TrueShuffleQueue {
                 self.play_next_count = 0;
                 self.current_removed = false;
                 self.current_removed_is_play_next = false;
+                self.current_removed_at_tail = false;
             } else if index < cur {
                 self.current_index = Some(cur - 1);
             } else if index == cur {
                 if cur >= self.order.len() {
                     // Removed the active last track: stay at the new tail with current_removed=false
-                    // so the next peek/advance wraps cleanly instead of replaying the predecessor.
+                    // so the next peek/advance wraps cleanly without pushing the unplayed predecessor
+                    // into history.
                     self.play_next_count = 0;
                     self.current_index = Some(self.order.len() - 1);
                     self.current_removed = false;
                     self.current_removed_is_play_next = false;
+                    self.current_removed_at_tail = true;
                 } else {
                     let landed_on_pn = self.play_next_count > 0;
                     if landed_on_pn {
@@ -986,6 +1101,7 @@ impl TrueShuffleQueue {
                     self.current_index = Some(cur);
                     self.current_removed = true;
                     self.current_removed_is_play_next = landed_on_pn;
+                    self.current_removed_at_tail = false;
                 }
             } else if index >= pn_start && index < pn_end {
                 self.play_next_count = self.play_next_count.saturating_sub(1);
@@ -999,6 +1115,7 @@ impl TrueShuffleQueue {
         self.source_membership.remove(&id);
         let removed = self.tracks.remove(&id);
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
         removed
     }
 
@@ -1013,8 +1130,10 @@ impl TrueShuffleQueue {
         self.round = 1;
         self.current_removed = false;
         self.current_removed_is_play_next = false;
+        self.current_removed_at_tail = false;
         self.next_round_order = None;
         self.shrink_oversized_collections();
+        self.bump_revision();
     }
 
     fn shrink_oversized_collections(&mut self) {
@@ -1160,6 +1279,7 @@ impl TrueShuffleQueue {
         self.play_next_count = 0;
         self.current_removed = false;
         self.current_removed_is_play_next = false;
+        self.current_removed_at_tail = false;
         self.current_index = if self.order.is_empty() {
             None
         } else if let Some(cid) = prev_cur_id
@@ -1170,6 +1290,7 @@ impl TrueShuffleQueue {
             Some(0)
         };
         self.invalidate_and_prepare_next_round();
+        self.bump_revision();
     }
 
     pub fn filtered_indices(&self, query: &str) -> Vec<usize> {
@@ -1944,5 +2065,151 @@ mod tests {
         assert_eq!(q.set_blocklist(HashSet::new(), HashSet::new()), 0);
         assert_eq!(q.merge_source(SourceId::Feed, "Feed", vec![t2, t3]), 2);
         assert_eq!(q.len(), 4);
+    }
+
+    #[test]
+    fn revision_increments_and_blocklist_enforced_in_play_now_play_next_jump_and_sync() {
+        let mut t1 = make_track(1, "Keep A", "Good");
+        t1.user.as_mut().unwrap().id = 10;
+        let mut blocked_artist_full = make_track(2, "Hydrated Blocked", "Bad");
+        blocked_artist_full.user.as_mut().unwrap().id = 99;
+        let blocked_stub = Track {
+            id: 2,
+            ..Default::default()
+        };
+        let mut blocked_track = make_track(3, "Blocked Track", "Good");
+        blocked_track.user.as_mut().unwrap().id = 10;
+
+        let mut q = TrueShuffleQueue::new(false);
+        assert_eq!(q.revision(), 0);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![t1.clone(), blocked_stub.clone()],
+            Some(1),
+        );
+        let r1 = q.revision();
+        assert!(r1 > 0);
+
+        assert_eq!(q.set_blocklist(HashSet::from([3]), HashSet::from([99])), 0);
+        let r2 = q.revision();
+        assert!(r2 > r1);
+
+        // play_now and play_next reject blocked tracks.
+        assert!(q.play_now(blocked_track.clone()).is_none());
+        assert!(q.play_now(blocked_artist_full.clone()).is_none());
+        assert!(!q.play_next(blocked_track));
+        assert!(!q.play_next(blocked_artist_full.clone()));
+
+        // sync_source hydrating stub to a blocked artist must prune it instead of keeping it.
+        let diff = q.sync_source(&SourceId::Likes, vec![t1, blocked_artist_full]);
+        assert_eq!(diff.removed, 1);
+        assert!(q.track_by_id(2).is_none());
+        assert_eq!(q.order(), &[1]);
+        assert!(q.revision() > r2);
+
+        // jump_to rejects a blocked track if somehow still present in tracks map.
+        q.tracks.insert(77, make_track(77, "Direct", "Bad"));
+        q.tracks.get_mut(&77).unwrap().user.as_mut().unwrap().id = 99;
+        q.order.push(77);
+        assert!(q.jump_to(1).is_none());
+        assert_eq!(q.current_index(), Some(0));
+    }
+
+    #[test]
+    fn current_removed_tail_history_and_play_next_and_move_slot() {
+        // Tail removal does not push unplayed predecessor into history.
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "A", "Artist"),
+                make_track(2, "B", "Artist"),
+                make_track(3, "C", "Artist"),
+            ],
+            Some(1),
+        );
+        assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 2);
+        assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 3);
+        assert_eq!(q.history(), &[1, 2]);
+        assert_eq!(q.remove_at(2).unwrap().id, 3);
+        assert!(!q.is_current_removed());
+        assert!(q.current_removed_at_tail);
+        assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 1);
+        // Track 2 was already in history once from earlier play; must NOT be pushed again.
+        assert_eq!(q.history(), &[1, 2]);
+
+        // Via prune_removed_ids with an unplayed predecessor (never played track 2).
+        let mut qp = TrueShuffleQueue::new(false);
+        qp.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "A", "Artist"),
+                make_track(2, "UnplayedPrev", "Artist"),
+                make_track(3, "Tail", "Artist"),
+            ],
+            Some(1),
+        );
+        assert_eq!(qp.jump_to(2).unwrap().id, 3);
+        assert_eq!(qp.history(), &[1]);
+        qp.sync_source(
+            &SourceId::Likes,
+            vec![make_track(1, "A", "Artist"), make_track(2, "UnplayedPrev", "Artist")],
+        );
+        assert!(!qp.is_current_removed());
+        assert!(qp.current_removed_at_tail);
+        assert_eq!(qp.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 1);
+        assert_eq!(qp.history(), &[1]);
+
+        // play_next when current_removed == true && !current_removed_is_play_next inserts at cur.
+        let mut qn = TrueShuffleQueue::new(false);
+        qn.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "A", "Artist"),
+                make_track(2, "Cur", "Artist"),
+                make_track(3, "Next", "Artist"),
+                make_track(4, "Tail", "Artist"),
+            ],
+            Some(1),
+        );
+        assert_eq!(qn.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 2);
+        assert_eq!(qn.remove_at(1).unwrap().id, 2);
+        assert!(qn.is_current_removed());
+        assert!(!qn.current_removed_is_play_next);
+        assert!(qn.play_next(make_track(99, "Urgent", "DJ")));
+        assert!(qn.current_removed_is_play_next);
+        assert_eq!(qn.order(), &[1, 99, 3, 4]);
+        assert!(qn.play_next(make_track(100, "Urgent2", "DJ")));
+        assert_eq!(qn.order(), &[1, 99, 100, 3, 4]);
+        assert_eq!(qn.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 99);
+        assert_eq!(qn.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 100);
+        assert_eq!(qn.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 3);
+
+        // move_slot does NOT drag current_index when current_removed == true.
+        let mut qm = TrueShuffleQueue::new(false);
+        qm.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "A", "Artist"),
+                make_track(2, "Cur", "Artist"),
+                make_track(3, "Slot1", "Artist"),
+                make_track(4, "Slot2", "Artist"),
+                make_track(5, "Slot3", "Artist"),
+            ],
+            Some(1),
+        );
+        assert_eq!(qm.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 2);
+        assert_eq!(qm.remove_at(1).unwrap().id, 2);
+        assert!(qm.is_current_removed());
+        assert_eq!(qm.current_index(), Some(1));
+        assert!(qm.move_slot(1, 3));
+        assert_eq!(qm.order(), &[1, 4, 5, 3]);
+        assert_eq!(qm.current_index(), Some(1));
+        assert_eq!(qm.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 4);
     }
 }

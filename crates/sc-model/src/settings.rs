@@ -247,11 +247,11 @@ fn sanitize_crossfade_curve(curve: &mut CrossfadeCurve) {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub theme: ThemeMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub language: AppLanguage,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub drm_policy: DrmPolicy,
     #[serde(default = "default_volume")]
     pub volume: f32,
@@ -259,7 +259,10 @@ pub struct AppSettings {
     pub crossfade_enabled: bool,
     #[serde(default = "default_crossfade_duration_secs")]
     pub crossfade_duration_secs: f32,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::audio::deserialize_crossfade_curve_or_default"
+    )]
     pub crossfade_curve: CrossfadeCurve,
     #[serde(default)]
     pub custom_crossfade_presets: Vec<CrossfadePreset>,
@@ -281,17 +284,17 @@ pub struct AppSettings {
     pub live_sync_enabled: bool,
     #[serde(default)]
     pub true_dj_enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub dj_archetype: DjArchetype,
     #[serde(default)]
     pub dj_voice_enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub dj_voice_model: DjVoiceModel,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub dj_voice_id: DjVoiceId,
     #[serde(default = "default_dj_voice_volume")]
     pub dj_voice_volume: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub dj_talk_frequency: DjTalkFrequency,
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
@@ -386,6 +389,11 @@ impl AppSettings {
         } else {
             default_reverb_room()
         };
+        self.preferred_output_device = self
+            .preferred_output_device
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 }
 
@@ -489,6 +497,7 @@ pub struct SavedMix {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QueueSnapshot {
     pub track_ids: Vec<u64>,
     pub current_index: usize,
@@ -752,9 +761,53 @@ mod tests {
         fx.playback_speed = 9.0;
         fx.reverb_mix = f32::INFINITY;
         fx.reverb_room = 0.01;
+        fx.preferred_output_device = Some("   \t ".to_string());
         fx.sanitize();
         assert!((fx.playback_speed - 1.75).abs() < 1e-6);
         assert!((fx.reverb_mix - 0.0).abs() < 1e-6);
         assert!((fx.reverb_room - 0.15).abs() < 1e-6);
+        assert_eq!(fx.preferred_output_device, None);
+
+        fx.preferred_output_device = Some("  Headphones  ".to_string());
+        fx.sanitize();
+        assert_eq!(fx.preferred_output_device.as_deref(), Some("Headphones"));
+    }
+
+    #[test]
+    fn resilient_enum_and_partial_eq_and_queue_snapshot_deserialization() {
+        let json = r#"{
+            "theme": "FutureUnknownTheme",
+            "language": "klingon",
+            "drm_policy": "QuantumDrm",
+            "crossfade_curve": "FutureCurve",
+            "dj_archetype": "HyperDrive",
+            "dj_voice_model": "UltraV9",
+            "dj_voice_id": "RobotX",
+            "dj_talk_frequency": "NonStop",
+            "volume": 0.8,
+            "eq": { "enabled": true }
+        }"#;
+        let decoded: AppSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(decoded.theme, ThemeMode::default());
+        assert_eq!(decoded.language, AppLanguage::Auto);
+        assert_eq!(decoded.drm_policy, DrmPolicy::default());
+        assert_eq!(decoded.crossfade_curve, CrossfadeCurve::default());
+        assert_eq!(decoded.dj_archetype, DjArchetype::default());
+        assert_eq!(decoded.dj_voice_model, DjVoiceModel::default());
+        assert_eq!(decoded.dj_voice_id, DjVoiceId::default());
+        assert_eq!(decoded.dj_talk_frequency, DjTalkFrequency::default());
+        assert!((decoded.volume - 0.8).abs() < 1e-6);
+        assert!(decoded.eq.enabled);
+        assert_eq!(decoded.eq.bands_db, [0.0; 5]);
+        assert_eq!(decoded.eq.preset_name, "Flat");
+
+        let unknown_curve_obj: AppSettings =
+            serde_json::from_str(r#"{"crossfade_curve": {"FutureCurveObj": {"x": 1}}}"#).unwrap();
+        assert_eq!(unknown_curve_obj.crossfade_curve, CrossfadeCurve::Smooth);
+
+        let partial_q: QueueSnapshot = serde_json::from_str(r#"{"shuffle_enabled": true}"#).unwrap();
+        assert!(partial_q.shuffle_enabled);
+        assert!(partial_q.track_ids.is_empty());
+        assert_eq!(partial_q.current_index, 0);
     }
 }

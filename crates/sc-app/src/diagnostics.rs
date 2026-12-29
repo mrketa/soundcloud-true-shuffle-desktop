@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOG_FILE_NAME: &str = "sc-desktop-player.log";
@@ -22,8 +22,10 @@ const SENSITIVE_KEYS: &[&str] = &[
     "oauth_refresh_token",
     "track_authorization",
     "x-datadome-clientid",
-    "sc_session_id",
     "script_api_token",
+    "datadome_cookie",
+    "refresh_cookies",
+    "sc_session_id",
     "refresh_token",
     "secret_token",
     "access_token",
@@ -31,8 +33,10 @@ const SENSITIVE_KEYS: &[&str] = &[
     "key-pair-id",
     "sc_session",
     "signature",
+    "client_id",
     "datadome",
     "policy",
+    "token",
 ];
 
 const SENSITIVE_HEADER_PREFIXES: &[&str] = &[
@@ -109,9 +113,11 @@ struct RollingLogFile {
     dir: PathBuf,
     writer: Option<BufWriter<File>>,
     bytes_written: u64,
+    rotate_backoff_until: Option<Instant>,
 }
 
 const MAX_DIAG_MSG_CHARS: usize = 4_096;
+const ROTATE_BACKOFF_DURATION: Duration = Duration::from_secs(5);
 
 fn clip_diag_msg(s: String) -> String {
     if s.chars().count() <= MAX_DIAG_MSG_CHARS {
@@ -120,13 +126,29 @@ fn clip_diag_msg(s: String) -> String {
     s.chars().take(MAX_DIAG_MSG_CHARS).collect()
 }
 
+fn open_truncated_log(path: &Path) -> Option<BufWriter<File>> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .ok()
+        .map(BufWriter::new)
+}
+
 impl RollingLogFile {
     fn open(dir: &Path) -> Option<Self> {
         fs::create_dir_all(dir).ok()?;
         let path = dir.join(LOG_FILE_NAME);
         let existing_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if existing_len >= MAX_LOG_FILE_BYTES {
-            rotate_log_files(dir);
+        if existing_len >= MAX_LOG_FILE_BYTES && !rotate_log_files(dir) {
+            let file = open_truncated_log(&path)?;
+            return Some(Self {
+                dir: dir.to_path_buf(),
+                writer: Some(file),
+                bytes_written: 0,
+                rotate_backoff_until: Some(Instant::now() + ROTATE_BACKOFF_DURATION),
+            });
         }
         let path_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let file = OpenOptions::new()
@@ -138,33 +160,78 @@ impl RollingLogFile {
             dir: dir.to_path_buf(),
             writer: Some(BufWriter::new(file)),
             bytes_written: path_len,
+            rotate_backoff_until: None,
         })
     }
 
     fn write_line(&mut self, line: &str, flush_now: bool) {
         let needed = line.len() as u64 + 1;
+        let path = self.dir.join(LOG_FILE_NAME);
         if self.bytes_written.saturating_add(needed) > MAX_LOG_FILE_BYTES {
+            if let Some(until) = self.rotate_backoff_until
+                && Instant::now() < until
+            {
+                return;
+            }
             if let Some(mut w) = self.writer.take() {
                 let _ = w.flush();
             }
-            rotate_log_files(&self.dir);
-            let path = self.dir.join(LOG_FILE_NAME);
-            self.bytes_written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            self.writer = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .ok()
-                .map(BufWriter::new);
+            if rotate_log_files(&self.dir) {
+                self.rotate_backoff_until = None;
+                self.bytes_written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                self.writer = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(BufWriter::new);
+            } else if let Some(w) = open_truncated_log(&path) {
+                // Rotation failed (e.g., locked backup or active handle); truncate safely so we
+                // never wipe existing backups or grow past MAX_LOG_FILE_BYTES unboundedly.
+                self.rotate_backoff_until = Some(Instant::now() + ROTATE_BACKOFF_DURATION);
+                self.bytes_written = 0;
+                self.writer = Some(w);
+            } else {
+                self.rotate_backoff_until = Some(Instant::now() + ROTATE_BACKOFF_DURATION);
+                self.writer = None;
+                return;
+            }
         } else if self.writer.is_none() {
-            let path = self.dir.join(LOG_FILE_NAME);
-            self.bytes_written = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            self.writer = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .ok()
-                .map(BufWriter::new);
+            if let Some(until) = self.rotate_backoff_until
+                && Instant::now() < until
+            {
+                return;
+            }
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if len.saturating_add(needed) > MAX_LOG_FILE_BYTES {
+                if !rotate_log_files(&self.dir) {
+                    if let Some(w) = open_truncated_log(&path) {
+                        self.bytes_written = 0;
+                        self.writer = Some(w);
+                        self.rotate_backoff_until = Some(Instant::now() + ROTATE_BACKOFF_DURATION);
+                    } else {
+                        self.rotate_backoff_until = Some(Instant::now() + ROTATE_BACKOFF_DURATION);
+                        return;
+                    }
+                } else {
+                    self.rotate_backoff_until = None;
+                    self.bytes_written = 0;
+                    self.writer = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .ok()
+                        .map(BufWriter::new);
+                }
+            } else {
+                self.bytes_written = len;
+                self.writer = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(BufWriter::new);
+            }
         }
         if let Some(w) = self.writer.as_mut() {
             if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
@@ -208,23 +275,39 @@ impl Default for DiagnosticsInner {
 }
 
 static STATE: OnceLock<Mutex<DiagnosticsInner>> = OnceLock::new();
+static LOGS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 static WARN_COUNT: AtomicU64 = AtomicU64::new(0);
 static ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+static STAMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> &'static Mutex<DiagnosticsInner> {
     STATE.get_or_init(|| Mutex::new(DiagnosticsInner::default()))
 }
 
+fn lock_state() -> MutexGuard<'static, DiagnosticsInner> {
+    state().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn try_lock_state() -> Option<MutexGuard<'static, DiagnosticsInner>> {
+    match state().try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 pub fn init(data_dir: &Path) {
     let dir = data_dir.join("logs");
     let _ = fs::create_dir_all(&dir);
+    let _ = LOGS_DIR.set(dir.clone());
     prune_prefixed_files(&dir, "bug-report-", ".txt", MAX_RETAINED_REPORTS);
     prune_prefixed_files(&dir, "crash-", ".log", MAX_RETAINED_CRASHES);
     let last_crash = newest_prefixed_file(&dir, "crash-", ".log");
     let rolling = RollingLogFile::open(&dir);
 
-    if let Ok(mut g) = state().lock() {
+    {
+        let mut g = lock_state();
         g.logs_dir = Some(dir);
         g.file = rolling;
         g.last_crash_path = last_crash.clone();
@@ -240,7 +323,7 @@ pub fn init(data_dir: &Path) {
 }
 
 pub fn logs_dir() -> Option<PathBuf> {
-    state().lock().ok().and_then(|g| g.logs_dir.clone())
+    LOGS_DIR.get().cloned()
 }
 
 pub fn warn_count() -> u64 {
@@ -255,33 +338,27 @@ pub fn recent_errors_since(after_seq: u64, limit: usize) -> Vec<ErrorEntry> {
     if limit == 0 {
         return Vec::new();
     }
-    state()
-        .lock()
-        .map(|g| {
-            g.error_ring
-                .iter()
-                .rev()
-                .filter(|e| e.seq > after_seq)
-                .take(limit)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    let g = lock_state();
+    g.error_ring
+        .iter()
+        .rev()
+        .filter(|e| e.seq > after_seq)
+        .take(limit)
+        .cloned()
+        .collect()
 }
 
 pub fn last_error_summary_since(after_seq: u64) -> Option<String> {
-    state().lock().ok().and_then(|g| {
-        g.error_ring
-            .back()
-            .filter(|e| e.seq > after_seq)
-            .map(|e| format!("[{}] {}", e.category, e.message))
-    })
+    let g = lock_state();
+    g.error_ring
+        .back()
+        .filter(|e| e.seq > after_seq)
+        .map(|e| format!("[{}] {}", e.category, e.message))
 }
 
 pub fn flush() {
-    if let Ok(mut g) = state().lock()
-        && let Some(f) = g.file.as_mut()
-    {
+    let mut g = lock_state();
+    if let Some(f) = g.file.as_mut() {
         f.flush();
     }
 }
@@ -291,17 +368,24 @@ pub fn record_breadcrumb(event: impl Into<String>) {
     if cleaned.is_empty() {
         return;
     }
-    if let Ok(mut g) = state().lock() {
-        let elapsed = format_elapsed(g.started_at.elapsed());
-        push_capped(
-            &mut g.breadcrumbs,
-            format!("[+{elapsed}] {cleaned}"),
-            MAX_BREADCRUMBS,
-        );
-    }
+    let mut g = lock_state();
+    let elapsed = format_elapsed(g.started_at.elapsed());
+    push_capped(
+        &mut g.breadcrumbs,
+        format!("[+{elapsed}] {cleaned}"),
+        MAX_BREADCRUMBS,
+    );
 }
 
-pub fn log(level: Level, category: &str, message: impl Into<String>) {
+fn push_log_entry(
+    g: &mut DiagnosticsInner,
+    level: Level,
+    category: &str,
+    msg: String,
+    now_utc: &str,
+    thread_name: &str,
+) {
+    // Assign monotonic error_seq inside the state lock so error_ring stays strictly ordered.
     let error_seq = match level {
         Level::Warn => {
             WARN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -310,38 +394,40 @@ pub fn log(level: Level, category: &str, message: impl Into<String>) {
         Level::Error | Level::Fatal => Some(ERROR_COUNT.fetch_add(1, Ordering::Relaxed) + 1),
         Level::Info => None,
     };
+    let flush_now = matches!(level, Level::Warn | Level::Error | Level::Fatal);
+    let elapsed = format_elapsed(g.started_at.elapsed());
+    if let Some(seq) = error_seq {
+        push_capped(
+            &mut g.error_ring,
+            ErrorEntry {
+                seq,
+                elapsed: elapsed.clone(),
+                category: category.to_string(),
+                message: msg.clone(),
+            },
+            MAX_ERROR_RING_ENTRIES,
+        );
+    }
+    let line = format!(
+        "{now_utc} [+{elapsed}] [{}] [{category}] [{thread_name}] {msg}",
+        level.as_str()
+    );
+    push_capped(&mut g.log_ring, line.clone(), MAX_LOG_RING_LINES);
+    if let Some(f) = g.file.as_mut() {
+        f.write_line(&line, flush_now);
+    }
+}
 
+pub fn log(level: Level, category: &str, message: impl Into<String>) {
     let now_utc = format_utc_iso_millis(SystemTime::now());
     let thread_name = std::thread::current()
         .name()
         .unwrap_or("unnamed")
         .to_string();
     let msg = clip_diag_msg(sanitize_single_line(&redact_secrets(&message.into())));
-    let flush_now = matches!(level, Level::Warn | Level::Error | Level::Fatal);
 
-    if let Ok(mut g) = state().lock() {
-        let elapsed = format_elapsed(g.started_at.elapsed());
-        if let Some(seq) = error_seq {
-            push_capped(
-                &mut g.error_ring,
-                ErrorEntry {
-                    seq,
-                    elapsed: elapsed.clone(),
-                    category: category.to_string(),
-                    message: msg.clone(),
-                },
-                MAX_ERROR_RING_ENTRIES,
-            );
-        }
-        let line = format!(
-            "{now_utc} [+{elapsed}] [{}] [{category}] [{thread_name}] {msg}",
-            level.as_str()
-        );
-        push_capped(&mut g.log_ring, line.clone(), MAX_LOG_RING_LINES);
-        if let Some(f) = g.file.as_mut() {
-            f.write_line(&line, flush_now);
-        }
-    }
+    let mut g = lock_state();
+    push_log_entry(&mut g, level, category, msg, &now_utc, &thread_name);
 }
 
 pub fn info(category: &str, message: impl Into<String>) {
@@ -356,6 +442,7 @@ pub fn error(category: &str, message: impl Into<String>) {
     log(Level::Error, category, message);
 }
 
+#[allow(dead_code)]
 pub fn fatal(category: &str, message: impl Into<String>) {
     log(Level::Fatal, category, message);
 }
@@ -397,7 +484,7 @@ pub fn install_panic_hook() {
                 std::env::consts::ARCH,
             ));
 
-            if let Some(dir) = logs_dir() {
+            let crash_path_opt = if let Some(dir) = logs_dir() {
                 let _ = fs::create_dir_all(&dir);
                 let crash_path = dir.join(format!("crash-{stamp}.log"));
                 if let Ok(mut f) = File::create(&crash_path) {
@@ -405,16 +492,24 @@ pub fn install_panic_hook() {
                     let _ = f.flush();
                 }
                 prune_prefixed_files(&dir, "crash-", ".log", MAX_RETAINED_CRASHES);
-                if let Ok(mut g) = state().lock() {
+                Some(crash_path)
+            } else {
+                None
+            };
+
+            // Use try_lock so panicking while STATE is locked on the same thread never deadlocks.
+            if let Some(mut g) = try_lock_state() {
+                if let Some(crash_path) = crash_path_opt {
                     g.last_crash_path = Some(crash_path);
                 }
+                let msg = clip_diag_msg(sanitize_single_line(&redact_secrets(&format!(
+                    "{payload} @ {location} (thread={thread_name})"
+                ))));
+                push_log_entry(&mut g, Level::Fatal, "panic", msg, &now_utc, &thread_name);
+                if let Some(f) = g.file.as_mut() {
+                    f.flush();
+                }
             }
-
-            fatal(
-                "panic",
-                format!("{payload} @ {location} (thread={thread_name})"),
-            );
-            flush();
             prev(panic_info);
         }));
     });
@@ -459,14 +554,19 @@ fn collect_report_context(
     max_logs: usize,
     truncate_crash: bool,
 ) -> (String, Vec<String>, Vec<String>, Option<String>, Option<String>) {
-    let (uptime, logs, breadcrumbs, crash_path, dir_opt) = if let Ok(g) = state().lock() {
+    let (uptime, logs, breadcrumbs, crash_path, dir_opt) = {
+        let g = lock_state();
         let up = format_elapsed(g.started_at.elapsed());
         let skip = g.log_ring.len().saturating_sub(max_logs);
         let logs: Vec<String> = g.log_ring.iter().skip(skip).cloned().collect();
         let bc: Vec<String> = g.breadcrumbs.iter().cloned().collect();
-        (up, logs, bc, g.last_crash_path.clone(), g.logs_dir.clone())
-    } else {
-        ("00:00.00".to_string(), Vec::new(), Vec::new(), None, None)
+        (
+            up,
+            logs,
+            bc,
+            g.last_crash_path.clone(),
+            LOGS_DIR.get().cloned().or_else(|| g.logs_dir.clone()),
+        )
     };
 
     let crash_excerpt = crash_path.and_then(|p| {
@@ -672,6 +772,7 @@ pub fn redact_secrets(input: &str) -> String {
     let s = redact_header_lines(input);
     let s = redact_auth_schemes(&s);
     let s = redact_sensitive_kv(&s);
+    let s = redact_sc_secret_paths(&s);
     let s = redact_jwts(&s);
     redact_home_paths(&s)
 }
@@ -685,19 +786,28 @@ fn redact_header_lines(input: &str) -> String {
         let cr = if line_no_nl.ends_with('\r') { "\r" } else { "" };
 
         let lower = cr_stripped.to_ascii_lowercase();
-        let mut matched_prefix = None;
+        let mut earliest_match: Option<(usize, usize)> = None;
         for prefix in SENSITIVE_HEADER_PREFIXES {
-            if let Some(pos) = lower.find(prefix) {
+            let mut search_from = 0usize;
+            while search_from < lower.len() {
+                let Some(rel) = lower[search_from..].find(prefix) else {
+                    break;
+                };
+                let pos = search_from + rel;
                 let valid_boundary = pos == 0
-                    || !cr_stripped.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                        && cr_stripped.as_bytes()[pos - 1] != b'-';
+                    || (!cr_stripped.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && cr_stripped.as_bytes()[pos - 1] != b'-');
                 if valid_boundary {
-                    matched_prefix = Some(pos + prefix.len());
+                    let colon_end = pos + prefix.len();
+                    if earliest_match.is_none_or(|(best_pos, _)| pos < best_pos) {
+                        earliest_match = Some((pos, colon_end));
+                    }
                     break;
                 }
+                search_from = pos + 1;
             }
         }
-        if let Some(colon_end) = matched_prefix {
+        if let Some((_, colon_end)) = earliest_match {
             out.push_str(&cr_stripped[..colon_end]);
             out.push_str(" [REDACTED]");
         } else {
@@ -710,32 +820,92 @@ fn redact_header_lines(input: &str) -> String {
 }
 
 fn redact_auth_schemes(input: &str) -> String {
-    let mut cur = input.to_string();
-    for scheme in ["Bearer ", "bearer ", "OAuth ", "oauth "] {
-        let mut out = String::with_capacity(cur.len());
-        let mut rest = cur.as_str();
-        while let Some(pos) = rest.find(scheme) {
-            let valid_start = pos == 0
-                || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
-            out.push_str(&rest[..pos]);
-            out.push_str(scheme);
-            let after = &rest[pos + scheme.len()..];
-            if valid_start {
-                let tok_end = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | ')' | ']'))
-                    .unwrap_or(after.len());
-                if tok_end > 0 {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let matched_len = if prev_ok {
+            if i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+                Some(6usize)
+            } else if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"oauth") {
+                Some(5usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(scheme_len) = matched_len {
+            let mut j = i + scheme_len;
+            let ws_start = j;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j > ws_start {
+                let tok_start = j;
+                let mut tok_end = j;
+                while tok_end < bytes.len() {
+                    let b = bytes[tok_end];
+                    if b.is_ascii_whitespace()
+                        || matches!(b, b'"' | b'\'' | b';' | b',' | b')' | b']' | b'}' | b'\\')
+                    {
+                        break;
+                    }
+                    tok_end += 1;
+                }
+                if tok_end > tok_start {
+                    out.push_str(&input[i..tok_start]);
                     out.push_str("[REDACTED]");
-                    rest = &after[tok_end..];
+                    i = tok_end;
                     continue;
                 }
             }
-            rest = after;
         }
-        out.push_str(rest);
-        cur = out;
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    cur
+    out
+}
+
+fn redact_sc_secret_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len()
+            && bytes[i] == b'/'
+            && (bytes[i + 1] == b's' || bytes[i + 1] == b'S')
+            && bytes[i + 2] == b'-'
+        {
+            let tok_start = i + 3;
+            let mut end = tok_start;
+            while end < bytes.len() && end - tok_start < 64 {
+                let b = bytes[end];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let tok_len = end - tok_start;
+            let boundary_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || bytes[end] == b'-');
+            if tok_len >= 3 && boundary_ok {
+                out.push_str(&input[i..tok_start]);
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_sensitive_kv(input: &str) -> String {
@@ -756,8 +926,12 @@ fn redact_sensitive_kv(input: &str) -> String {
                     && &lower_bytes[i..i + kb.len()] == kb
                 {
                     let mut j = i + kb.len();
-                    let quoted_key = j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'');
-                    if quoted_key {
+                    if j + 1 < bytes.len()
+                        && bytes[j] == b'\\'
+                        && (bytes[j + 1] == b'"' || bytes[j + 1] == b'\'')
+                    {
+                        j += 2;
+                    } else if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                         j += 1;
                     }
                     while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
@@ -778,13 +952,53 @@ fn redact_sensitive_kv(input: &str) -> String {
                 out.push(bytes[j] as char);
                 j += 1;
             }
-            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+            if j + 1 < bytes.len()
+                && bytes[j] == b'\\'
+                && (bytes[j + 1] == b'"' || bytes[j + 1] == b'\'')
+            {
+                let q = bytes[j + 1];
+                out.push('\\');
+                out.push(q as char);
+                j += 2;
+                let mut end = j;
+                while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+                    if bytes[end] == b'\\' {
+                        let mut bs_end = end;
+                        while bs_end < bytes.len() && bytes[bs_end] == b'\\' {
+                            bs_end += 1;
+                        }
+                        let bs_count = bs_end - end;
+                        if bs_end < bytes.len() && bytes[bs_end] == q {
+                            if bs_count == 1 {
+                                break;
+                            }
+                            end = bs_end + 1;
+                            continue;
+                        }
+                        end = bs_end;
+                    } else {
+                        end += 1;
+                    }
+                }
+                if end > j {
+                    out.push_str("[REDACTED]");
+                }
+                i = end;
+            } else if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
                 let q = bytes[j];
                 out.push(q as char);
                 j += 1;
                 let mut end = j;
-                while end < bytes.len() && bytes[end] != q && bytes[end] != b'\n' && bytes[end] != b'\r' {
-                    end += 1;
+                while end < bytes.len()
+                    && bytes[end] != q
+                    && bytes[end] != b'\n'
+                    && bytes[end] != b'\r'
+                {
+                    if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                        end += 2;
+                    } else {
+                        end += 1;
+                    }
                 }
                 if end > j {
                     out.push_str("[REDACTED]");
@@ -881,7 +1095,7 @@ fn redact_win_users(input: &str) -> String {
             let prefix_end = i + 9;
             let mut end = prefix_end;
             while end < bytes.len()
-                && !matches!(bytes[end], b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')
+                && !matches!(bytes[end], b'\\' | b'/' | b'\r' | b'\n' | b'"' | b'\'')
             {
                 end += 1;
             }
@@ -947,20 +1161,38 @@ fn push_capped<T>(deque: &mut VecDeque<T>, item: T, max: usize) {
     deque.push_back(item);
 }
 
-fn rotate_log_files(dir: &Path) {
+fn rotate_log_files(dir: &Path) -> bool {
+    let current = dir.join(LOG_FILE_NAME);
+    let rotating = dir.join(format!("{LOG_FILE_NAME}.rotating"));
+
+    // Move `current` out of the way BEFORE deleting or shifting backups so a locked active log
+    // never destroys `.1`..`.4`.
+    if current.exists() {
+        let _ = fs::remove_file(&rotating);
+        if fs::rename(&current, &rotating).is_err() {
+            return false;
+        }
+    }
+
     let oldest = dir.join(format!("{LOG_FILE_NAME}.{}", MAX_LOG_FILES - 1));
     let _ = fs::remove_file(&oldest);
     for idx in (1..MAX_LOG_FILES - 1).rev() {
         let src = dir.join(format!("{LOG_FILE_NAME}.{idx}"));
         let dst = dir.join(format!("{LOG_FILE_NAME}.{}", idx + 1));
-        if src.exists() {
-            let _ = fs::rename(&src, &dst);
+        if src.exists() && fs::rename(&src, &dst).is_err() {
+            if rotating.exists() && !current.exists() {
+                let _ = fs::rename(&rotating, &current);
+            }
+            return false;
         }
     }
-    let current = dir.join(LOG_FILE_NAME);
-    if current.exists() {
-        let _ = fs::rename(&current, dir.join(format!("{LOG_FILE_NAME}.1")));
+    if rotating.exists() && fs::rename(&rotating, dir.join(format!("{LOG_FILE_NAME}.1"))).is_err() {
+        if !current.exists() {
+            let _ = fs::rename(&rotating, &current);
+        }
+        return false;
     }
+    true
 }
 
 fn prune_prefixed_files(dir: &Path, prefix: &str, suffix: &str, keep: usize) {
@@ -1020,7 +1252,9 @@ fn format_utc_iso_millis(time: SystemTime) -> String {
 fn format_utc_compact_stamp(time: SystemTime) -> String {
     let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let (y, m, d, hh, mm, ss) = unix_secs_to_utc(dur.as_secs() as i64);
-    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+    let ms = dur.subsec_millis();
+    let seq = STAMP_SEQ.fetch_add(1, Ordering::Relaxed) % 10_000;
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}-{ms:03}-{seq:04}")
 }
 
 // Howard Hinnant's civil_from_days algorithm (zero external time crate).
@@ -1218,5 +1452,85 @@ mod tests {
         let latest = next_seq;
         assert!(recent_since(&inner, latest, 10).is_empty());
         assert!(last_summary_since(&inner, latest).is_none());
+    }
+
+    #[test]
+    fn redacts_private_paths_escaped_kv_tokens_double_space_bearer_second_cookie_and_spaced_win_user() {
+        let s1 = redact_secrets("https://soundcloud.com/artist/sets/mix/s-AbCd12_34?si=1");
+        assert!(!s1.contains("AbCd12_34"));
+        assert!(s1.contains("/s-[REDACTED]"));
+
+        let s2 = redact_secrets(r#"payload="{\"oauth_token\":\"esc_secret_1\",\"client_id\":\"cid_99\",\"datadome_cookie\":\"dd_2\",\"refresh_cookies\":\"rc_3\"}""#);
+        assert!(!s2.contains("esc_secret_1"));
+        assert!(!s2.contains("cid_99"));
+        assert!(!s2.contains("dd_2"));
+        assert!(!s2.contains("rc_3"));
+
+        let s3 = redact_secrets("https://api.example/x?token=tok_query_42&ok=1");
+        assert!(!s3.contains("tok_query_42"));
+        assert!(s3.contains("token=[REDACTED]"));
+
+        let s4 = redact_secrets("header bEaReR  double_space_tok\tand oAuTh\ttab_tok");
+        assert!(!s4.contains("double_space_tok"));
+        assert!(!s4.contains("tab_tok"));
+
+        let s5 = redact_secrets("my-cookie: benign; Cookie: session=real_secret");
+        assert!(!s5.contains("real_secret"));
+        assert!(s5.contains("Cookie: [REDACTED]"));
+
+        let s6 = redact_secrets(r"failed reading C:\Users\John Smith\AppData\Local\app.log");
+        assert!(!s6.contains("John"));
+        assert!(!s6.contains("Smith"));
+        assert!(s6.contains(r"C:\Users\<USER>\AppData"));
+
+        let s7 = redact_secrets(r#"{"oauth_token":"sec\"ret_val","x":1}"#);
+        assert!(!s7.contains("ret_val"));
+    }
+
+    #[test]
+    fn rotate_log_files_preserves_backups_on_locked_failure_and_orders_error_seq() {
+        let dir = std::env::temp_dir().join(format!(
+            "sc-diag-lock-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let b1 = dir.join(format!("{LOG_FILE_NAME}.1"));
+        let b4 = dir.join(format!("{LOG_FILE_NAME}.4"));
+        fs::write(&b1, b"backup1").unwrap();
+        fs::write(&b4, b"backup4").unwrap();
+
+        // Replacing the active log path with a non-empty directory forces rename failure cleanly
+        // on all OSes without touching backups `.1`..`.4`. (Use a subdir named `current`.)
+        let active = dir.join(LOG_FILE_NAME);
+        fs::create_dir_all(active.join("nested")).unwrap();
+        // On Windows/Unix renaming a directory onto a file/dir can behave differently; remove
+        // `rotating` check by keeping `.rotating` as a non-empty dir so rename ALWAYS fails.
+        let rotating = dir.join(format!("{LOG_FILE_NAME}.rotating"));
+        fs::create_dir_all(rotating.join("pin")).unwrap();
+        let rotated = rotate_log_files(&dir);
+        assert!(!rotated);
+        assert_eq!(fs::read(&b1).unwrap(), b"backup1");
+        assert_eq!(fs::read(&b4).unwrap(), b"backup4");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Verify error_seq assigned inside lock stays strictly ascending.
+        let mut inner = DiagnosticsInner::default();
+        let base_err = ERROR_COUNT.load(Ordering::Relaxed);
+        push_log_entry(&mut inner, Level::Error, "c1", "e1".into(), "t", "th");
+        push_log_entry(&mut inner, Level::Error, "c2", "e2".into(), "t", "th");
+        let seqs: Vec<u64> = inner.error_ring.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs.len(), 2);
+        assert!(seqs[0] > base_err);
+        assert!(seqs[1] > seqs[0]);
+
+        // Verify compact stamps include milliseconds + monotonic counter and differ back-to-back.
+        let now = SystemTime::now();
+        let a = format_utc_compact_stamp(now);
+        let b = format_utc_compact_stamp(now);
+        assert_ne!(a, b);
     }
 }

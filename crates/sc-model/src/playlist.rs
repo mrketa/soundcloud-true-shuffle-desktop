@@ -32,27 +32,27 @@ pub enum SourceKind {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Playlist {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_u64_or_string_null_default")]
     pub id: u64,
     #[serde(default)]
     pub urn: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub sharing: PlaylistSharing,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub permalink_url: String,
     #[serde(default)]
     pub artwork_url: Option<String>,
     #[serde(default)]
     pub secret_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub track_count: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub duration: u64,
     #[serde(default)]
     pub user: Option<TrackUser>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     pub tracks: Vec<Track>,
 }
 
@@ -239,5 +239,37 @@ mod tests {
             extract_system_playlist_urn("soundcloud:system-playlists:bad/slug?x=1"),
             None
         );
+    }
+
+    #[test]
+    fn playlist_deserializes_nulls_and_string_or_u64_id() {
+        let p_null: Playlist = serde_json::from_str(
+            r#"{
+                "id": null,
+                "title": null,
+                "sharing": null,
+                "permalink_url": null,
+                "track_count": null,
+                "duration": null,
+                "tracks": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(p_null.id, 0);
+        assert_eq!(p_null.title, "");
+        assert_eq!(p_null.sharing, PlaylistSharing::Public);
+        assert_eq!(p_null.track_count, 0);
+        assert_eq!(p_null.duration, 0);
+        assert!(p_null.tracks.is_empty());
+
+        let p_str: Playlist = serde_json::from_str(r#"{"id": "123456789"}"#).unwrap();
+        assert_eq!(p_str.id, 123_456_789);
+
+        let p_urn_id: Playlist =
+            serde_json::from_str(r#"{"id": "soundcloud:system-playlists:123"}"#).unwrap();
+        assert_eq!(p_urn_id.id, 0);
+
+        let p_num: Playlist = serde_json::from_str(r#"{"id": 42}"#).unwrap();
+        assert_eq!(p_num.id, 42);
     }
 }
