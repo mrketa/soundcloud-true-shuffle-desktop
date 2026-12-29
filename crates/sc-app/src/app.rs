@@ -25,10 +25,11 @@ use sc_model::{
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
 use sc_scripts::protocol::{
-    ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEvent, ScriptManagerUiSnapshot,
-    ScriptPlaylistInfo, ScriptStateSnapshot, ScriptStatsInfo, ScriptTrackInfo,
+    ActionLocation, ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEvent,
+    ScriptManagerUiSnapshot, ScriptPlaylistInfo, ScriptSettingKind, ScriptSettingValue,
+    ScriptStateSnapshot, ScriptStatsInfo, ScriptTrackInfo,
 };
-use sc_scripts::runtime::ScriptManagerHandle;
+use sc_scripts::runtime::{ScriptManagerHandle, install_example_scripts};
 use sc_scripts::server::{CompanionServerHandle, generate_api_token};
 use sc_shuffle::{DjAnnounceReason, DjScriptGenerator, SourceId, TrueShuffleQueue};
 use sc_storage::AppStorage;
@@ -398,6 +399,27 @@ pub enum Message {
     ClearArtworkCache,
     ToggleMiniPlayer,
     ShowMainFromMini,
+    ToggleScriptsEngine,
+    ToggleScriptEnabled(String),
+    ReloadScripts,
+    OpenScriptsFolder,
+    CopyAiScriptPrompt,
+    InstallExampleScripts,
+    ScriptSettingChanged {
+        script_id: String,
+        key: String,
+        value: ScriptSettingValue,
+    },
+    TriggerScriptAction {
+        script_id: String,
+        action_id: String,
+        track_id: Option<u64>,
+    },
+    ToggleCompanionApi,
+    RegenerateCompanionToken,
+    CopyCompanionToken,
+    CopyCompanionApiDocs,
+    CopyScriptLogs(String),
     ScriptPlayTrackResult(Result<Option<Track>, String>),
     ScriptPlayUrlResult(Result<ResolvedResource, String>),
     QuitApp,
@@ -704,12 +726,17 @@ pub struct App {
     companion_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<(String, ScriptCommand)>,
     companion_server: Option<CompanionServerHandle>,
     pending_script_cmds: VecDeque<(String, ScriptCommand)>,
-    #[allow(dead_code)]
     script_ui: ScriptManagerUiSnapshot,
-    #[allow(dead_code)]
     script_status_badge: Option<String>,
     last_script_track_id: Option<u64>,
     last_script_playing: bool,
+    last_script_volume: f32,
+    last_script_muted: bool,
+    last_script_queue_len: usize,
+    last_script_queue_index: Option<usize>,
+    last_script_eq: ScriptEqInfo,
+    last_script_crossfade: ScriptCrossfadeInfo,
+    last_script_auto_level: bool,
     last_script_progress_push: Instant,
     last_script_ui_refresh: Instant,
 }
@@ -798,6 +825,12 @@ impl App {
         let script_shared_state = Arc::new(std::sync::RwLock::new(ScriptStateSnapshot::default()));
         let (script_event_tx, _) = tokio::sync::broadcast::channel(128);
         let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let initial_script_eq = compute_script_eq_info(&settings);
+        let initial_script_crossfade = ScriptCrossfadeInfo {
+            enabled: settings.crossfade_enabled,
+            duration_secs: sanitize_f32(settings.crossfade_duration_secs),
+        };
+        let initial_script_auto_level = settings.auto_level_enabled;
 
         let app = Self {
             settings,
@@ -916,6 +949,13 @@ impl App {
             script_status_badge: None,
             last_script_track_id: None,
             last_script_playing: false,
+            last_script_volume: sanitize_f32(initial_vol).clamp(0.0, 1.0),
+            last_script_muted: false,
+            last_script_queue_len: 0,
+            last_script_queue_index: None,
+            last_script_eq: initial_script_eq,
+            last_script_crossfade: initial_script_crossfade,
+            last_script_auto_level: initial_script_auto_level,
             last_script_progress_push: Instant::now(),
             last_script_ui_refresh: Instant::now(),
         };
@@ -2898,8 +2938,14 @@ impl App {
             }
             Message::SelectTheme(mode) => {
                 self.settings.theme = mode;
+                theme::set_palette_override(None);
                 self.show_toast(format!("{}: {}", self.tr().lbl_theme, mode.display_name()));
                 self.persist_settings();
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.push_script_state_and_event(Some(ScriptEvent::ThemeChanged {
+                        theme: format!("{mode:?}"),
+                    }));
+                }
                 Task::none()
             }
             Message::SelectLanguage(lang) => {
@@ -3337,6 +3383,208 @@ impl App {
                 iced::clipboard::write(report)
             }
             Message::ShowMainFromMini => self.show_or_focus_main(),
+            Message::ToggleScriptsEngine => {
+                self.settings.scripts_enabled = !self.settings.scripts_enabled;
+                self.persist_settings();
+                self.script_manager
+                    .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
+                if !self.settings.scripts_enabled {
+                    theme::set_palette_override(None);
+                    self.script_status_badge = None;
+                    self.pending_script_cmds.clear();
+                } else {
+                    self.push_script_state_and_event(None);
+                    self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
+                }
+                self.script_ui = self.script_manager.ui_snapshot();
+                Task::none()
+            }
+            Message::ToggleScriptEnabled(script_id) => {
+                if let Some(info) = self
+                    .script_ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == script_id)
+                {
+                    let id = info.manifest.id.clone();
+                    let fp = info.manifest.permissions_fingerprint.clone();
+                    let approved_and_matching = self
+                        .settings
+                        .enabled_scripts
+                        .get(&id)
+                        .is_some_and(|saved| saved == &fp);
+                    if approved_and_matching {
+                        self.settings.enabled_scripts.remove(&id);
+                    } else {
+                        self.settings.enabled_scripts.insert(id.clone(), fp);
+                    }
+                    let now_enabled = !approved_and_matching;
+                    self.persist_settings();
+                    self.script_manager
+                        .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
+                    self.script_ui = self.script_manager.ui_snapshot();
+                    if self.settings.scripts_enabled {
+                        if let Some(item) = self
+                            .script_ui
+                            .scripts
+                            .iter_mut()
+                            .find(|s| s.manifest.id == id)
+                        {
+                            item.enabled = now_enabled;
+                            item.needs_reapproval = false;
+                        }
+                        self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
+                    }
+                }
+                Task::none()
+            }
+            Message::ReloadScripts => {
+                self.script_manager
+                    .force_reload(self.settings.scripts_enabled, &self.settings.enabled_scripts);
+                self.script_ui = self.script_manager.ui_snapshot();
+                self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
+                self.status_line = "Scripts reloaded".to_string();
+                self.show_toast("Scripts reloaded");
+                Task::none()
+            }
+            Message::OpenScriptsFolder => {
+                let dir = self.script_manager.scripts_dir().to_path_buf();
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("create_dir_all for scripts folder failed: {err}"),
+                    );
+                }
+                if let Err(err) = sc_platform::open_local_dir(&dir) {
+                    crate::diagnostics::warn("platform", format!("open_local_dir failed: {err}"));
+                    self.status_line = format!("Could not open scripts folder: {err}");
+                }
+                Task::none()
+            }
+            Message::CopyAiScriptPrompt => {
+                let msg = self.tr().toast_ai_prompt_copied.to_string();
+                self.show_toast(msg.clone());
+                self.status_line = msg;
+                iced::clipboard::write(sc_scripts::spec::AI_VIBECODE_PROMPT.to_string())
+            }
+            Message::InstallExampleScripts => {
+                match install_example_scripts(self.script_manager.scripts_dir()) {
+                    Ok(count) => {
+                        self.script_manager.force_reload(
+                            self.settings.scripts_enabled,
+                            &self.settings.enabled_scripts,
+                        );
+                        self.script_ui = self.script_manager.ui_snapshot();
+                        self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
+                        let msg = format!("{} (+{count})", self.tr().toast_examples_installed);
+                        self.show_toast(msg.clone());
+                        self.status_line = msg;
+                    }
+                    Err(err) => {
+                        crate::diagnostics::warn(
+                            "scripts",
+                            format!("install_example_scripts failed: {err}"),
+                        );
+                        self.status_line = format!("Could not install examples: {err}");
+                        self.show_toast(format!("Install failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::ScriptSettingChanged {
+                script_id,
+                key,
+                value,
+            } => {
+                let optimistic = if matches!(value, ScriptSettingValue::Trigger) {
+                    None
+                } else {
+                    Some(value.clone())
+                };
+                self.script_manager
+                    .update_setting(script_id.clone(), key.clone(), value);
+                if let Some(val) = optimistic {
+                    if let Some(info) = self
+                        .script_ui
+                        .scripts
+                        .iter_mut()
+                        .find(|s| s.manifest.id == script_id)
+                        && let Some(setting) = info.settings.iter_mut().find(|st| st.key == key)
+                    {
+                        setting.value = val;
+                    }
+                    self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
+                } else {
+                    self.script_ui = self.script_manager.ui_snapshot();
+                }
+                Task::none()
+            }
+            Message::TriggerScriptAction {
+                script_id,
+                action_id,
+                track_id,
+            } => {
+                self.context_menu = None;
+                self.script_manager
+                    .trigger_action(script_id, action_id, track_id);
+                Task::none()
+            }
+            Message::ToggleCompanionApi => {
+                self.settings.script_api_server_enabled = !self.settings.script_api_server_enabled;
+                if self.settings.script_api_server_enabled {
+                    self.start_companion_server();
+                } else {
+                    self.stop_companion_server();
+                }
+                self.persist_settings();
+                Task::none()
+            }
+            Message::RegenerateCompanionToken => {
+                self.settings.script_api_token = generate_api_token();
+                self.persist_settings();
+                if self.settings.script_api_server_enabled {
+                    self.start_companion_server();
+                }
+                self.status_line = "Companion API token rotated".to_string();
+                self.show_toast("Companion API token rotated");
+                Task::none()
+            }
+            Message::CopyCompanionToken => {
+                if self.settings.script_api_token.trim().is_empty() {
+                    return Task::none();
+                }
+                let msg = self.tr().toast_token_copied.to_string();
+                self.show_toast(msg.clone());
+                self.status_line = msg;
+                iced::clipboard::write(self.settings.script_api_token.clone())
+            }
+            Message::CopyCompanionApiDocs => {
+                let msg = "API docs copied".to_string();
+                self.show_toast(msg.clone());
+                self.status_line = msg;
+                iced::clipboard::write(sc_scripts::spec::COMPANION_API_DOC.to_string())
+            }
+            Message::CopyScriptLogs(script_id) => {
+                let mut lines = Vec::new();
+                if let Some(info) = self
+                    .script_ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == script_id)
+                {
+                    if let Some(err) = &info.error {
+                        lines.push(format!("ERROR: {err}"));
+                    }
+                    lines.extend(info.logs.iter().cloned());
+                }
+                if lines.is_empty() {
+                    return Task::none();
+                }
+                let redacted = crate::diagnostics::redact_secrets(&lines.join("\n"));
+                self.show_toast("Script logs copied");
+                self.status_line = "Script logs copied".to_string();
+                iced::clipboard::write(redacted)
+            }
             Message::ScriptPlayTrackResult(res) => match res {
                 Ok(Some(track)) => self.update(Message::StatTrackResolved {
                     track,
@@ -3779,6 +4027,19 @@ impl App {
 
         let cur_track_id = self.current_track.as_ref().map(|t| t.id);
         let cur_playing = self.is_playing();
+        let cur_volume = sanitize_f32(self.settings.volume).clamp(0.0, 1.0);
+        let cur_muted = self.muted;
+        let cur_queue_len = self.queue.order().len();
+        let cur_queue_index = bound_snapshot_index(
+            self.queue.current_index(),
+            cur_queue_len.min(MAX_SCRIPT_SNAPSHOT_QUEUE),
+        );
+        let cur_eq = compute_script_eq_info(&self.settings);
+        let cur_crossfade = ScriptCrossfadeInfo {
+            enabled: self.settings.crossfade_enabled,
+            duration_secs: sanitize_f32(self.settings.crossfade_duration_secs),
+        };
+        let cur_auto_level = self.settings.auto_level_enabled;
         let mut events = Vec::new();
 
         if cur_track_id != self.last_script_track_id {
@@ -3791,6 +4052,38 @@ impl App {
             self.last_script_playing = cur_playing;
             events.push(ScriptEvent::PlaybackStateChanged {
                 playing: cur_playing,
+            });
+        }
+        if (cur_volume - self.last_script_volume).abs() > 1e-4 || cur_muted != self.last_script_muted
+        {
+            self.last_script_volume = cur_volume;
+            self.last_script_muted = cur_muted;
+            events.push(ScriptEvent::VolumeChanged {
+                volume: cur_volume,
+                muted: cur_muted,
+            });
+        }
+        if cur_queue_len != self.last_script_queue_len
+            || cur_queue_index != self.last_script_queue_index
+        {
+            self.last_script_queue_len = cur_queue_len;
+            self.last_script_queue_index = cur_queue_index;
+            events.push(ScriptEvent::QueueChanged {
+                len: cur_queue_len,
+                current_index: cur_queue_index,
+            });
+        }
+        if cur_eq != self.last_script_eq
+            || cur_crossfade != self.last_script_crossfade
+            || cur_auto_level != self.last_script_auto_level
+        {
+            self.last_script_eq = cur_eq.clone();
+            self.last_script_crossfade = cur_crossfade.clone();
+            self.last_script_auto_level = cur_auto_level;
+            events.push(ScriptEvent::AudioSettingsChanged {
+                eq: cur_eq,
+                crossfade: cur_crossfade,
+                auto_level_enabled: cur_auto_level,
             });
         }
 
@@ -3821,17 +4114,7 @@ impl App {
     }
 
     fn build_script_state_snapshot(&self) -> ScriptStateSnapshot {
-        let active_preset = builtin_eq_presets()
-            .into_iter()
-            .chain(self.settings.custom_eq_presets.iter().cloned())
-            .find(|p| {
-                p.name.eq_ignore_ascii_case(&self.settings.eq.preset_name)
-                    || p.bands_db
-                        .iter()
-                        .zip(self.settings.eq.bands_db.iter())
-                        .all(|(a, b)| (sanitize_f32(*a) - sanitize_f32(*b)).abs() < 1e-3)
-            })
-            .map(|p| p.name);
+        let eq = compute_script_eq_info(&self.settings);
 
         let sleep_timer_minutes_left = match self.sleep_timer_choice {
             SleepTimerChoice::Off | SleepTimerChoice::EndOfTrack => None,
@@ -3902,11 +4185,7 @@ impl App {
                 total_played_ms: self.stats_summary.total_played_ms,
                 unique_tracks: self.stats_summary.unique_tracks,
             },
-            eq: ScriptEqInfo {
-                enabled: self.settings.eq.enabled,
-                bands_db: self.settings.eq.bands_db.map(sanitize_f32),
-                active_preset,
-            },
+            eq,
             crossfade: ScriptCrossfadeInfo {
                 enabled: self.settings.crossfade_enabled,
                 duration_secs: sanitize_f32(self.settings.crossfade_duration_secs),
@@ -5955,7 +6234,7 @@ impl App {
             p: theme::ThemePalette,
             item_h: f32,
             icon: Element<'a, Message>,
-            label: &'static str,
+            label: impl Into<String>,
             msg: Option<Message>,
             danger: bool,
         ) -> Element<'a, Message> {
@@ -5972,7 +6251,7 @@ impl App {
                     container(icon)
                         .width(Length::Fixed(16.0))
                         .align_x(Alignment::Center),
-                    text(label)
+                    text(label.into())
                         .size(12)
                         .font(FONT_MEDIUM)
                         .color(text_col)
@@ -6051,6 +6330,31 @@ impl App {
                     false,
                 ));
                 items_count += 3;
+                let script_actions: Vec<_> = self
+                    .script_ui
+                    .actions
+                    .iter()
+                    .filter(|a| a.location == ActionLocation::TrackContextMenu)
+                    .take(8)
+                    .collect();
+                if !script_actions.is_empty() {
+                    menu_col = push_divider(menu_col, &mut divs_count);
+                    for action in script_actions {
+                        menu_col = menu_col.push(make_item(
+                            p,
+                            item_h,
+                            text("›").size(12).color(p.text_muted).into(),
+                            truncate_chars(&action.label, 24),
+                            Some(Message::TriggerScriptAction {
+                                script_id: action.script_id.clone(),
+                                action_id: action.action_id.clone(),
+                                track_id: Some(track.id),
+                            }),
+                            false,
+                        ));
+                        items_count += 1;
+                    }
+                }
             }
             ContextMenuTarget::QueueItem {
                 index,
@@ -6115,6 +6419,31 @@ impl App {
                     true,
                 ));
                 items_count += 1;
+                let script_actions: Vec<_> = self
+                    .script_ui
+                    .actions
+                    .iter()
+                    .filter(|a| a.location == ActionLocation::TrackContextMenu)
+                    .take(8)
+                    .collect();
+                if !script_actions.is_empty() {
+                    menu_col = push_divider(menu_col, &mut divs_count);
+                    for action in script_actions {
+                        menu_col = menu_col.push(make_item(
+                            p,
+                            item_h,
+                            text("›").size(12).color(p.text_muted).into(),
+                            truncate_chars(&action.label, 24),
+                            Some(Message::TriggerScriptAction {
+                                script_id: action.script_id.clone(),
+                                action_id: action.action_id.clone(),
+                                track_id: Some(track.id),
+                            }),
+                            false,
+                        ));
+                        items_count += 1;
+                    }
+                }
             }
             ContextMenuTarget::HistoryTrack(track) => {
                 let url = safe_track_url(track);
@@ -6154,6 +6483,31 @@ impl App {
                     false,
                 ));
                 items_count += 2;
+                let script_actions: Vec<_> = self
+                    .script_ui
+                    .actions
+                    .iter()
+                    .filter(|a| a.location == ActionLocation::TrackContextMenu)
+                    .take(8)
+                    .collect();
+                if !script_actions.is_empty() {
+                    menu_col = push_divider(menu_col, &mut divs_count);
+                    for action in script_actions {
+                        menu_col = menu_col.push(make_item(
+                            p,
+                            item_h,
+                            text("›").size(12).color(p.text_muted).into(),
+                            truncate_chars(&action.label, 24),
+                            Some(Message::TriggerScriptAction {
+                                script_id: action.script_id.clone(),
+                                action_id: action.action_id.clone(),
+                                track_id: Some(track.id),
+                            }),
+                            false,
+                        ));
+                        items_count += 1;
+                    }
+                }
             }
             ContextMenuTarget::Playlist { id, title, url } => {
                 let win_title = format!("SoundCloud — {title}");
@@ -7593,12 +7947,386 @@ impl App {
         .width(Length::Fill)
         .style(theme::settings_group);
 
+        // Scripts & Companion API groups
+        let mut scripts_col = column![
+            switch_row(
+                t.lbl_scripts_engine,
+                t.desc_scripts_engine,
+                self.settings.scripts_enabled,
+                Message::ToggleScriptsEngine,
+            ),
+            row_divider(),
+            container(
+                row![
+                    button(text(t.btn_copy_ai_prompt).size(11).font(FONT_MEDIUM))
+                        .on_press(Message::CopyAiScriptPrompt)
+                        .style(theme::btn_subtle)
+                        .padding([6, 11]),
+                    button(text(t.btn_open_scripts).size(11).font(FONT_MEDIUM))
+                        .on_press(Message::OpenScriptsFolder)
+                        .style(theme::btn_subtle)
+                        .padding([6, 11]),
+                    button(text(t.btn_reload_scripts).size(11).font(FONT_MEDIUM))
+                        .on_press(Message::ReloadScripts)
+                        .style(theme::btn_subtle)
+                        .padding([6, 11]),
+                    button(text(t.btn_install_examples).size(11).font(FONT_MEDIUM))
+                        .on_press(Message::InstallExampleScripts)
+                        .style(move |th, s| theme::btn_ghost(th, false, s))
+                        .padding([6, 10]),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(6.0),
+            )
+            .padding([12, 18])
+            .width(Length::Fill),
+        ]
+        .spacing(0);
+
+        if self.script_ui.scripts.is_empty() {
+            scripts_col = scripts_col.push(row_divider()).push(
+                container(text(t.lbl_no_scripts_found).size(11).color(p.text_muted))
+                    .padding([12, 18])
+                    .width(Length::Fill),
+            );
+        } else {
+            for info in &self.script_ui.scripts {
+                let mut perm_parts: Vec<&'static str> = info
+                    .manifest
+                    .permissions
+                    .iter()
+                    .map(|perm| perm.display_label())
+                    .collect();
+                let perm_summary = if perm_parts.is_empty() && info.manifest.connect_domains.is_empty()
+                {
+                    format!("{}: —", t.lbl_script_permissions)
+                } else {
+                    let mut s = if perm_parts.is_empty() {
+                        format!("{}: —", t.lbl_script_permissions)
+                    } else {
+                        let joined = perm_parts.drain(..).collect::<Vec<_>>().join(", ");
+                        format!("{}: {joined}", t.lbl_script_permissions)
+                    };
+                    if !info.manifest.connect_domains.is_empty() {
+                        s.push_str(&format!(" · {}", info.manifest.connect_domains.join(", ")));
+                    }
+                    s
+                };
+
+                let mut meta_col = column![
+                    text(format!("{} v{}", info.manifest.name, info.manifest.version))
+                        .size(13)
+                        .font(FONT_MEDIUM)
+                        .color(p.text_primary),
+                ]
+                .spacing(3)
+                .width(Length::Fill);
+                if !info.manifest.description.is_empty() {
+                    meta_col = meta_col.push(
+                        text(&info.manifest.description)
+                            .size(11)
+                            .color(p.text_muted),
+                    );
+                }
+                meta_col = meta_col.push(text(perm_summary).size(10).color(p.text_muted));
+                if info.needs_reapproval {
+                    meta_col = meta_col.push(
+                        text(t.lbl_script_perm_changed)
+                            .size(11)
+                            .font(FONT_MEDIUM)
+                            .color(p.warning),
+                    );
+                }
+
+                let toggle_id = info.manifest.id.clone();
+                let script_on = info.enabled && !info.needs_reapproval;
+                scripts_col = scripts_col.push(row_divider()).push(
+                    container(
+                        row![
+                            meta_col,
+                            toggler(script_on)
+                                .on_toggle(move |_| Message::ToggleScriptEnabled(toggle_id.clone()))
+                                .size(20.0)
+                                .style(theme::toggler_style),
+                        ]
+                        .spacing(16)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([12, 18])
+                    .width(Length::Fill),
+                );
+
+                if script_on && !info.settings.is_empty() {
+                    let mut settings_col = column![].spacing(8);
+                    for setting in &info.settings {
+                        let sid = setting.script_id.clone();
+                        let skey = setting.key.clone();
+                        let setting_row: Element<'_, Message> = match &setting.kind {
+                            ScriptSettingKind::Toggle => {
+                                let cur = matches!(setting.value, ScriptSettingValue::Bool(true));
+                                row![
+                                    text(&setting.label)
+                                        .size(12)
+                                        .color(p.text_muted)
+                                        .width(Length::Fill),
+                                    toggler(cur)
+                                        .on_toggle(move |v| Message::ScriptSettingChanged {
+                                            script_id: sid.clone(),
+                                            key: skey.clone(),
+                                            value: ScriptSettingValue::Bool(v),
+                                        })
+                                        .size(18.0)
+                                        .style(theme::toggler_style),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center)
+                                .into()
+                            }
+                            ScriptSettingKind::Slider { min, max, step } => {
+                                let lo = if min.is_finite() { *min } else { 0.0 };
+                                let hi = if max.is_finite() && *max > lo {
+                                    *max
+                                } else {
+                                    lo + 1.0
+                                };
+                                let st = if step.is_finite() && *step > 0.0 {
+                                    *step
+                                } else {
+                                    0.1
+                                };
+                                let cur = match setting.value {
+                                    ScriptSettingValue::Number(n) if n.is_finite() => {
+                                        (n as f32).clamp(lo, hi)
+                                    }
+                                    _ => lo,
+                                };
+                                let val_label = if st >= 1.0 {
+                                    format!("{cur:.0}")
+                                } else {
+                                    format!("{cur:.1}")
+                                };
+                                row![
+                                    text(&setting.label)
+                                        .size(12)
+                                        .color(p.text_muted)
+                                        .width(Length::Fixed(160.0)),
+                                    slider(lo..=hi, cur, move |v| Message::ScriptSettingChanged {
+                                        script_id: sid.clone(),
+                                        key: skey.clone(),
+                                        value: ScriptSettingValue::Number(v as f64),
+                                    })
+                                    .step(st)
+                                    .style(theme::slider_style)
+                                    .width(Length::Fill),
+                                    text(val_label)
+                                        .size(11)
+                                        .font(FONT_MEDIUM)
+                                        .color(p.text_primary)
+                                        .width(Length::Fixed(48.0))
+                                        .align_x(Alignment::End),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center)
+                                .into()
+                            }
+                            ScriptSettingKind::Select { options } => {
+                                let selected = match &setting.value {
+                                    ScriptSettingValue::String(s) => Some(s.clone()),
+                                    _ => options.first().cloned(),
+                                };
+                                row![
+                                    text(&setting.label)
+                                        .size(12)
+                                        .color(p.text_muted)
+                                        .width(Length::Fill),
+                                    pick_list(options.clone(), selected, move |v: String| {
+                                        Message::ScriptSettingChanged {
+                                            script_id: sid.clone(),
+                                            key: skey.clone(),
+                                            value: ScriptSettingValue::String(v),
+                                        }
+                                    })
+                                    .width(Length::Fixed(200.0))
+                                    .padding([5, 10])
+                                    .text_size(11)
+                                    .style(theme::pick_list_style)
+                                    .menu_style(theme::pick_list_menu_style),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center)
+                                .into()
+                            }
+                            ScriptSettingKind::Text => {
+                                let cur = match &setting.value {
+                                    ScriptSettingValue::String(s) => s.as_str(),
+                                    _ => "",
+                                };
+                                row![
+                                    text(&setting.label)
+                                        .size(12)
+                                        .color(p.text_muted)
+                                        .width(Length::Fixed(160.0)),
+                                    text_input("", cur)
+                                        .on_input(move |v| Message::ScriptSettingChanged {
+                                            script_id: sid.clone(),
+                                            key: skey.clone(),
+                                            value: ScriptSettingValue::String(v),
+                                        })
+                                        .padding([6, 10])
+                                        .size(11)
+                                        .style(theme::input_dark)
+                                        .width(Length::Fill),
+                                ]
+                                .spacing(12)
+                                .align_y(Alignment::Center)
+                                .into()
+                            }
+                            ScriptSettingKind::Button => row![
+                                button(text(&setting.label).size(11).font(FONT_MEDIUM))
+                                    .on_press(Message::ScriptSettingChanged {
+                                        script_id: sid,
+                                        key: skey,
+                                        value: ScriptSettingValue::Trigger,
+                                    })
+                                    .style(theme::btn_subtle)
+                                    .padding([5, 12]),
+                                Space::new().width(Length::Fill),
+                            ]
+                            .align_y(Alignment::Center)
+                            .into(),
+                        };
+                        settings_col = settings_col.push(setting_row);
+                    }
+                    scripts_col = scripts_col.push(
+                        container(settings_col)
+                            .padding(iced::Padding {
+                                top: 0.0,
+                                right: 18.0,
+                                bottom: 12.0,
+                                left: 32.0,
+                            })
+                            .width(Length::Fill),
+                    );
+                }
+
+                if info.error.is_some() || !info.logs.is_empty() {
+                    let mut log_col = column![].spacing(3).width(Length::Fill);
+                    if let Some(err) = &info.error {
+                        log_col = log_col.push(
+                            text(clip_chars(err, 260))
+                                .size(10)
+                                .color(p.danger),
+                        );
+                    }
+                    let start_idx = info.logs.len().saturating_sub(3);
+                    for line in &info.logs[start_idx..] {
+                        log_col = log_col.push(
+                            text(clip_chars(line, 180))
+                                .size(10)
+                                .color(p.text_muted),
+                        );
+                    }
+                    let copy_id = info.manifest.id.clone();
+                    scripts_col = scripts_col.push(
+                        container(
+                            row![
+                                log_col,
+                                button(text(t.btn_copy_logs).size(10).font(FONT_MEDIUM))
+                                    .on_press(Message::CopyScriptLogs(copy_id))
+                                    .style(move |th, s| theme::btn_ghost(th, false, s))
+                                    .padding([4, 9]),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Start),
+                        )
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: 18.0,
+                            bottom: 12.0,
+                            left: 32.0,
+                        })
+                        .width(Length::Fill),
+                    );
+                }
+            }
+        }
+
+        let scripts_group = container(scripts_col)
+            .width(Length::Fill)
+            .style(theme::settings_group);
+
+        let api_port = if self.settings.script_api_port < 1024 {
+            DEFAULT_SCRIPT_API_PORT
+        } else {
+            self.settings.script_api_port
+        };
+        let endpoint_line = match &self.companion_server {
+            Some(srv) => {
+                let addr = srv.bound_addr();
+                format!("http://{addr} · ws://{addr}/api/v1/ws")
+            }
+            None => format!("http://127.0.0.1:{api_port} · ws://127.0.0.1:{api_port}/api/v1/ws"),
+        };
+        let has_token = !self.settings.script_api_token.trim().is_empty();
+        let masked_token = mask_token(&self.settings.script_api_token);
+
+        let companion_group = container(
+            column![
+                switch_row(
+                    t.lbl_companion_api,
+                    t.desc_companion_api,
+                    self.settings.script_api_server_enabled,
+                    Message::ToggleCompanionApi,
+                ),
+                row_divider(),
+                container(
+                    column![
+                        column![
+                            text(endpoint_line).size(11).color(p.text_muted),
+                            text(format!("Token: {masked_token}"))
+                                .size(11)
+                                .font(FONT_MEDIUM)
+                                .color(p.text_primary),
+                        ]
+                        .spacing(3),
+                        row![
+                            button(text(t.btn_copy_token).size(11).font(FONT_MEDIUM))
+                                .on_press_maybe(has_token.then_some(Message::CopyCompanionToken))
+                                .style(theme::btn_subtle)
+                                .padding([6, 11]),
+                            button(text(t.btn_regen_token).size(11).font(FONT_MEDIUM))
+                                .on_press(Message::RegenerateCompanionToken)
+                                .style(theme::btn_subtle)
+                                .padding([6, 11]),
+                            button(text(t.btn_copy_api_docs).size(11).font(FONT_MEDIUM))
+                                .on_press(Message::CopyCompanionApiDocs)
+                                .style(move |th, s| theme::btn_ghost(th, false, s))
+                                .padding([6, 10]),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .wrap()
+                        .vertical_spacing(6.0),
+                    ]
+                    .spacing(10),
+                )
+                .padding([12, 18])
+                .width(Length::Fill),
+            ]
+            .spacing(0),
+        )
+        .width(Length::Fill)
+        .style(theme::settings_group);
+
         let content = column![
             header,
             account_card,
             column![section_header(t.sec_appearance), appearance_group].spacing(10),
             column![section_header(t.sec_audio_playback), audio_group].spacing(10),
             column![section_header(t.sec_desktop), desktop_group].spacing(10),
+            column![section_header(t.sec_scripts), scripts_group, companion_group].spacing(10),
             column![section_header(t.sec_storage_about), storage_group].spacing(10),
         ]
         .spacing(24)
@@ -8069,7 +8797,7 @@ impl App {
         .align_y(Alignment::Center)
         .padding([0, 10]);
 
-        let content = column![
+        let mut content = column![
             top_bar,
             column![
                 nav_item(t.nav_likes, NavIconKind::Likes, ActiveNav::Likes),
@@ -8084,12 +8812,64 @@ impl App {
             scrollable(pl_col)
                 .height(Length::Fill)
                 .style(theme::scrollable_style),
-            update_footer,
-            error_footer,
         ]
         .spacing(10)
         .padding(iced::Padding { top: 8.0, right: 2.0, bottom: 8.0, left: 2.0 })
         .height(Length::Fill);
+
+        let sidebar_actions: Vec<_> = self
+            .script_ui
+            .actions
+            .iter()
+            .filter(|a| a.location == ActionLocation::Sidebar)
+            .take(6)
+            .collect();
+        if !sidebar_actions.is_empty() {
+            let cur_track_id = self.current_track.as_ref().map(|tr| tr.id);
+            let mut action_col = column![].spacing(2);
+            for action in sidebar_actions {
+                action_col = action_col.push(
+                    button(
+                        text(truncate_for_width(&action.label, m.sidebar_text_px, 11.0))
+                            .size(11)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .on_press(Message::TriggerScriptAction {
+                        script_id: action.script_id.clone(),
+                        action_id: action.action_id.clone(),
+                        track_id: cur_track_id,
+                    })
+                    .style(move |th, s| theme::btn_ghost(th, false, s))
+                    .padding([5, 10])
+                    .width(Length::Fill),
+                );
+            }
+            content = content
+                .push(
+                    container(Space::new().height(1).width(Length::Fill))
+                        .style(theme::hairline_divider),
+                )
+                .push(action_col);
+        }
+
+        if let Some(badge) = self
+            .script_status_badge
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            content = content.push(
+                container(
+                    text(truncate_for_width(badge, m.sidebar_text_px + 24.0, 10.0))
+                        .size(10)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([0, 10]),
+            );
+        }
+
+        content = content.push(update_footer).push(error_footer);
 
         container(content)
             .width(Length::Fixed(m.sidebar_w))
@@ -11239,6 +12019,39 @@ fn sanitize_f64(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+fn mask_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 10 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••••••{tail}")
+}
+
+fn compute_script_eq_info(settings: &AppSettings) -> ScriptEqInfo {
+    let active_preset = builtin_eq_presets()
+        .into_iter()
+        .chain(settings.custom_eq_presets.iter().cloned())
+        .find(|p| {
+            p.name.eq_ignore_ascii_case(&settings.eq.preset_name)
+                || p.bands_db
+                    .iter()
+                    .zip(settings.eq.bands_db.iter())
+                    .all(|(a, b)| (sanitize_f32(*a) - sanitize_f32(*b)).abs() < 1e-3)
+        })
+        .map(|p| p.name);
+    ScriptEqInfo {
+        enabled: settings.eq.enabled,
+        bands_db: settings.eq.bands_db.map(sanitize_f32),
+        active_preset,
+    }
+}
+
 fn clip_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -11611,5 +12424,26 @@ mod tests {
         assert_eq!(parse_dj_voice_id("af_heart"), Some(DjVoiceId::Maya));
         assert_eq!(parse_dj_voice_id("xavier"), Some(DjVoiceId::Xavier));
         assert_eq!(parse_dj_voice_id("unknown"), None);
+    }
+
+    #[test]
+    fn masks_companion_tokens_without_exposing_secrets() {
+        assert_eq!(mask_token(""), "—");
+        assert_eq!(mask_token("   "), "—");
+        assert_eq!(mask_token("short"), "••••••••");
+        assert_eq!(mask_token("1234567890"), "••••••••");
+        assert_eq!(mask_token("ab12secretvalueef90"), "ab12••••••••ef90");
+        assert_eq!(mask_token("  αβγδsecretωψχφ  "), "αβγδ••••••••ωψχφ");
+    }
+
+    #[test]
+    fn computes_script_eq_info_with_sanitized_bands() {
+        let mut settings = AppSettings::default();
+        settings.eq.enabled = true;
+        settings.eq.bands_db = [f32::NAN, 1.5, 0.0, f32::INFINITY, -2.0];
+        settings.eq.preset_name = "Custom".to_string();
+        let info = compute_script_eq_info(&settings);
+        assert!(info.enabled);
+        assert_eq!(info.bands_db, [0.0, 1.5, 0.0, 0.0, -2.0]);
     }
 }
