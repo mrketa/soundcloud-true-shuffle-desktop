@@ -1,6 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rtrb::RingBuffer;
 use sc_audio::{DualDeckMixer, MixerCommand, MixerSharedTelemetry};
@@ -10,22 +11,21 @@ struct CountingAlloc;
 
 thread_local! {
     static COUNT_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static TL_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static TL_DEALLOCS: Cell<usize> = const { Cell::new(0) };
 }
-
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNT_THIS_THREAD.with(Cell::get) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            TL_ALLOCS.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if COUNT_THIS_THREAD.with(Cell::get) {
-            DEALLOCS.fetch_add(1, Ordering::Relaxed);
+            TL_DEALLOCS.with(|c| c.set(c.get() + 1));
         }
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -33,6 +33,41 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+fn measure_rt_allocs<F: FnOnce()>(f: F) -> (usize, usize) {
+    TL_ALLOCS.with(|c| c.set(0));
+    TL_DEALLOCS.with(|c| c.set(0));
+    COUNT_THIS_THREAD.with(|c| c.set(true));
+    f();
+    COUNT_THIS_THREAD.with(|c| c.set(false));
+    (TL_ALLOCS.with(Cell::get), TL_DEALLOCS.with(Cell::get))
+}
+
+fn rms(interleaved: &[f32]) -> f32 {
+    let sum: f64 = interleaved.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum / interleaved.len().max(1) as f64).sqrt() as f32
+}
+
+fn setup_mixer(
+    sr: u32,
+) -> (
+    DualDeckMixer,
+    rtrb::Producer<MixerCommand>,
+    rtrb::Consumer<rtrb::Consumer<f32>>,
+    Arc<MixerSharedTelemetry>,
+) {
+    let (cmd_tx, cmd_rx) = RingBuffer::new(128);
+    let (garb_tx, garb_rx) = RingBuffer::new(128);
+    let tel = MixerSharedTelemetry::new();
+    let mixer = DualDeckMixer::new(sr, 2, 0.8, false, cmd_rx, garb_tx, Arc::clone(&tel));
+    (mixer, cmd_tx, garb_rx, tel)
+}
+
+fn drain_garbage(garb_rx: &mut rtrb::Consumer<rtrb::Consumer<f32>>) {
+    while let Ok(retired) = garb_rx.pop() {
+        drop(retired);
+    }
+}
 
 fn fill_sine(sr: u32, freq_hz: f32, amp: f32, frames: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(frames * 2);
@@ -201,21 +236,17 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
             preempt_count += 1;
         }
 
-        ALLOCS.store(0, Ordering::SeqCst);
-        DEALLOCS.store(0, Ordering::SeqCst);
-        COUNT_THIS_THREAD.with(|c| c.set(true));
-        if is_xfade {
-            mixer.render_stereo_f32(&mut render_xfade);
-        } else {
-            mixer.render_stereo_f32(&mut render_512);
-        }
-        COUNT_THIS_THREAD.with(|c| c.set(false));
-        total_rt_allocs += ALLOCS.load(Ordering::SeqCst);
-        total_rt_deallocs += DEALLOCS.load(Ordering::SeqCst);
+        let (a, d) = measure_rt_allocs(|| {
+            if is_xfade {
+                mixer.render_stereo_f32(&mut render_xfade);
+            } else {
+                mixer.render_stereo_f32(&mut render_512);
+            }
+        });
+        total_rt_allocs += a;
+        total_rt_deallocs += d;
 
-        while let Ok(retired) = garb_rx.pop() {
-            drop(retired);
-        }
+        drain_garbage(&mut garb_rx);
 
         active = standby;
 
@@ -231,17 +262,11 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
                 })
                 .unwrap();
 
-            ALLOCS.store(0, Ordering::SeqCst);
-            DEALLOCS.store(0, Ordering::SeqCst);
-            COUNT_THIS_THREAD.with(|c| c.set(true));
-            mixer.render_stereo_f32(&mut render_512);
-            COUNT_THIS_THREAD.with(|c| c.set(false));
-            total_rt_allocs += ALLOCS.load(Ordering::SeqCst);
-            total_rt_deallocs += DEALLOCS.load(Ordering::SeqCst);
+            let (a, d) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut render_512));
+            total_rt_allocs += a;
+            total_rt_deallocs += d;
 
-            while let Ok(retired) = garb_rx.pop() {
-                drop(retired);
-            }
+            drain_garbage(&mut garb_rx);
             seek_swaps += 1;
         }
 
@@ -283,5 +308,675 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
             handle_delta <= 4,
             "handle count grew by {handle_delta} (limit <= 4)"
         );
+    }
+}
+
+#[test]
+fn begin_seek_fade_without_swap_recovers_within_10ms_all_branches() {
+    let sr = 48_000_u32;
+    let frames_10ms = (sr / 100) as usize; // 480 frames = 10 ms at 48 kHz
+    assert_eq!(frames_10ms, 480);
+    let tone_a = fill_sine(sr, 440.0, 0.5, sr as usize);
+    let tone_b = fill_sine(sr, 660.0, 0.5, sr as usize);
+
+    // 0 = StartCrossfade, 1 = PreemptToStandby, 2 = PreemptToStandbyWithFadeIn
+    for branch in 0..3u8 {
+        for cycle in 0..10usize {
+            let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+            let (mut pa, ca) = RingBuffer::new(sr as usize * 3);
+            let (mut pb, cb) = RingBuffer::new(sr as usize * 3);
+            push_all(&mut pa, &tone_a);
+            push_all(&mut pb, &tone_b);
+            cmd_tx
+                .push(MixerCommand::LoadDeck {
+                    deck: DeckId::A,
+                    consumer: ca,
+                    auto_level_gain: 1.0,
+                    make_active: true,
+                    generation: 1,
+                })
+                .unwrap();
+            cmd_tx
+                .push(MixerCommand::LoadDeck {
+                    deck: DeckId::B,
+                    consumer: cb,
+                    auto_level_gain: 1.0,
+                    make_active: false,
+                    generation: 2,
+                })
+                .unwrap();
+
+            let mut warmup = vec![0.0_f32; 1_024 * 2];
+            let (a0, d0) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut warmup));
+            assert_eq!((a0, d0), (0, 0));
+
+            // BeginSeekFade without SwapDeckConsumer must mute down cleanly.
+            cmd_tx.push(MixerCommand::BeginSeekFade).unwrap();
+            let mut fade_buf = vec![0.0_f32; 512 * 2];
+            let (a1, d1) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut fade_buf));
+            assert_eq!((a1, d1), (0, 0));
+            assert!(
+                rms(&fade_buf[fade_buf.len() - 200..]) < 1e-4,
+                "branch={branch} cycle={cycle}: seek fade did not silence output"
+            );
+
+            match branch {
+                0 => cmd_tx
+                    .push(MixerCommand::StartCrossfade {
+                        duration_secs: 0.1,
+                        curve: CrossfadeCurve::Smooth,
+                    })
+                    .unwrap(),
+                1 => cmd_tx.push(MixerCommand::PreemptToStandby).unwrap(),
+                _ => cmd_tx
+                    .push(MixerCommand::PreemptToStandbyWithFadeIn {
+                        duration_secs: 0.05,
+                        curve: CrossfadeCurve::Smooth,
+                    })
+                    .unwrap(),
+            }
+
+            let mut recover_10ms = vec![0.0_f32; frames_10ms * 2];
+            let (a2, d2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut recover_10ms));
+            assert_eq!((a2, d2), (0, 0), "RT allocation during 10 ms seek-fade recovery");
+            assert!(recover_10ms.iter().all(|s| s.is_finite()));
+
+            // Second half of the 10 ms window (frames 240..480) must carry non-zero recovered signal.
+            let tail_rms = rms(&recover_10ms[frames_10ms..]);
+            assert!(
+                tail_rms > 0.05,
+                "branch={branch} cycle={cycle}: RMS did not recover within 10 ms (tail_rms={tail_rms})"
+            );
+
+            // Render follow-up frames so crossfade/fade-in completes cleanly with zero underruns.
+            let mut follow_up = vec![0.0_f32; 6_000 * 2];
+            let (a3, d3) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut follow_up));
+            assert_eq!((a3, d3), (0, 0));
+            assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+            assert_eq!(tel.active_deck.load(Ordering::Relaxed), 1);
+            if branch == 0 {
+                assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), 1);
+            } else {
+                assert_eq!(tel.preempt_swaps.load(Ordering::Relaxed), 1);
+            }
+            assert!(rms(&follow_up[follow_up.len() - 1_000..]) > 0.15);
+
+            drain_garbage(&mut garb_rx);
+        }
+    }
+}
+
+#[test]
+fn pause_during_preempt_pending_completes_swap_and_stays_paused() {
+    let sr = 48_000_u32;
+    let ring_cap = sr as usize * 2;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let tone = fill_sine(sr, 440.0, 0.4, 8_192);
+
+    let (mut pa0, ca0) = RingBuffer::new(ring_cap);
+    push_all(&mut pa0, &tone);
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca0,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    let mut active = DeckId::A;
+    let mut mid_buf = vec![0.0_f32; 100 * 2]; // < 240-frame micro-fade so preempt_pending stays true
+    let mut pause_buf = vec![0.0_f32; 512 * 2];
+
+    for cycle in 0..20usize {
+        let standby = match active {
+            DeckId::A => DeckId::B,
+            DeckId::B => DeckId::A,
+        };
+        let (mut p_next, c_next) = RingBuffer::new(ring_cap);
+        push_all(&mut p_next, &tone);
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: standby,
+                consumer: c_next,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: (cycle + 2) as u64,
+            })
+            .unwrap();
+
+        let (aw, dw) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut pause_buf));
+        assert_eq!((aw, dw), (0, 0));
+
+        // Start preempt and render strictly less than 5 ms (240 frames) so preempt_pending is active.
+        cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();
+        let (a1, d1) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut mid_buf));
+        assert_eq!((a1, d1), (0, 0));
+        assert_eq!(
+            tel.preempt_swaps.load(Ordering::Relaxed),
+            cycle as u64,
+            "cycle={cycle}: preempt finished before mid-fade Pause"
+        );
+        assert!(tel.playing.load(Ordering::Relaxed));
+
+        // Pause during preempt_pending must finalize the swap while remaining paused.
+        cmd_tx.push(MixerCommand::Pause).unwrap();
+        let (a2, d2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut pause_buf));
+        assert_eq!((a2, d2), (0, 0));
+
+        assert_eq!(tel.preempt_swaps.load(Ordering::Relaxed), (cycle + 1) as u64);
+        assert_eq!(
+            tel.active_deck.load(Ordering::Relaxed),
+            match standby {
+                DeckId::A => 0,
+                DeckId::B => 1,
+            }
+        );
+        assert!(!tel.playing.load(Ordering::Relaxed));
+        assert!(!tel.active_deck_drained.load(Ordering::Relaxed));
+        assert!(pause_buf[pause_buf.len() - 1].abs() < 1e-5);
+
+        drain_garbage(&mut garb_rx);
+        active = standby;
+
+        if cycle + 1 < 20 {
+            cmd_tx.push(MixerCommand::Resume).unwrap();
+            let (ar, dr) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut pause_buf));
+            assert_eq!((ar, dr), (0, 0));
+        }
+    }
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn start_crossfade_while_paused_completes_without_deadlock() {
+    let sr = 48_000_u32;
+    let ring_cap = sr as usize * 2;
+    let curves = [
+        CrossfadeCurve::Smooth,
+        CrossfadeCurve::Clean,
+        CrossfadeCurve::Dj,
+        CrossfadeCurve::CustomBezier {
+            linked: true,
+            out_p1: (0.4, 0.0),
+            out_p2: (0.6, 1.0),
+            in_p1: (0.4, 0.0),
+            in_p2: (0.6, 1.0),
+        },
+        CrossfadeCurve::CustomBezier {
+            linked: false,
+            out_p1: (0.2, 0.85),
+            out_p2: (0.8, 0.15),
+            in_p1: (0.15, 0.2),
+            in_p2: (0.75, 0.95),
+        },
+    ];
+    let tone = fill_sine(sr, 520.0, 0.45, 8_192);
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+
+    let (mut pa0, ca0) = RingBuffer::new(ring_cap);
+    push_all(&mut pa0, &tone);
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca0,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    let mut active = DeckId::A;
+    let mut warmup = vec![0.0_f32; 512 * 2];
+    let mut xfade_buf = vec![0.0_f32; 4_800 * 2]; // exact 0.1s crossfade
+
+    for (i, curve) in curves.iter().enumerate() {
+        let standby = match active {
+            DeckId::A => DeckId::B,
+            DeckId::B => DeckId::A,
+        };
+        let (mut p_cur, c_cur) = RingBuffer::new(ring_cap);
+        let (mut p_next, c_next) = RingBuffer::new(ring_cap);
+        push_all(&mut p_cur, &tone);
+        push_all(&mut p_next, &tone);
+        cmd_tx
+            .push(MixerCommand::SwapDeckConsumer {
+                deck: active,
+                consumer: c_cur,
+                generation: (i + 1) as u64,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: standby,
+                consumer: c_next,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: (i + 2) as u64,
+            })
+            .unwrap();
+
+        let (ap, dp) = measure_rt_allocs(|| {
+            mixer.render_stereo_f32(&mut warmup);
+        });
+        assert_eq!((ap, dp), (0, 0));
+
+        cmd_tx.push(MixerCommand::Pause).unwrap();
+        let (ap2, dp2) = measure_rt_allocs(|| {
+            mixer.render_stereo_f32(&mut warmup);
+        });
+        assert_eq!((ap2, dp2), (0, 0));
+        assert!(!tel.playing.load(Ordering::Relaxed));
+
+        cmd_tx
+            .push(MixerCommand::StartCrossfade {
+                duration_secs: 0.1,
+                curve: curve.clone(),
+            })
+            .unwrap();
+        let (ax, dx) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut xfade_buf));
+        assert_eq!((ax, dx), (0, 0), "RT allocation in paused-start crossfade");
+
+        assert!(tel.playing.load(Ordering::Relaxed));
+        assert!(!tel.crossfade_active.load(Ordering::Relaxed));
+        assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), (i + 1) as u64);
+        assert_eq!(
+            tel.active_deck.load(Ordering::Relaxed),
+            match standby {
+                DeckId::A => 0,
+                DeckId::B => 1,
+            }
+        );
+        assert!(rms(&xfade_buf[xfade_buf.len() - 1_000..]) > 0.15);
+
+        drain_garbage(&mut garb_rx);
+        active = standby;
+    }
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn atomic_stereo_alignment_under_single_sample_underruns_never_swaps_lr() {
+    let sr = 48_000_u32;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    // Small even ringbuffer forces frequent wraparounds where chunk slices split (1 + 1).
+    let (mut prod, cons) = RingBuffer::new(16);
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    // Advance past the 240-frame micro-fade with a 1-sample-at-a-time start so wraparound
+    // split-slice reads (s1.len()==1, s2.len()==1) occur repeatedly.
+    let mut three_frames = [0.0_f32; 6];
+    let mut one_frame = [0.0_f32; 2];
+    let mut frames_played_expected = 0u64;
+    let mut underruns_expected = 0u64;
+
+    // Seed with 1 sample so future stereo pairs straddle the wraparound boundary cleanly.
+    for cycle in 0..500u64 {
+        // Push only Left (+0.7) -> mixer must refuse to pop orphan sample.
+        prod.push(0.7).unwrap();
+        let (a1, d1) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut three_frames));
+        assert_eq!((a1, d1), (0, 0));
+        assert_eq!(three_frames, [0.0; 6], "cycle={cycle}: orphan L sample leaked");
+        underruns_expected += 3;
+        assert_eq!(tel.underruns.load(Ordering::Relaxed), underruns_expected);
+        assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), frames_played_expected);
+
+        // Push Right (-0.4) -> atomic stereo pair completes and pops with exact L/R polarity.
+        prod.push(-0.4).unwrap();
+        let (a2, d2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut one_frame));
+        assert_eq!((a2, d2), (0, 0));
+        frames_played_expected += 1;
+        assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), frames_played_expected);
+        assert!(one_frame[0].is_finite() && one_frame[1].is_finite());
+
+        // Past the 5 ms (240-frame) ramp, verify strong L > 0 and R < 0 polarity (never swapped).
+        if cycle >= 100 {
+            assert!(
+                one_frame[0] > 0.25 && one_frame[1] < -0.15,
+                "cycle={cycle}: L/R swapped or attenuated: L={}, R={}",
+                one_frame[0],
+                one_frame[1]
+            );
+        }
+    }
+
+    // Also stream 128 back-to-back pairs across the 16-slot ringbuffer starting at an odd index.
+    let mut pair_buf = [0.0_f32; 2];
+    for i in 0..128usize {
+        if i % 7 == 0 {
+            prod.push(0.7).unwrap();
+            let (au, du) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut pair_buf));
+            assert_eq!((au, du), (0, 0));
+            assert_eq!(pair_buf, [0.0, 0.0]);
+            prod.push(-0.4).unwrap();
+        } else {
+            prod.push(0.7).unwrap();
+            prod.push(-0.4).unwrap();
+        }
+        let (ar, dr) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut pair_buf));
+        assert_eq!((ar, dr), (0, 0));
+        assert!(
+            pair_buf[0] > 0.25 && pair_buf[1] < -0.15,
+            "burst i={i}: L/R swapped: L={}, R={}",
+            pair_buf[0],
+            pair_buf[1]
+        );
+    }
+
+    drain_garbage(&mut garb_rx);
+}
+
+#[test]
+fn stale_swap_deck_consumer_generation_rejected_uninterrupted() {
+    let sr = 48_000_u32;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+
+    // Scenario 1: older generation and mismatched future generation rejected while gen 2 plays.
+    let (mut p_old, c_old) = RingBuffer::new(4_096);
+    let (mut p_cur, c_cur) = RingBuffer::new(65_536);
+    let (mut p_stale_low, c_stale_low) = RingBuffer::new(4_096);
+    let (mut p_stale_high, c_stale_high) = RingBuffer::new(4_096);
+    for _ in 0..1_024 {
+        p_old.push(0.1).unwrap();
+        p_old.push(0.1).unwrap();
+        p_stale_low.push(-0.7).unwrap();
+        p_stale_low.push(-0.7).unwrap();
+        p_stale_high.push(-0.7).unwrap();
+        p_stale_high.push(-0.7).unwrap();
+    }
+    for _ in 0..24_000 {
+        p_cur.push(0.6).unwrap();
+        p_cur.push(0.6).unwrap();
+    }
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: c_old,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: c_cur,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 2,
+        })
+        .unwrap();
+
+    let mut warmup = vec![0.0_f32; 512 * 2];
+    let (aw, dw) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut warmup));
+    assert_eq!((aw, dw), (0, 0));
+
+    cmd_tx
+        .push(MixerCommand::SwapDeckConsumer {
+            deck: DeckId::A,
+            consumer: c_stale_low,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::SwapDeckConsumer {
+            deck: DeckId::A,
+            consumer: c_stale_high,
+            generation: 99,
+        })
+        .unwrap();
+
+    let mut block = vec![0.0_f32; 512 * 2];
+    let (a1, d1) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut block));
+    assert_eq!((a1, d1), (0, 0));
+    assert!(
+        block.iter().all(|&s| s > 0.3),
+        "stale SwapDeckConsumer interrupted active gen-2 audio"
+    );
+    drain_garbage(&mut garb_rx);
+
+    // Scenario 2: ClearDeck bumps generation; stale swaps with pre-clear generations are rejected.
+    cmd_tx.push(MixerCommand::ClearDeck(DeckId::A)).unwrap();
+    let (mut p_after_clear, c_after_clear) = RingBuffer::new(65_536);
+    for _ in 0..24_000 {
+        p_after_clear.push(0.6).unwrap();
+        p_after_clear.push(0.6).unwrap();
+    }
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: c_after_clear,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 10,
+        })
+        .unwrap();
+    let (aw2, dw2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut warmup));
+    assert_eq!((aw2, dw2), (0, 0));
+    let mut cleared_retired = 0usize;
+    while let Ok(retired) = garb_rx.pop() {
+        cleared_retired += 1;
+        drop(retired);
+    }
+    assert_eq!(cleared_retired, 1, "ClearDeck should retire previous active consumer");
+
+    // Stream 50 stale SwapDeckConsumer commands (generations 0..10 and 20..60).
+    let mut retired_count = 0usize;
+    for batch in 0..5u64 {
+        for offset in 0..10u64 {
+            let bad_gen = if batch == 0 { offset } else { 10 + batch * 10 + offset };
+            let (mut ps, cs) = RingBuffer::new(64);
+            for _ in 0..16 {
+                ps.push(-0.7).unwrap();
+                ps.push(-0.7).unwrap();
+            }
+            cmd_tx
+                .push(MixerCommand::SwapDeckConsumer {
+                    deck: DeckId::A,
+                    consumer: cs,
+                    generation: bad_gen,
+                })
+                .unwrap();
+        }
+        let (ab, db) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut block));
+        assert_eq!((ab, db), (0, 0));
+        assert!(
+            block.iter().all(|&s| s > 0.3),
+            "batch={batch}: stale SwapDeckConsumer interrupted active gen-10 audio"
+        );
+        while let Ok(retired) = garb_rx.pop() {
+            retired_count += 1;
+            drop(retired);
+        }
+    }
+    assert_eq!(retired_count, 50);
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn active_frames_played_stable_during_buffering_and_underruns() {
+    let sr = 48_000_u32;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let (mut prod, cons) = RingBuffer::new(16_384);
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    // Render exactly 48,000 frames while producer is alive and empty.
+    let mut buf = vec![0.0_f32; 1_024 * 2];
+    let mut rendered = 0usize;
+    let mut total_allocs = 0usize;
+    let mut total_deallocs = 0usize;
+    while rendered < 48_000 {
+        let take = (48_000 - rendered).min(1_024);
+        let (a, d) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut buf[..take * 2]));
+        total_allocs += a;
+        total_deallocs += d;
+        rendered += take;
+    }
+    assert_eq!((total_allocs, total_deallocs), (0, 0));
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 0);
+    assert!(!tel.active_deck_drained.load(Ordering::Relaxed));
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 48_000);
+
+    // A single orphan sample must not advance active_frames_played.
+    prod.push(0.25).unwrap();
+    let mut orphan_buf = vec![0.0_f32; 256 * 2];
+    let (ao, do_) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut orphan_buf));
+    assert_eq!((ao, do_), (0, 0));
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 0);
+
+    // Complete that frame + push 4,799 more stereo frames (= 4,800 frames total), render 8,000 frames.
+    prod.push(0.25).unwrap();
+    for _ in 0..4_799 {
+        prod.push(0.25).unwrap();
+        prod.push(0.25).unwrap();
+    }
+    let mut out = vec![0.0_f32; 8_000 * 2];
+    let (a2, d2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out));
+    assert_eq!((a2, d2), (0, 0));
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 4_800);
+
+    // Push another 1,200 stereo frames and render 1,200 frames -> exact cumulative 6,000.
+    for _ in 0..1_200 {
+        prod.push(0.25).unwrap();
+        prod.push(0.25).unwrap();
+    }
+    let mut out2 = vec![0.0_f32; 1_200 * 2];
+    let (a3, d3) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out2));
+    assert_eq!((a3, d3), (0, 0));
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 6_000);
+
+    drain_garbage(&mut garb_rx);
+}
+
+#[test]
+fn abandoned_consumer_with_orphan_sample_is_drained_active_and_standby() {
+    let sr = 48_000_u32;
+
+    // 1. Active deck: abandoned consumer with 1 orphan leftover sample is immediately drained.
+    {
+        let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+        let (mut prod, cons) = RingBuffer::new(16);
+        prod.push(0.8).unwrap();
+        drop(prod);
+
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+        let mut out = vec![0.0_f32; 512 * 2];
+        let (a, d) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out));
+        assert_eq!((a, d), (0, 0));
+        assert!(tel.active_deck_drained.load(Ordering::Relaxed));
+        assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+        assert!(out.iter().all(|&s| s == 0.0));
+        drain_garbage(&mut garb_rx);
+    }
+
+    // 2. Active deck: 1 valid stereo frame + 1 orphan leftover sample -> plays 1 frame, then drained.
+    {
+        let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+        let (mut prod, cons) = RingBuffer::new(16);
+        prod.push(0.5).unwrap();
+        prod.push(-0.5).unwrap();
+        prod.push(0.9).unwrap();
+        drop(prod);
+
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+        let mut out = vec![0.0_f32; 16 * 2];
+        let (a, d) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out));
+        assert_eq!((a, d), (0, 0));
+        assert!(tel.active_deck_drained.load(Ordering::Relaxed));
+        assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 1);
+        assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
+        drain_garbage(&mut garb_rx);
+    }
+
+    // 3. Standby deck: abandoned consumer with 1 orphan leftover sample rejects all swap commands.
+    {
+        let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+        let (mut pa, ca) = RingBuffer::new(4_096);
+        for _ in 0..1_024 {
+            pa.push(0.35).unwrap();
+            pa.push(0.35).unwrap();
+        }
+        let (mut pb, cb) = RingBuffer::new(16);
+        pb.push(0.9).unwrap();
+        drop(pb);
+
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: ca,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::B,
+                consumer: cb,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: 2,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::StartCrossfade {
+                duration_secs: 0.1,
+                curve: CrossfadeCurve::Smooth,
+            })
+            .unwrap();
+        cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();
+        cmd_tx
+            .push(MixerCommand::PreemptToStandbyWithFadeIn {
+                duration_secs: 0.1,
+                curve: CrossfadeCurve::Smooth,
+            })
+            .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        let (a, d) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out));
+        assert_eq!((a, d), (0, 0));
+        assert_eq!(tel.standby_rejected.load(Ordering::Relaxed), 3);
+        assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.preempt_swaps.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.active_deck.load(Ordering::Relaxed), 0);
+        assert!(rms(&out[out.len() - 200..]) > 0.15);
+        drain_garbage(&mut garb_rx);
     }
 }
