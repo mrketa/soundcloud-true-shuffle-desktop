@@ -768,10 +768,18 @@ impl AudioEngine {
         let Some(h) = self.deck_handle(self.logical_active_deck) else {
             return Ok(false);
         };
-        if !h.request_seek(target_secs.max(0.0)) {
+        if h.state.load(Ordering::Acquire) != DecoderState::Running as u8
+            || h.stop_flag.load(Ordering::Acquire)
+        {
             return Ok(false);
         }
+        // Enqueue `BeginSeekFade` BEFORE `request_seek` so a fast seek's `SwapDeckConsumer`
+        // can never land ahead of `BeginSeekFade` in the mixer command queue.
         self.send_cmd(MixerCommand::BeginSeekFade)?;
+        if !h.request_seek(target_secs.max(0.0)) {
+            let _ = self.send_cmd(MixerCommand::CancelSeekFade);
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -1137,6 +1145,62 @@ mod guard_tests {
             tail_avg > 0.35,
             "expected unmuted output after rejected try_seek, got tail_avg={tail_avg}"
         );
+    }
+
+    #[test]
+    fn try_seek_enqueues_begin_seek_fade_before_request_seek_and_cancels_on_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cmd_tx, mut cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
+        let (_garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) =
+            mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let telemetry = MixerSharedTelemetry::new();
+
+        let (dec_tx, dec_rx) = mpsc::channel();
+        drop(dec_rx); // Simulate decoder thread exiting after state check but before send.
+        let dead_running = DecoderHandle::new_for_test(dec_tx, DecoderState::Running);
+        let engine = AudioEngine {
+            rt_handle: rt.handle().clone(),
+            http: Client::new(),
+            output: EngineOutput::Headless {
+                sample_rate: 48_000,
+            },
+            cmd_tx: Arc::new(Mutex::new(cmd_tx)),
+            garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
+            telemetry,
+            deck_a: Some(dead_running),
+            deck_b: None,
+            standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
+        };
+
+        assert!(!engine.try_seek(5.0).unwrap());
+        assert!(matches!(cmd_rx.pop(), Ok(MixerCommand::BeginSeekFade)));
+        assert!(matches!(cmd_rx.pop(), Ok(MixerCommand::CancelSeekFade)));
+        assert!(cmd_rx.pop().is_err());
+
+        // Also verify successful seek enqueues BeginSeekFade before request_seek sends Seek.
+        let (dec_tx2, dec_rx2) = mpsc::channel();
+        let live_handle = DecoderHandle::new_for_test(dec_tx2, DecoderState::Running);
+        let mut engine2 = engine;
+        engine2.deck_a = Some(live_handle);
+        assert!(engine2.try_seek(12.0).unwrap());
+        assert!(matches!(cmd_rx.pop(), Ok(MixerCommand::BeginSeekFade)));
+        assert!(matches!(
+            dec_rx2.try_recv(),
+            Ok(DecoderCommand::Seek {
+                target_secs,
+                seq: 1
+            }) if (target_secs - 12.0).abs() < 1e-6
+        ));
     }
 
     #[test]

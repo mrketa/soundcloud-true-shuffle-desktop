@@ -298,7 +298,7 @@ impl DeckSlot {
                     if u > 0 {
                         *underruns += 1;
                     }
-                    return (0.0, 0.0, consumed);
+                    return (self.last_l, self.last_r, consumed);
                 }
             }
         }
@@ -463,6 +463,7 @@ pub struct DualDeckMixer {
     voice_env: AntiClickRamp,
     voice_cancelling: bool,
     duck_ramp: AntiClickRamp,
+    duck_release_secs: f32,
     duck_release_frames: usize,
     cmd_rx: Consumer<MixerCommand>,
     garbage_tx: Producer<Consumer<f32>>,
@@ -512,6 +513,7 @@ impl DualDeckMixer {
             voice_env: AntiClickRamp::new(0.0),
             voice_cancelling: false,
             duck_ramp: AntiClickRamp::new(1.0),
+            duck_release_secs: 0.44,
             duck_release_frames: ((sr as f32) * 0.44).round() as usize,
             cmd_rx,
             garbage_tx,
@@ -520,17 +522,12 @@ impl DualDeckMixer {
     }
 
     pub fn set_output_format(&mut self, sample_rate: u32, out_channels: usize) {
-        let old_sr = self.sample_rate.max(8_000);
         let new_sr = sample_rate.max(8_000);
-        if new_sr != old_sr {
-            let scaled_release = ((self.duck_release_frames as u64).saturating_mul(new_sr as u64)
-                + (old_sr as u64 / 2))
-                / old_sr as u64;
-            self.duck_release_frames = (scaled_release as usize).max(16);
-        }
         self.sample_rate = new_sr;
         self.out_channels = out_channels.max(1);
         self.micro_fade_frames = ((self.sample_rate * MICRO_FADE_MS) / 1000).max(16) as usize;
+        self.duck_release_frames =
+            ((self.duck_release_secs * self.sample_rate as f32).round() as usize).max(16);
         self.eq.set_sample_rate(self.sample_rate);
         self.reverb.set_sample_rate(self.sample_rate);
     }
@@ -862,8 +859,10 @@ impl DualDeckMixer {
                     let att_s = clamp_finite(attack_secs, 0.01, 10.0, 0.24);
                     let rel_s = clamp_finite(release_secs, 0.02, 10.0, 0.44);
                     let attack_frames = ((att_s * self.sample_rate as f32).round() as usize).max(16);
+                    self.duck_release_secs = rel_s;
                     self.duck_release_frames =
-                        ((rel_s * self.sample_rate as f32).round() as usize).max(16);
+                        ((self.duck_release_secs * self.sample_rate as f32).round() as usize)
+                            .max(16);
                     self.duck_ramp
                         .ramp_to(clamp_finite(duck_gain, 0.05, 1.0, 0.24), attack_frames);
                     self.telemetry.voice_playing.store(true, Ordering::Relaxed);
@@ -1023,18 +1022,19 @@ impl DualDeckMixer {
 
         // Once seek fade hits silence, stop popping the old deck, freeze `active_frames_played`,
         // and suppress underruns until active-deck `SwapDeckConsumer` arrives or recovery fires.
+        // Recover on `is_abandoned()` (not `is_drained()`) because we stopped popping while muted,
+        // so `slots()` would never drain below 2 if the producer exited with buffered samples left.
         if self.seek_pending && master <= 1e-6 && !self.crossfade_active && !self.preempt_pending {
-            let active_drained = match self.active_deck {
-                DeckId::A => self.deck_a.is_drained(),
-                DeckId::B => self.deck_b.is_drained(),
+            let active_abandoned = match self.active_deck {
+                DeckId::A => self.deck_a.is_abandoned(),
+                DeckId::B => self.deck_b.is_abandoned(),
             };
-            if active_drained {
+            if active_abandoned {
                 self.seek_pending = false;
                 if self.playing {
                     self.reverb_cleared_while_paused = false;
                     self.master_ramp.ramp_to(1.0, self.micro_fade_frames);
                 }
-                batch.active_deck_drained = Some(true);
             } else {
                 batch.output_frames += 1;
                 if self.voice_consumer.is_none() && voice_sample == 0.0 {
@@ -1151,12 +1151,28 @@ impl DualDeckMixer {
                 let active = self.active_deck;
                 let old_cons = self.slot_mut(active).consumer.take();
                 self.retire_consumer(old_cons);
+                batch.output_frames += 1;
+                if self.voice_consumer.is_none() && voice_sample == 0.0 {
+                    batch.observe_output(0.0, 0.0);
+                    return (0.0, 0.0);
+                }
+                let v_out = soft_clip(voice_sample * vol);
+                batch.observe_output(v_out, v_out);
+                return (v_out, v_out);
             } else if self.preempt_pending {
                 let pf = self.preempt_fade.next_value();
                 al *= pf;
                 ar *= pf;
                 if !self.preempt_fade.is_ramping() {
                     self.finish_preempt_swap(Some(batch));
+                    batch.output_frames += 1;
+                    if self.voice_consumer.is_none() && voice_sample == 0.0 {
+                        batch.observe_output(0.0, 0.0);
+                        return (0.0, 0.0);
+                    }
+                    let v_out = soft_clip(voice_sample * vol);
+                    batch.observe_output(v_out, v_out);
+                    return (v_out, v_out);
                 }
             }
             if consumed > 0 {
@@ -1559,26 +1575,24 @@ mod tests {
         let tail_l = out[out.len() - 2];
         assert!(tail_l > 0.35, "expected CancelSeekFade to restore output, got {tail_l}");
 
-        // Abandoned producer while seek_pending recovers cleanly without sticking master_ramp at 0.0.
+        // Abandoned producer while seek_pending WITH >= 2 buffered samples remaining must still recover.
+        for _ in 0..1_000 {
+            prod.push(0.5).unwrap();
+            prod.push(-0.5).unwrap();
+        }
         cmd_tx.push(MixerCommand::BeginSeekFade).unwrap();
         mixer.render_stereo_f32(&mut out);
+        assert!(mixer.seek_pending);
+        let remaining_samples = mixer.deck_a.consumer.as_ref().unwrap().slots();
+        assert!(
+            remaining_samples >= 2,
+            "expected >= 2 buffered samples remaining, got {remaining_samples}"
+        );
         drop(prod);
-        // Drain remaining samples? Once seek_pending && master<=1e-6, abandon recovery only fires when slots < 2.
-        let (dead_p, dead_c) = RingBuffer::<f32>::new(16);
-        drop(dead_p);
-        cmd_tx
-            .push(MixerCommand::LoadDeck {
-                deck: DeckId::A,
-                consumer: dead_c,
-                auto_level_gain: 1.0,
-                make_active: true,
-                generation: 2,
-            })
-            .unwrap();
         mixer.render_stereo_f32(&mut out);
-        assert!(!mixer.seek_pending);
-        assert_eq!(mixer.master_ramp.target(), 1.0);
-        assert!(telemetry.active_deck_drained.load(Ordering::Relaxed));
+        assert!(!mixer.seek_pending, "abandoned non-empty producer must clear seek_pending");
+        assert_eq!(mixer.master_ramp.target(), 1.0, "abandoned non-empty producer must restore master_ramp");
+        assert!(out[out.len() - 2] > 0.35, "remaining buffered audio should resume after seek recovery");
 
         // Direct BeginSeekFade + empty abandoned consumer clears seek_pending and restores master_ramp.
         let (dead_p2, dead_c2) = RingBuffer::<f32>::new(16);
@@ -1596,6 +1610,7 @@ mod tests {
         mixer.render_stereo_f32(&mut out);
         assert!(!mixer.seek_pending);
         assert_eq!(mixer.master_ramp.target(), 1.0);
+        assert!(telemetry.active_deck_drained.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1604,8 +1619,16 @@ mod tests {
         let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(8);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(48_000, 2, 1.0, false, cmd_rx, garbage_tx, telemetry);
-        let initial_secs = mixer.duck_release_frames as f64 / 48_000.0;
+        let initial_secs = mixer.duck_release_secs as f64;
 
+        for sr in [96_000, 44_100, 192_000, 48_000, 8_000, 48_000] {
+            mixer.set_output_format(sr, 2);
+        }
+        assert_eq!(
+            mixer.duck_release_frames,
+            ((0.44_f32 * 48_000.0).round() as usize),
+            "repeated sample-rate toggles must not drift"
+        );
         mixer.set_output_format(96_000, 2);
         let secs_96k = mixer.duck_release_frames as f64 / 96_000.0;
         assert!((secs_96k - initial_secs).abs() < 1e-4, "96k={secs_96k} init={initial_secs}");
@@ -1771,5 +1794,59 @@ mod tests {
         mixer.render_stereo_f32(&mut buf);
         assert!(mixer.reverb_cleared_while_paused);
         assert!(mixer.reverb.is_cleared());
+
+        // Resume and dirty reverb, then verify active-deck SwapDeckConsumer clears reverb.
+        let (mut pa2, ca2) = RingBuffer::<f32>::new(48_000);
+        for _ in 0..4_000 {
+            pa2.push(0.6).unwrap();
+            pa2.push(0.6).unwrap();
+        }
+        cmd_tx.push(MixerCommand::Resume).unwrap();
+        mixer.render_stereo_f32(&mut short_buf);
+        assert!(!mixer.reverb.is_cleared());
+        let active_deck = mixer.active_deck;
+        let active_gen = mixer.slot_mut(active_deck).generation;
+        cmd_tx
+            .push(MixerCommand::SwapDeckConsumer {
+                deck: active_deck,
+                consumer: ca2,
+                generation: active_gen,
+            })
+            .unwrap();
+        mixer.drain_commands();
+        assert!(mixer.reverb.is_cleared(), "active-deck SwapDeckConsumer must clear reverb");
+
+        // Dirty reverb, then verify LoadDeck { make_active: true } clears reverb.
+        mixer.render_stereo_f32(&mut short_buf);
+        assert!(!mixer.reverb.is_cleared());
+        let (mut pa3, ca3) = RingBuffer::<f32>::new(48_000);
+        for _ in 0..4_000 {
+            pa3.push(0.6).unwrap();
+            pa3.push(0.6).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: ca3,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 10,
+            })
+            .unwrap();
+        mixer.drain_commands();
+        assert!(mixer.reverb.is_cleared(), "LoadDeck(make_active: true) must clear reverb");
+
+        // Dirty reverb, then verify SoloFade::FadeOut completion clears reverb.
+        mixer.render_stereo_f32(&mut short_buf);
+        assert!(!mixer.reverb.is_cleared());
+        cmd_tx
+            .push(MixerCommand::StartFadeOut {
+                duration_secs: 0.05,
+                curve: CrossfadeCurve::Smooth,
+            })
+            .unwrap();
+        let mut fade_buf = vec![0.0_f32; 2_500 * 2];
+        mixer.render_stereo_f32(&mut fade_buf);
+        assert!(mixer.reverb.is_cleared(), "SoloFade::FadeOut completion must clear reverb");
     }
 }

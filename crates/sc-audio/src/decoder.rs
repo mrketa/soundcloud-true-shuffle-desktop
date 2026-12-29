@@ -94,6 +94,21 @@ pub struct DecoderHandle {
 }
 
 impl DecoderHandle {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cmd_tx: Sender<DecoderCommand>, state: DecoderState) -> Self {
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        Self {
+            cmd_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            seek_seq: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(AtomicU8::new(state as u8)),
+            error_msg: Arc::new(Mutex::new(None)),
+            played_frames_hint: Arc::new(AtomicU64::new(0)),
+            cancel_tx,
+            join: None,
+        }
+    }
+
     pub fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.cancel_tx.send(true);
@@ -429,8 +444,9 @@ fn run_synthetic_pcm(
                 rs.reset();
             }
             let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-            producer = new_p;
+            let old_producer = std::mem::replace(&mut producer, new_p);
             on_seek_swap(new_c);
+            drop(old_producer);
             resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
             continue;
         }
@@ -490,8 +506,9 @@ fn run_synthetic_pcm(
             let target_frame = (clamped * source_sample_rate as f64).round() as usize;
             start_frame = target_frame.min(total_frames);
             let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
-            producer = new_p;
+            let old_producer = std::mem::replace(&mut producer, new_p);
             on_seek_swap(new_c);
+            drop(old_producer);
             resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
             continue;
         }
@@ -1869,11 +1886,6 @@ fn push_single_frame(
     on_seek_swap: &SeekSwapCallback,
 ) -> PushStatus {
     while producer.slots() < 2 {
-        if !stop_flag.load(Ordering::Acquire)
-            && let Some(new_c) = pending_seek_swap.take()
-        {
-            on_seek_swap(new_c);
-        }
         if stop_flag.load(Ordering::Acquire) || producer.is_abandoned() {
             return PushStatus::StoppedOrAbandoned;
         }
@@ -1888,6 +1900,9 @@ fn push_single_frame(
                 }
                 DecoderCommand::Seek { .. } => {}
             }
+        }
+        if let Some(new_c) = pending_seek_swap.take() {
+            on_seek_swap(new_c);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
