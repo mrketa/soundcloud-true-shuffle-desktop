@@ -1195,9 +1195,8 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     function handleSourceSwap() {
       if (el !== activeAudio || currentGen <= 0 || cueMode) return;
       if (lastObservedPos <= 1.0 || manualPause) return;
-      if (Number.isFinite(el.duration) && el.duration > 3.0 && lastObservedPos < 0.85 * el.duration) {
-        return;
-      }
+      const effDur = getEffectiveDuration(el);
+      if (effDur <= 3.0 || lastObservedPos < 0.85 * effDur) return;
       emitEndedIfNeeded("source_swapped_at_eof");
       suppressAutoplay = true;
     }
@@ -2686,6 +2685,7 @@ mod tests {
         assert!(DRM_BRIDGE_SCRIPT.contains("isPlayButtonInPauseState("));
         assert!(DRM_BRIDGE_SCRIPT.contains("el.addEventListener(\"emptied\", handleSourceSwap);"));
         assert!(DRM_BRIDGE_SCRIPT.contains("el.addEventListener(\"loadstart\", handleSourceSwap);"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("if (effDur <= 3.0 || lastObservedPos < 0.85 * effDur) return;"));
         assert!(DRM_BRIDGE_SCRIPT.contains("lastEndedGen = 0;"));
         assert!(DRM_BRIDGE_SCRIPT.contains("el.currentTime > 0.04"));
         assert!(DRM_BRIDGE_SCRIPT.contains("lastObservedPos >= 0.85 * effectiveDur"));

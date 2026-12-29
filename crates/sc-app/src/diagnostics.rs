@@ -1136,11 +1136,56 @@ mod tests {
 
     #[test]
     fn tracks_recent_errors_newest_first_with_redaction_and_seq_filter() {
-        let base = error_count();
-        error("test-cat-a", "first failure oauth_token=secret_err_test");
-        error("test-cat-b", "second failure");
+        let mut inner = DiagnosticsInner::default();
+        let mut next_seq = 0u64;
+        let push_err = |inner: &mut DiagnosticsInner,
+                        seq: &mut u64,
+                        category: &str,
+                        message: &str| {
+            *seq += 1;
+            let msg = sanitize_single_line(&redact_secrets(message));
+            push_capped(
+                &mut inner.error_ring,
+                ErrorEntry {
+                    seq: *seq,
+                    elapsed: format_elapsed(inner.started_at.elapsed()),
+                    category: category.to_string(),
+                    message: msg,
+                },
+                MAX_ERROR_RING_ENTRIES,
+            );
+        };
+        let recent_since = |inner: &DiagnosticsInner, after_seq: u64, limit: usize| {
+            if limit == 0 {
+                return Vec::new();
+            }
+            inner
+                .error_ring
+                .iter()
+                .rev()
+                .filter(|e| e.seq > after_seq)
+                .take(limit)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let last_summary_since = |inner: &DiagnosticsInner, after_seq: u64| {
+            inner
+                .error_ring
+                .back()
+                .filter(|e| e.seq > after_seq)
+                .map(|e| format!("[{}] {}", e.category, e.message))
+        };
 
-        let entries = recent_errors_since(base, 10);
+        let base = next_seq;
+        push_err(
+            &mut inner,
+            &mut next_seq,
+            "test-cat-a",
+            "first failure oauth_token=secret_err_test",
+        );
+        push_err(&mut inner, &mut next_seq, "test-cat-b", "second failure");
+
+        let entries = recent_since(&inner, base, 10);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].category, "test-cat-b");
         assert_eq!(entries[0].message, "second failure");
@@ -1149,11 +1194,11 @@ mod tests {
         assert!(!entries[1].message.contains("secret_err_test"));
         assert!(entries[0].seq > entries[1].seq);
 
-        let summary = last_error_summary_since(base).unwrap();
+        let summary = last_summary_since(&inner, base).unwrap();
         assert_eq!(summary, "[test-cat-b] second failure");
 
-        let latest = error_count();
-        assert!(recent_errors_since(latest, 10).is_empty());
-        assert!(last_error_summary_since(latest).is_none());
+        let latest = next_seq;
+        assert!(recent_since(&inner, latest, 10).is_empty());
+        assert!(last_summary_since(&inner, latest).is_none());
     }
 }

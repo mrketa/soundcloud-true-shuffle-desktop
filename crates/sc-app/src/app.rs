@@ -2346,9 +2346,13 @@ impl App {
                     self.cancel_drm_standby();
                     let preempt_ok = if let Some(engine) = self.engine.as_mut() {
                         let tel = engine.telemetry();
+                        let was_playing = tel.playing;
                         let baseline_preempts = tel.preempt_swaps;
                         let baseline_rejected = tel.standby_rejected;
                         if engine.preempt_to_standby().is_ok() {
+                            if !was_playing {
+                                let _ = engine.resume();
+                            }
                             self.swap_baseline_preempts = Some(baseline_preempts);
                             self.swap_baseline_xfades = None;
                             self.swap_baseline_rejected = Some(baseline_rejected);
@@ -4704,6 +4708,12 @@ impl App {
         }
     }
 
+    fn fail_drm_standby(&mut self) {
+        let failed_track_id = self.drm_standby_track_id;
+        self.cancel_drm_standby();
+        self.drm_cue_failed_for = failed_track_id.map(|id| (self.playback_generation, id));
+    }
+
     fn stop_drm_deck_per_policy(&mut self) {
         self.drm_fade_out_gen = None;
         self.drm_fade_out_deadline = None;
@@ -6263,7 +6273,7 @@ impl App {
                     "drm",
                     format!("standby/idle DRM error (gen={err_gen}): {safe_err}"),
                 );
-                self.cancel_drm_standby();
+                self.fail_drm_standby();
             }
             if self.drm_fade_out_deadline.is_some()
                 && (err_gen == 0 || self.drm_fade_out_gen == Some(err_gen))
@@ -15882,5 +15892,26 @@ mod tests {
         assert!(!app.expected_playing);
         assert!(app.playback_notice.is_none());
         assert_eq!(app.current_track.as_ref().map(|t| t.id), Some(late_id));
+    }
+
+    #[test]
+    fn fail_drm_standby_preserves_cue_failed_marker_for_failed_track() {
+        let mut app = test_app();
+        app.playback_generation = 7;
+        app.drm_standby_track_id = Some(42);
+        app.drm_standby_gen = Some(9);
+        app.drm_standby_cued = true;
+        app.drm_standby_duration = 120.0;
+
+        app.fail_drm_standby();
+        assert_eq!(app.drm_standby_track_id, None);
+        assert_eq!(app.drm_standby_gen, None);
+        assert!(!app.drm_standby_cued);
+        assert_eq!(app.drm_standby_duration, 0.0);
+        assert_eq!(app.drm_cue_failed_for, Some((7, 42)));
+
+        // When no standby track was active, the failed marker clears to None.
+        app.fail_drm_standby();
+        assert_eq!(app.drm_cue_failed_for, None);
     }
 }

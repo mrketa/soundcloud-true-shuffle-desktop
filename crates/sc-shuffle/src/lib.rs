@@ -984,8 +984,9 @@ impl TrueShuffleQueue {
 
         self.order = new_order;
         self.play_next_count = 0;
+        self.current_removed = false;
+        self.current_removed_is_play_next = false;
         self.current_index = if self.order.is_empty() {
-            self.current_removed = false;
             None
         } else if let Some(cid) = prev_cur_id
             && let Some(pos) = self.order.iter().position(|&id| id == cid)
@@ -1358,6 +1359,22 @@ mod tests {
         empty.reorder_by_ids(&[1, 2]);
         assert!(empty.is_empty());
         assert_eq!(empty.current_index(), None);
+
+        // Clearing stale current_removed / current_removed_is_play_next on non-empty reorder.
+        let mut removed = TrueShuffleQueue::new(false);
+        removed.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![make_track(1, "T1", "A"), make_track(2, "T2", "A")],
+            Some(1),
+        );
+        assert!(removed.play_next(make_track(3, "PN", "A")));
+        assert_eq!(removed.remove_at(0).unwrap().id, 1);
+        assert!(removed.current_removed);
+        assert!(removed.current_removed_is_play_next);
+        removed.reorder_by_ids(&[2, 3]);
+        assert!(!removed.current_removed);
+        assert!(!removed.current_removed_is_play_next);
     }
 
     #[test]
