@@ -25,9 +25,10 @@ use tokio::sync::watch;
 
 use crate::net::{FetchOptions, NetClient};
 use crate::protocol::{
-    ActionLocation, ScriptActionSpec, ScriptCommand, ScriptEvent, ScriptManagerUiSnapshot,
-    ScriptManifest, ScriptPermission, ScriptRuntimeInfo, ScriptSettingKind, ScriptSettingSpec,
-    ScriptSettingValue, ScriptStateSnapshot, ScriptStatsInfo, parse_manifest, sanitize_script_id,
+    ActionLocation, SCRIPT_API_VERSION, ScriptActionSpec, ScriptAudioLevels, ScriptCommand,
+    ScriptEvent, ScriptManagerUiSnapshot, ScriptManifest, ScriptPermission, ScriptRuntimeInfo,
+    ScriptSettingKind, ScriptSettingSpec, ScriptSettingValue, ScriptStateSnapshot, ScriptStatsInfo,
+    parse_manifest, sanitize_script_id, validate_script_shortcut,
 };
 use crate::spec::EXAMPLE_SCRIPTS;
 use crate::storage::{MAX_SCRIPT_ID_LEN, ScriptStorage};
@@ -44,6 +45,9 @@ const MAX_ACTIONS_PER_SCRIPT: usize = 32;
 const MAX_SETTINGS_PER_SCRIPT: usize = 64;
 const MAX_SELECT_OPTIONS: usize = 128;
 const MAX_QUEUE_ORDER_LEN: usize = 10_000;
+const MAX_ADD_TRACKS_LEN: usize = 500;
+const MAX_CLIPBOARD_BYTES: usize = 16 * 1024;
+const MAX_PENDING_SEARCH_CALLBACKS: usize = 64;
 const MAX_LISTENERS_PER_EVENT: usize = 64;
 const MAX_JOBS_PER_TURN: usize = 1_000;
 const MAX_QUEUED_JOBS: usize = 2_000;
@@ -142,6 +146,17 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     } else {
         raw.chars().take(max_chars).collect()
     }
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -397,6 +412,11 @@ impl ScriptManagerHandle {
         bridge.latest_snapshot = snapshot;
     }
 
+    pub fn update_audio_levels(&self, levels: ScriptAudioLevels) {
+        let mut bridge = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        bridge.latest_snapshot.audio_levels = levels;
+    }
+
     pub fn emit_event(&self, event: ScriptEvent) {
         if let Some(worker) = &self.worker {
             let _ = worker.tx.send(VmMsg::Event(event));
@@ -475,6 +495,8 @@ struct ScriptHostState {
     cmd_window: VecDeque<Instant>,
     timers: BTreeMap<u64, TimerMeta>,
     next_timer_id: u64,
+    next_search_id: u64,
+    pending_search_ids: VecDeque<String>,
 }
 
 impl ScriptHostState {
@@ -539,6 +561,15 @@ impl ScriptHostState {
             .latest_snapshot
             .clone()
     }
+
+    fn audio_levels_copy(&self) -> ScriptAudioLevels {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest_snapshot
+            .audio_levels
+            .clone()
+    }
 }
 
 #[derive(Clone)]
@@ -558,6 +589,7 @@ struct CallbackRegistry {
     host: HostHandle,
     handlers: JsObject,
     timers: JsObject,
+    search_callbacks: JsObject,
 }
 
 impl Finalize for CallbackRegistry {}
@@ -567,6 +599,7 @@ unsafe impl Trace for CallbackRegistry {
     boa_engine::gc::custom_trace!(this, mark, {
         mark(&this.handlers);
         mark(&this.timers);
+        mark(&this.search_callbacks);
     });
 }
 
@@ -587,6 +620,7 @@ struct ActiveScript {
     host: HostHandle,
     handlers_obj: JsObject,
     timers_obj: JsObject,
+    search_callbacks_obj: JsObject,
     source_hash: String,
     init_succeeded: bool,
 }
@@ -611,27 +645,34 @@ impl ActiveScript {
         if !self.init_succeeded {
             return;
         }
-        let (event_name, required_perm) = match event {
-            ScriptEvent::TrackChanged { .. } => ("track_changed", ScriptPermission::PlaybackRead),
-            ScriptEvent::PlaybackStateChanged { .. } => {
-                ("playback_state_changed", ScriptPermission::PlaybackRead)
-            }
-            ScriptEvent::TrackProgress { .. } => ("track_progress", ScriptPermission::PlaybackRead),
-            ScriptEvent::QueueChanged { .. } => ("queue_changed", ScriptPermission::QueueRead),
-            ScriptEvent::VolumeChanged { .. } => ("volume_changed", ScriptPermission::PlaybackRead),
-            ScriptEvent::AudioSettingsChanged { .. } => {
-                ("audio_settings_changed", ScriptPermission::PlaybackRead)
-            }
-            ScriptEvent::ThemeChanged { .. } => ("theme_changed", ScriptPermission::PlaybackRead),
-            ScriptEvent::ActionTriggered { .. } => ("action_triggered", ScriptPermission::UiActions),
-            ScriptEvent::SettingChanged { .. } => ("setting_changed", ScriptPermission::UiActions),
+        let event_name = event.event_name();
+        let required_perm = match event {
+            ScriptEvent::TrackChanged { .. }
+            | ScriptEvent::TrackEnded { .. }
+            | ScriptEvent::PlaybackStateChanged { .. }
+            | ScriptEvent::TrackProgress { .. }
+            | ScriptEvent::VolumeChanged { .. }
+            | ScriptEvent::AudioSettingsChanged { .. }
+            | ScriptEvent::AudioLevels { .. }
+            | ScriptEvent::DjSpoke { .. }
+            | ScriptEvent::ThemeChanged { .. } => ScriptPermission::PlaybackRead,
+            ScriptEvent::QueueChanged { .. } => ScriptPermission::QueueRead,
+            ScriptEvent::SearchResults { .. } => ScriptPermission::LibraryRead,
+            ScriptEvent::ActionTriggered { .. }
+            | ScriptEvent::HotkeyTriggered { .. }
+            | ScriptEvent::SettingChanged { .. } => ScriptPermission::UiActions,
         };
         if !self.host.0.borrow().has_permission(required_perm) {
             return;
         }
 
-        let handlers = self.collect_handlers(event_name);
-        if handlers.is_empty() {
+        let search_callback = if let ScriptEvent::SearchResults { request_id, .. } = event {
+            self.take_search_callback(request_id)
+        } else {
+            None
+        };
+        let handlers = self.collect_handlers_and_prune_once(event_name);
+        if search_callback.is_none() && handlers.is_empty() {
             return;
         }
 
@@ -658,6 +699,12 @@ impl ActiveScript {
             }
         };
 
+        if let Some(cb) = search_callback
+            && let Err(err) = cb.call(&JsValue::undefined(), &[payload.clone()], &mut self.context)
+        {
+            self.record_js_error("search callback", &err);
+        }
+
         for handler in handlers {
             if let Err(err) = handler.call(&JsValue::undefined(), &[payload.clone()], &mut self.context)
             {
@@ -667,9 +714,30 @@ impl ActiveScript {
         self.flush_jobs();
     }
 
-    fn collect_handlers(&mut self, event_name: &str) -> Vec<JsObject> {
+    fn take_search_callback(&mut self, request_id: &str) -> Option<JsObject> {
+        let key = js_string!(request_id);
+        let cb = self
+            .search_callbacks_obj
+            .get(key.clone(), &mut self.context)
+            .ok()
+            .and_then(|v| v.as_object())
+            .filter(JsObject::is_callable);
+        if cb.is_some() {
+            let _ = self
+                .search_callbacks_obj
+                .delete_property_or_throw(key, &mut self.context);
+            self.host
+                .0
+                .borrow_mut()
+                .pending_search_ids
+                .retain(|id| id != request_id);
+        }
+        cb
+    }
+
+    fn collect_handlers_and_prune_once(&mut self, event_name: &str) -> Vec<JsObject> {
         let key = js_string!(event_name);
-        let Ok(val) = self.handlers_obj.get(key, &mut self.context) else {
+        let Ok(val) = self.handlers_obj.get(key.clone(), &mut self.context) else {
             return Vec::new();
         };
         let Some(obj) = val.as_object() else {
@@ -682,13 +750,44 @@ impl ActiveScript {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(len as usize);
+        let mut remaining = Vec::with_capacity(len as usize);
+        let mut pruned_any = false;
+
         for i in 0..len {
-            if let Ok(item) = arr.get(i, &mut self.context)
-                && let Some(func) = item.as_object()
-                && func.is_callable()
-            {
-                out.push(func.clone());
+            let Ok(item) = arr.get(i, &mut self.context) else {
+                continue;
+            };
+            let Some(entry) = item.as_object() else {
+                continue;
+            };
+            let Ok(fn_val) = entry.get(js_string!("fn"), &mut self.context) else {
+                continue;
+            };
+            let Some(func) = fn_val.as_object() else {
+                continue;
+            };
+            if !func.is_callable() {
+                continue;
             }
+            let is_once = entry
+                .get(js_string!("once"), &mut self.context)
+                .map(|v| v.to_boolean())
+                .unwrap_or(false);
+            out.push(func.clone());
+            if is_once {
+                pruned_any = true;
+            } else {
+                remaining.push(entry.clone());
+            }
+        }
+
+        if pruned_any && let Ok(next_arr) = JsArray::new(&mut self.context) {
+            for entry in remaining {
+                let _ = next_arr.push(entry, &mut self.context);
+            }
+            let _ = self
+                .handlers_obj
+                .set(key, next_arr, true, &mut self.context);
         }
         out
     }
@@ -810,6 +909,7 @@ fn run_vm_thread(
             Ok(VmMsg::Event(event)) => {
                 match &event {
                     ScriptEvent::ActionTriggered { script_id, .. }
+                    | ScriptEvent::HotkeyTriggered { script_id, .. }
                     | ScriptEvent::SettingChanged { script_id, .. } => {
                         if let Some(rec) = records.get_mut(script_id)
                             && let Some(active) = rec.active.as_mut()
@@ -1081,6 +1181,7 @@ fn build_failed_script(
     apply_runtime_limits(&mut context);
     let handlers_obj = JsObject::with_null_proto();
     let timers_obj = JsObject::with_null_proto();
+    let search_callbacks_obj = JsObject::with_null_proto();
     let permissions = manifest.permissions.iter().copied().collect();
     let host = HostHandle(Rc::new(RefCell::new(ScriptHostState {
         manifest,
@@ -1098,6 +1199,8 @@ fn build_failed_script(
         cmd_window: VecDeque::new(),
         timers: BTreeMap::new(),
         next_timer_id: 1,
+        next_search_id: 1,
+        pending_search_ids: VecDeque::new(),
     })));
     host.0.borrow_mut().push_error(error_message);
     ActiveScript {
@@ -1105,6 +1208,7 @@ fn build_failed_script(
         host,
         handlers_obj,
         timers_obj,
+        search_callbacks_obj,
         source_hash: String::new(),
         init_succeeded: false,
     }
@@ -1163,6 +1267,8 @@ fn load_active_script(
         cmd_window: VecDeque::new(),
         timers: BTreeMap::new(),
         next_timer_id: 1,
+        next_search_id: 1,
+        pending_search_ids: VecDeque::new(),
     })));
     if let Some(err) = storage_load_err {
         host.0
@@ -1172,10 +1278,12 @@ fn load_active_script(
 
     let handlers_obj = JsObject::with_null_proto();
     let timers_obj = JsObject::with_null_proto();
+    let search_callbacks_obj = JsObject::with_null_proto();
     let registry = CallbackRegistry {
         host: host.clone(),
         handlers: handlers_obj.clone(),
         timers: timers_obj.clone(),
+        search_callbacks: search_callbacks_obj.clone(),
     };
 
     if let Err(err) = install_script_globals(&mut context, &host, &registry) {
@@ -1184,6 +1292,7 @@ fn load_active_script(
             host,
             handlers_obj,
             timers_obj,
+            search_callbacks_obj,
             source_hash,
             init_succeeded: false,
         };
@@ -1196,6 +1305,7 @@ fn load_active_script(
         host,
         handlers_obj,
         timers_obj,
+        search_callbacks_obj,
         source_hash,
         init_succeeded: true,
     };
@@ -1285,7 +1395,12 @@ fn required_usize(args: &[JsValue], idx: usize, name: &str, ctx: &mut Context) -
     Ok(n as usize)
 }
 
-fn parse_u64_array(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u64>> {
+fn parse_u64_array(
+    val: &JsValue,
+    max_len: usize,
+    label: &str,
+    ctx: &mut Context,
+) -> JsResult<Vec<u64>> {
     let Some(obj) = val.as_object() else {
         return Err(JsNativeError::typ()
             .with_message("Expected an array of numbers")
@@ -1293,11 +1408,9 @@ fn parse_u64_array(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u64>> {
     };
     let arr = JsArray::from_object(obj.clone())?;
     let len = arr.length(ctx)?;
-    if len > MAX_QUEUE_ORDER_LEN as u64 {
+    if len > max_len as u64 {
         return Err(JsNativeError::range()
-            .with_message(format!(
-                "Queue order exceeds max {MAX_QUEUE_ORDER_LEN} items"
-            ))
+            .with_message(format!("{label} exceeds max {max_len} items"))
             .into());
     }
     let mut out = Vec::with_capacity(len as usize);
@@ -1311,6 +1424,119 @@ fn parse_u64_array(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u64>> {
         out.push(n as u64);
     }
     Ok(out)
+}
+
+fn parse_eq_bands(val: &JsValue, api: &str, ctx: &mut Context) -> JsResult<[f32; 5]> {
+    let Some(obj) = val.as_object() else {
+        return Err(JsNativeError::typ()
+            .with_message(format!("{api} requires a 5-element number array"))
+            .into());
+    };
+    let arr = JsArray::from_object(obj.clone())?;
+    if arr.length(ctx)? != 5 {
+        return Err(JsNativeError::range()
+            .with_message(format!("{api} requires exactly 5 bands"))
+            .into());
+    }
+    let mut bands_db = [0.0f32; 5];
+    for (i, slot) in bands_db.iter_mut().enumerate() {
+        let n = arr.get(i as u64, ctx)?.to_number(ctx)?;
+        if !n.is_finite() {
+            return Err(JsNativeError::typ()
+                .with_message("EQ band values must be finite numbers")
+                .into());
+        }
+        *slot = n.clamp(-12.0, 12.0) as f32;
+    }
+    Ok(bands_db)
+}
+
+fn register_event_listener(
+    args: &[JsValue],
+    registry: &CallbackRegistry,
+    ctx: &mut Context,
+    once: bool,
+) -> JsResult<JsValue> {
+    let event_name = required_string(args, 0, "event", ctx)?;
+    let cb_val = args.get_or_undefined(1);
+    let Some(cb_obj) = cb_val.as_object() else {
+        return Err(JsNativeError::typ()
+            .with_message("Event handler must be a function")
+            .into());
+    };
+    if !cb_obj.is_callable() {
+        return Err(JsNativeError::typ()
+            .with_message("Event handler must be a function")
+            .into());
+    }
+    let key = js_string!(event_name);
+    let existing = registry.handlers.get(key.clone(), ctx)?;
+    let arr = if let Some(obj) = existing.as_object()
+        && let Ok(arr) = JsArray::from_object(obj.clone())
+    {
+        arr
+    } else {
+        let arr = JsArray::new(ctx)?;
+        registry.handlers.set(key, arr.clone(), true, ctx)?;
+        arr
+    };
+    if arr.length(ctx)? >= MAX_LISTENERS_PER_EVENT as u64 {
+        return Err(JsNativeError::range()
+            .with_message(format!(
+                "Event listener limit exceeded (max {MAX_LISTENERS_PER_EVENT} per event)"
+            ))
+            .into());
+    }
+    let entry = JsObject::with_null_proto();
+    entry.set(js_string!("fn"), cb_obj.clone(), true, ctx)?;
+    entry.set(js_string!("once"), JsValue::from(once), true, ctx)?;
+    arr.push(entry, ctx)?;
+    Ok(JsValue::undefined())
+}
+
+fn remove_event_listener(
+    args: &[JsValue],
+    registry: &CallbackRegistry,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let event_name = required_string(args, 0, "event", ctx)?;
+    let cb_val = args.get_or_undefined(1);
+    let Some(cb_obj) = cb_val.as_object() else {
+        return Err(JsNativeError::typ()
+            .with_message("Event handler must be a function")
+            .into());
+    };
+    if !cb_obj.is_callable() {
+        return Err(JsNativeError::typ()
+            .with_message("Event handler must be a function")
+            .into());
+    }
+    let key = js_string!(event_name);
+    let existing = registry.handlers.get(key.clone(), ctx)?;
+    let Some(obj) = existing.as_object() else {
+        return Ok(JsValue::undefined());
+    };
+    let Ok(arr) = JsArray::from_object(obj.clone()) else {
+        return Ok(JsValue::undefined());
+    };
+    let len = arr.length(ctx)?;
+    let next_arr = JsArray::new(ctx)?;
+    for i in 0..len {
+        let item = arr.get(i, ctx)?;
+        let keep = if let Some(entry) = item.as_object() {
+            let fn_val = entry.get(js_string!("fn"), ctx)?;
+            !fn_val
+                .as_object()
+                .is_some_and(|stored| JsObject::equals(&stored, &cb_obj))
+        } else {
+            false
+        };
+        if keep {
+            next_arr.push(item, ctx)?;
+        }
+    }
+    registry.handlers.set(key, next_arr, true, ctx)?;
+    Ok(JsValue::undefined())
 }
 
 fn parse_setting_kind(val: &JsValue, ctx: &mut Context) -> JsResult<ScriptSettingKind> {
@@ -1588,6 +1814,10 @@ fn install_script_globals(
                             "sc.playback.getState",
                         )?;
                         let mut s = state.snapshot_copy();
+                        if !state.has_permission(ScriptPermission::PlaybackRead) {
+                            s.waveform.clear();
+                            s.audio_levels = ScriptAudioLevels::default();
+                        }
                         if !state.has_permission(ScriptPermission::QueueRead) {
                             s.queue.clear();
                             s.current_index = None;
@@ -1598,6 +1828,8 @@ fn install_script_globals(
                             s.playlists.clear();
                             s.feed.clear();
                             s.stats = ScriptStatsInfo::default();
+                            s.top_tracks.clear();
+                            s.playlist_tracks.clear();
                         }
                         s
                     };
@@ -1606,6 +1838,24 @@ fn install_script_globals(
                 host.clone(),
             ),
             js_string!("getState"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, ctx| {
+                    let waveform = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::PlaybackRead,
+                            "sc.playback.getWaveform",
+                        )?;
+                        state.snapshot_copy().waveform
+                    };
+                    struct_to_js(&waveform, ctx)
+                },
+                host.clone(),
+            ),
+            js_string!("getWaveform"),
             0,
         )
         .function(
@@ -1989,6 +2239,64 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
+                    let track_id = required_u64(args, 0, "trackId", ctx)?;
+                    h.0.borrow_mut().enqueue_command(ScriptCommand::QueueAppend {
+                        track_ids: vec![track_id],
+                    })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("append"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let track_ids = parse_u64_array(
+                        args.get_or_undefined(0),
+                        MAX_ADD_TRACKS_LEN,
+                        "Queue addTracks",
+                        ctx,
+                    )?;
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::QueueAppend { track_ids })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("addTracks"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let playlist_id = required_u64(args, 0, "playlistId", ctx)?;
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::QueueMergePlaylist { playlist_id })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("mergePlaylist"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let index = required_usize(args, 0, "index", ctx)?;
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::QueueJumpTo { index })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("jumpTo"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
                     let from = required_usize(args, 0, "from", ctx)?;
                     let to = required_usize(args, 1, "to", ctx)?;
                     h.0.borrow_mut()
@@ -2028,7 +2336,12 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
-                    let track_ids = parse_u64_array(args.get_or_undefined(0), ctx)?;
+                    let track_ids = parse_u64_array(
+                        args.get_or_undefined(0),
+                        MAX_QUEUE_ORDER_LEN,
+                        "Queue order",
+                        ctx,
+                    )?;
                     h.0.borrow_mut()
                         .enqueue_command(ScriptCommand::QueueSetOrder { track_ids })?;
                     Ok(JsValue::undefined())
@@ -2066,6 +2379,42 @@ fn install_script_globals(
                 host.clone(),
             ),
             js_string!("getEq"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, ctx| {
+                    let presets = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::PlaybackRead,
+                            "sc.audio.getEqPresets",
+                        )?;
+                        state.snapshot_copy().eq_presets
+                    };
+                    struct_to_js(&presets, ctx)
+                },
+                host.clone(),
+            ),
+            js_string!("getEqPresets"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, ctx| {
+                    let levels = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::PlaybackRead,
+                            "sc.audio.getLevels",
+                        )?;
+                        state.audio_levels_copy()
+                    };
+                    struct_to_js(&levels, ctx)
+                },
+                host.clone(),
+            ),
+            js_string!("getLevels"),
             0,
         )
         .function(
@@ -2171,27 +2520,7 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
-                    let Some(obj) = args.get_or_undefined(0).as_object() else {
-                        return Err(JsNativeError::typ()
-                            .with_message("setEqBands requires a 5-element number array")
-                            .into());
-                    };
-                    let arr = JsArray::from_object(obj.clone())?;
-                    if arr.length(ctx)? != 5 {
-                        return Err(JsNativeError::range()
-                            .with_message("setEqBands requires exactly 5 bands")
-                            .into());
-                    }
-                    let mut bands_db = [0.0f32; 5];
-                    for (i, slot) in bands_db.iter_mut().enumerate() {
-                        let n = arr.get(i as u64, ctx)?.to_number(ctx)?;
-                        if !n.is_finite() {
-                            return Err(JsNativeError::typ()
-                                .with_message("EQ band values must be finite numbers")
-                                .into());
-                        }
-                        *slot = n.clamp(-12.0, 12.0) as f32;
-                    }
+                    let bands_db = parse_eq_bands(args.get_or_undefined(0), "setEqBands", ctx)?;
                     h.0.borrow_mut()
                         .enqueue_command(ScriptCommand::SetEqBands { bands_db })?;
                     Ok(JsValue::undefined())
@@ -2217,6 +2546,26 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
+                    let raw_name = required_string(args, 0, "name", ctx)?;
+                    let name = truncate_chars(raw_name.trim(), 64);
+                    if name.is_empty() {
+                        return Err(JsNativeError::range()
+                            .with_message("EQ preset name must not be empty")
+                            .into());
+                    }
+                    let bands_db = parse_eq_bands(args.get_or_undefined(1), "saveEqPreset", ctx)?;
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SaveEqPreset { name, bands_db })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("saveEqPreset"),
+            2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
                     let enabled = args.get_or_undefined(0).to_boolean();
                     let duration_secs = if args.get_or_undefined(1).is_null_or_undefined() {
                         None
@@ -2224,16 +2573,92 @@ fn install_script_globals(
                         let n = required_f64(args, 1, "durationSecs", ctx)?;
                         Some(n.clamp(0.5, 30.0) as f32)
                     };
-                    h.0.borrow_mut().enqueue_command(ScriptCommand::SetCrossfade {
-                        enabled,
-                        duration_secs,
-                    })?;
+                    let opts_val = args.get_or_undefined(2);
+                    let cmd = if opts_val.is_null_or_undefined() {
+                        ScriptCommand::SetCrossfade {
+                            enabled,
+                            duration_secs,
+                        }
+                    } else if let Some(opts_obj) = opts_val.as_object() {
+                        let curve_val = opts_obj.get(js_string!("curve"), ctx)?;
+                        let curve = if curve_val.is_null_or_undefined() {
+                            None
+                        } else {
+                            Some(truncate_chars(
+                                &curve_val.to_string(ctx)?.to_std_string_escaped(),
+                                32,
+                            ))
+                        };
+                        let split_val = opts_obj.get(js_string!("split_enabled"), ctx)?;
+                        let split_enabled = if split_val.is_null_or_undefined() {
+                            None
+                        } else {
+                            Some(split_val.to_boolean())
+                        };
+                        let fade_in_val = opts_obj.get(js_string!("fade_in_secs"), ctx)?;
+                        let fade_in_secs = if fade_in_val.is_null_or_undefined() {
+                            None
+                        } else {
+                            let n = fade_in_val.to_number(ctx)?;
+                            if !n.is_finite() {
+                                return Err(JsNativeError::typ()
+                                    .with_message("fade_in_secs must be a finite number")
+                                    .into());
+                            }
+                            Some(n.clamp(0.5, 30.0) as f32)
+                        };
+                        let fade_out_val = opts_obj.get(js_string!("fade_out_secs"), ctx)?;
+                        let fade_out_secs = if fade_out_val.is_null_or_undefined() {
+                            None
+                        } else {
+                            let n = fade_out_val.to_number(ctx)?;
+                            if !n.is_finite() {
+                                return Err(JsNativeError::typ()
+                                    .with_message("fade_out_secs must be a finite number")
+                                    .into());
+                            }
+                            Some(n.clamp(0.5, 30.0) as f32)
+                        };
+                        ScriptCommand::SetCrossfadeAdvanced {
+                            enabled: Some(enabled),
+                            duration_secs,
+                            curve,
+                            split_enabled,
+                            fade_in_secs,
+                            fade_out_secs,
+                        }
+                    } else {
+                        return Err(JsNativeError::typ()
+                            .with_message("Crossfade options must be an object")
+                            .into());
+                    };
+                    h.0.borrow_mut().enqueue_command(cmd)?;
                     Ok(JsValue::undefined())
                 },
                 host.clone(),
             ),
             js_string!("setCrossfade"),
-            2,
+            3,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let curve = truncate_chars(&required_string(args, 0, "curve", ctx)?, 32);
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SetCrossfadeAdvanced {
+                            enabled: None,
+                            duration_secs: None,
+                            curve: Some(curve),
+                            split_enabled: None,
+                            fade_in_secs: None,
+                            fade_out_secs: None,
+                        })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("setCrossfadeCurve"),
+            1,
         )
         .function(
             NativeFunction::from_copy_closure_with_captures(
@@ -2320,6 +2745,38 @@ fn install_script_globals(
         )
         .function(
             NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let playlist_id = required_u64(args, 0, "playlistId", ctx)?;
+                    let loaded = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::LibraryRead,
+                            "sc.library.getPlaylistTracks",
+                        )?;
+                        let tracks = state
+                            .snapshot_copy()
+                            .playlist_tracks
+                            .get(&playlist_id)
+                            .cloned();
+                        if tracks.is_none() {
+                            state.enqueue_command(ScriptCommand::LibraryLoadPlaylist {
+                                playlist_id,
+                            })?;
+                        }
+                        tracks
+                    };
+                    match loaded {
+                        Some(tracks) => struct_to_js(&tracks, ctx),
+                        None => Ok(JsValue::null()),
+                    }
+                },
+                host.clone(),
+            ),
+            js_string!("getPlaylistTracks"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
                 |_, _, h, ctx| {
                     let feed = {
                         let mut state = h.0.borrow_mut();
@@ -2353,6 +2810,120 @@ fn install_script_globals(
             ),
             js_string!("getStats"),
             0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let limit = if args.get_or_undefined(0).is_null_or_undefined() {
+                        None
+                    } else {
+                        Some(required_usize(args, 0, "limit", ctx)?)
+                    };
+                    let mut top = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::LibraryRead,
+                            "sc.library.getTopTracks",
+                        )?;
+                        state.snapshot_copy().top_tracks
+                    };
+                    if let Some(lim) = limit {
+                        top.truncate(lim);
+                    }
+                    struct_to_js(&top, ctx)
+                },
+                host.clone(),
+            ),
+            js_string!("getTopTracks"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reg, ctx| {
+                    let raw_query = required_string(args, 0, "query", ctx)?;
+                    let query = truncate_chars(raw_query.trim(), 200);
+                    if query.is_empty() {
+                        return Err(JsNativeError::range()
+                            .with_message("Search query must not be empty")
+                            .into());
+                    }
+
+                    let arg1 = args.get_or_undefined(1);
+                    let (limit, callback) = if arg1.is_null_or_undefined() {
+                        (None, None)
+                    } else if let Some(obj) = arg1.as_object() {
+                        if !obj.is_callable() {
+                            return Err(JsNativeError::typ()
+                                .with_message("Search callback must be a function")
+                                .into());
+                        }
+                        (None, Some(obj.clone()))
+                    } else if arg1.is_number() {
+                        let n = required_usize(args, 1, "limit", ctx)?;
+                        let arg2 = args.get_or_undefined(2);
+                        let cb = if arg2.is_null_or_undefined() {
+                            None
+                        } else if let Some(obj) = arg2.as_object()
+                            && obj.is_callable()
+                        {
+                            Some(obj.clone())
+                        } else {
+                            return Err(JsNativeError::typ()
+                                .with_message("Search callback must be a function")
+                                .into());
+                        };
+                        (Some(n.clamp(1, 25)), cb)
+                    } else {
+                        return Err(JsNativeError::typ()
+                            .with_message("Search callback must be a function")
+                            .into());
+                    };
+
+                    let (request_id, evicted_id) = {
+                        let mut state = reg.host.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::LibraryRead,
+                            "sc.library.search",
+                        )?;
+                        let seq = state.next_search_id;
+                        state.next_search_id = state.next_search_id.wrapping_add(1).max(1);
+                        let request_id = format!("{}-search-{seq}", state.manifest.id);
+                        state.enqueue_command(ScriptCommand::LibrarySearch {
+                            request_id: request_id.clone(),
+                            query,
+                            limit,
+                        })?;
+                        let evicted = if callback.is_some() {
+                            let ev = if state.pending_search_ids.len()
+                                >= MAX_PENDING_SEARCH_CALLBACKS
+                            {
+                                state.pending_search_ids.pop_front()
+                            } else {
+                                None
+                            };
+                            state.pending_search_ids.push_back(request_id.clone());
+                            ev
+                        } else {
+                            None
+                        };
+                        (request_id, evicted)
+                    };
+
+                    if let Some(old_id) = evicted_id {
+                        let _ = reg
+                            .search_callbacks
+                            .delete_property_or_throw(js_string!(old_id), ctx);
+                    }
+                    if let Some(cb) = callback {
+                        reg.search_callbacks
+                            .set(js_string!(request_id.clone()), cb, true, ctx)?;
+                    }
+                    Ok(JsValue::from(js_string!(request_id)))
+                },
+                registry.clone(),
+            ),
+            js_string!("search"),
+            2,
         )
         .build();
 
@@ -2401,6 +2972,56 @@ fn install_script_globals(
         )
         .function(
             NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, _| {
+                    let mut state = h.0.borrow_mut();
+                    state.require_permission(
+                        ScriptPermission::PlaybackRead,
+                        "sc.dj.getTalkFrequency",
+                    )?;
+                    Ok(JsValue::from(js_string!(
+                        state.snapshot_copy().dj_talk_frequency
+                    )))
+                },
+                host.clone(),
+            ),
+            js_string!("getTalkFrequency"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, _| {
+                    let mut state = h.0.borrow_mut();
+                    state.require_permission(
+                        ScriptPermission::PlaybackRead,
+                        "sc.dj.getVoiceVolume",
+                    )?;
+                    Ok(JsValue::from(state.snapshot_copy().dj_voice_volume as f64))
+                },
+                host.clone(),
+            ),
+            js_string!("getVoiceVolume"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, ctx| {
+                    let voices = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::PlaybackRead,
+                            "sc.dj.getVoices",
+                        )?;
+                        state.snapshot_copy().dj_voices
+                    };
+                    struct_to_js(&voices, ctx)
+                },
+                host.clone(),
+            ),
+            js_string!("getVoices"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, _| {
                     let enabled = args.get_or_undefined(0).to_boolean();
                     h.0.borrow_mut()
@@ -2438,6 +3059,57 @@ fn install_script_globals(
             ),
             js_string!("speak"),
             2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, _| {
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::DjExpandQueue)?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("expandQueue"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, _| {
+                    let enabled = args.get_or_undefined(0).to_boolean();
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SetDjVoiceEnabled { enabled })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("setVoiceEnabled"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let frequency = truncate_chars(&required_string(args, 0, "frequency", ctx)?, 32);
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SetDjTalkFrequency { frequency })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("setTalkFrequency"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let volume = required_f64(args, 0, "volume", ctx)?.clamp(0.0, 2.0) as f32;
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SetDjVoiceVolume { volume })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("setVoiceVolume"),
+            1,
         )
         .build();
 
@@ -2531,23 +3203,54 @@ fn install_script_globals(
                         Some("track_context_menu") => ActionLocation::TrackContextMenu,
                         _ => ActionLocation::Sidebar,
                     };
+                    let shortcut_arg = if args.len() >= 4 {
+                        let raw_val = args.get_or_undefined(3);
+                        if raw_val.is_null_or_undefined() {
+                            Some(None)
+                        } else {
+                            let raw = raw_val.to_string(ctx)?.to_std_string_escaped();
+                            let Some(canonical) = validate_script_shortcut(&raw) else {
+                                return Err(JsNativeError::range()
+                                    .with_message(format!(
+                                        "Invalid or reserved shortcut: '{raw}'"
+                                    ))
+                                    .into());
+                            };
+                            Some(Some(canonical))
+                        }
+                    } else {
+                        None
+                    };
                     let mut state = h.0.borrow_mut();
                     state.require_permission(
                         ScriptPermission::UiActions,
                         "sc.ui.registerAction",
                     )?;
+                    if let Some(Some(ref canonical)) = shortcut_arg {
+                        for action in &mut state.actions {
+                            if action.action_id != action_id
+                                && action.shortcut.as_deref() == Some(canonical.as_str())
+                            {
+                                action.shortcut = None;
+                            }
+                        }
+                    }
                     let script_id = state.manifest.id.clone();
                     if let Some(existing) =
                         state.actions.iter_mut().find(|a| a.action_id == action_id)
                     {
                         existing.label = label;
                         existing.location = location;
+                        if let Some(next_shortcut) = shortcut_arg {
+                            existing.shortcut = next_shortcut;
+                        }
                     } else if state.actions.len() < MAX_ACTIONS_PER_SCRIPT {
                         state.actions.push(ScriptActionSpec {
                             script_id,
                             action_id,
                             label,
                             location,
+                            shortcut: shortcut_arg.flatten(),
                         });
                     } else {
                         return Err(JsNativeError::error()
@@ -2561,7 +3264,75 @@ fn install_script_globals(
                 host.clone(),
             ),
             js_string!("registerAction"),
-            3,
+            4,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let action_id = required_string(args, 0, "id", ctx)?;
+                    let mut state = h.0.borrow_mut();
+                    state.require_permission(
+                        ScriptPermission::UiActions,
+                        "sc.ui.unregisterAction",
+                    )?;
+                    state.actions.retain(|a| a.action_id != action_id);
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("unregisterAction"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let raw_shortcut = required_string(args, 0, "shortcut", ctx)?;
+                    let action_id = truncate_chars(&required_string(args, 1, "actionId", ctx)?, 128);
+                    let mut state = h.0.borrow_mut();
+                    state.require_permission(
+                        ScriptPermission::UiActions,
+                        "sc.ui.registerHotkey",
+                    )?;
+                    let Some(canonical) = validate_script_shortcut(&raw_shortcut) else {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Invalid or reserved shortcut: '{raw_shortcut}'"
+                            ))
+                            .into());
+                    };
+                    for action in &mut state.actions {
+                        if action.action_id != action_id
+                            && action.shortcut.as_deref() == Some(canonical.as_str())
+                        {
+                            action.shortcut = None;
+                        }
+                    }
+                    let script_id = state.manifest.id.clone();
+                    if let Some(existing) =
+                        state.actions.iter_mut().find(|a| a.action_id == action_id)
+                    {
+                        existing.shortcut = Some(canonical.clone());
+                    } else if state.actions.len() < MAX_ACTIONS_PER_SCRIPT {
+                        state.actions.push(ScriptActionSpec {
+                            script_id,
+                            action_id: action_id.clone(),
+                            label: action_id,
+                            location: ActionLocation::Sidebar,
+                            shortcut: Some(canonical.clone()),
+                        });
+                    } else {
+                        return Err(JsNativeError::error()
+                            .with_message(format!(
+                                "Action limit exceeded (max {MAX_ACTIONS_PER_SCRIPT} per script)"
+                            ))
+                            .into());
+                    }
+                    Ok(JsValue::from(js_string!(canonical)))
+                },
+                host.clone(),
+            ),
+            js_string!("registerHotkey"),
+            2,
         )
         .function(
             NativeFunction::from_copy_closure_with_captures(
@@ -2663,6 +3434,84 @@ fn install_script_globals(
                 host.clone(),
             ),
             js_string!("setStatusBadge"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let raw_text = required_string(args, 0, "text", ctx)?;
+                    let text = truncate_utf8_bytes(&raw_text, MAX_CLIPBOARD_BYTES);
+                    let mut state = h.0.borrow_mut();
+                    state.require_permission(ScriptPermission::UiClipboard, "sc.ui.copyText")?;
+                    state.enqueue_command(ScriptCommand::CopyToClipboard { text })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("copyText"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, ctx| {
+                    let target = truncate_chars(&required_string(args, 0, "target", ctx)?, 64);
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::Navigate { target })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("navigate"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, _| {
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::ToggleMiniPlayer)?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("toggleMiniPlayer"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, _| {
+                    let open = args.get_or_undefined(0).to_boolean();
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SetMiniPlayer { open })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("setMiniPlayer"),
+            1,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, h, _| {
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::ToggleQueuePanel)?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("toggleQueuePanel"),
+            0,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, h, _| {
+                    let open = args.get_or_undefined(0).to_boolean();
+                    h.0.borrow_mut()
+                        .enqueue_command(ScriptCommand::SetQueuePanel { open })?;
+                    Ok(JsValue::undefined())
+                },
+                host.clone(),
+            ),
+            js_string!("setQueuePanel"),
             1,
         )
         .build();
@@ -2878,7 +3727,19 @@ fn install_script_globals(
         )
         .build();
 
+    let script_id_js = js_string!(host.0.borrow().manifest.id.clone());
     let sc = ObjectInitializer::new(ctx)
+        .property(
+            js_string!("apiVersion"),
+            js_string!(SCRIPT_API_VERSION),
+            Attribute::READONLY,
+        )
+        .property(
+            js_string!("appVersion"),
+            js_string!(env!("CARGO_PKG_VERSION")),
+            Attribute::READONLY,
+        )
+        .property(js_string!("scriptId"), script_id_js, Attribute::READONLY)
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
@@ -2917,43 +3778,26 @@ fn install_script_globals(
         )
         .function(
             NativeFunction::from_copy_closure_with_captures(
-                |_, args, reg, ctx| {
-                    let event_name = required_string(args, 0, "event", ctx)?;
-                    let cb_val = args.get_or_undefined(1);
-                    let Some(cb_obj) = cb_val.as_object() else {
-                        return Err(JsNativeError::typ()
-                            .with_message("Event handler must be a function")
-                            .into());
-                    };
-                    if !cb_obj.is_callable() {
-                        return Err(JsNativeError::typ()
-                            .with_message("Event handler must be a function")
-                            .into());
-                    }
-                    let key = js_string!(event_name);
-                    let existing = reg.handlers.get(key.clone(), ctx)?;
-                    let arr = if let Some(obj) = existing.as_object()
-                        && let Ok(arr) = JsArray::from_object(obj.clone())
-                    {
-                        arr
-                    } else {
-                        let arr = JsArray::new(ctx)?;
-                        reg.handlers.set(key, arr.clone(), true, ctx)?;
-                        arr
-                    };
-                    if arr.length(ctx)? >= MAX_LISTENERS_PER_EVENT as u64 {
-                        return Err(JsNativeError::range()
-                            .with_message(format!(
-                                "Event listener limit exceeded (max {MAX_LISTENERS_PER_EVENT} per event)"
-                            ))
-                            .into());
-                    }
-                    arr.push(cb_obj.clone(), ctx)?;
-                    Ok(JsValue::undefined())
-                },
+                |_, args, reg, ctx| register_event_listener(args, reg, ctx, false),
                 registry.clone(),
             ),
             js_string!("on"),
+            2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reg, ctx| remove_event_listener(args, reg, ctx),
+                registry.clone(),
+            ),
+            js_string!("off"),
+            2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reg, ctx| register_event_listener(args, reg, ctx, true),
+                registry.clone(),
+            ),
+            js_string!("once"),
             2,
         )
         .property(js_string!("playback"), playback, Attribute::READONLY)
@@ -3264,13 +4108,24 @@ sc.on("setting_changed", (e) => {
         });
         assert!(loaded, "example scripts failed init: {:?}", mgr.ui_snapshot());
 
-        // Exercise auto-skip-short-tracks and custom-dj-announcer callbacks.
+        // Exercise auto-skip-short-tracks, custom-dj-announcer, and smart-scrobble-and-copy callbacks.
         mgr.emit_event(ScriptEvent::TrackChanged {
-            track: snap.current_track,
+            track: snap.current_track.clone(),
+        });
+        mgr.emit_event(ScriptEvent::TrackEnded {
+            track: snap.current_track.clone().unwrap(),
+            completed: true,
+            skipped: false,
+            listened_secs: 45.0,
         });
         mgr.trigger_action(
             "custom-dj-announcer".to_string(),
             "announce_track".to_string(),
+            None,
+        );
+        mgr.trigger_action(
+            "smart-scrobble-and-copy".to_string(),
+            "copy_now_playing".to_string(),
             None,
         );
 
@@ -3281,11 +4136,21 @@ sc.on("setting_changed", (e) => {
             }
             seen.contains(&ScriptCommand::Next)
                 && seen.iter().any(|c| matches!(c, ScriptCommand::DjSpeak { .. }))
+                && seen
+                    .iter()
+                    .any(|c| matches!(c, ScriptCommand::CopyToClipboard { text } if text.contains("Short Track")))
         });
         assert!(callbacks_ok, "example callbacks did not emit expected commands: {seen:?}");
 
         let ui = mgr.ui_snapshot();
         assert!(ui.scripts.iter().all(|s| s.error.is_none()), "runtime errors: {ui:?}");
+        assert!(
+            ui.actions
+                .iter()
+                .any(|a| a.action_id == "copy_now_playing" && a.shortcut.as_deref() == Some("Ctrl+Shift+C")),
+            "smart-scrobble-and-copy should register Ctrl+Shift+C hotkey: {:?}",
+            ui.actions
+        );
 
         mgr.shutdown();
         let _ = fs::remove_dir_all(&dir);
@@ -3563,6 +4428,666 @@ sc.on("setting_changed", (e) => { sc.ui.toast(e.key + ":" + JSON.stringify(e.val
         });
         assert!(got_valid, "expected valid setting toast; got {seen:?}");
         assert_eq!(seen.len(), 1, "invalid updates should not emit events: {seen:?}");
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_constants_off_once_and_new_events() {
+        let dir = make_temp_dir("v2-events");
+        fs::write(
+            dir.join("ev.js"),
+            r#"// @name Events V2
+// @permissions playback:read, ui:actions
+sc.log(JSON.stringify({
+  api: sc.apiVersion,
+  app: sc.appVersion,
+  id: sc.scriptId,
+}));
+
+let onceCount = 0;
+let onCount = 0;
+let removedCount = 0;
+
+function onRemoved() { removedCount++; }
+sc.on("playback_state_changed", onRemoved);
+sc.off("playback_state_changed", onRemoved);
+
+function onceCancelled() { onceCount += 100; }
+sc.once("playback_state_changed", onceCancelled);
+sc.off("playback_state_changed", onceCancelled);
+
+sc.once("playback_state_changed", () => {
+  onceCount++;
+  sc.ui.toast("once:" + onceCount);
+});
+sc.on("playback_state_changed", () => {
+  onCount++;
+  sc.ui.toast("on:" + onCount + ":" + removedCount);
+});
+sc.on("track_ended", (e) => {
+  sc.ui.toast("ended:" + e.track.id + ":" + e.completed + ":" + e.skipped + ":" + Math.round(e.listened_secs));
+});
+sc.on("dj_spoke", (e) => {
+  sc.ui.toast("dj:" + e.voice + ":" + e.text);
+});
+sc.on("audio_levels", (e) => {
+  sc.ui.toast("lvl:" + Math.round(e.levels.peak_left * 100));
+});
+sc.on("hotkey_triggered", (e) => {
+  sc.ui.toast("hk:" + e.action_id + ":" + e.shortcut);
+});
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("other.js"),
+            r#"// @name Other Script
+// @permissions ui:actions
+sc.on("hotkey_triggered", (e) => {
+  sc.ui.toast("wrong-target:" + e.action_id);
+});
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        assert!(wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 2 && ui.scripts.iter().all(|s| s.running)
+        }));
+
+        let ev_info = mgr
+            .ui_snapshot()
+            .scripts
+            .into_iter()
+            .find(|s| s.manifest.id == "ev")
+            .unwrap();
+        let meta: Value =
+            serde_json::from_str(ev_info.logs[0].strip_prefix("[LOG] ").unwrap()).unwrap();
+        assert_eq!(meta["api"], SCRIPT_API_VERSION);
+        assert_eq!(meta["app"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(meta["id"], "ev");
+
+        mgr.emit_event(ScriptEvent::PlaybackStateChanged { playing: true });
+        mgr.emit_event(ScriptEvent::PlaybackStateChanged { playing: false });
+        mgr.emit_event(ScriptEvent::TrackEnded {
+            track: ScriptTrackInfo {
+                id: 88,
+                title: "End".to_string(),
+                artist: "Art".to_string(),
+                ..Default::default()
+            },
+            completed: true,
+            skipped: false,
+            listened_secs: 91.2,
+        });
+        mgr.emit_event(ScriptEvent::DjSpoke {
+            text: "Up next!".to_string(),
+            voice: "nova".to_string(),
+            track_id: Some(88),
+        });
+        mgr.emit_event(ScriptEvent::AudioLevels {
+            levels: ScriptAudioLevels {
+                peak_left: 0.75,
+                ..Default::default()
+            },
+        });
+        mgr.emit_event(ScriptEvent::HotkeyTriggered {
+            script_id: "ev".to_string(),
+            action_id: "act1".to_string(),
+            shortcut: "Ctrl+Shift+D".to_string(),
+        });
+
+        let mut toasts = Vec::new();
+        let all_ok = wait_until(Duration::from_secs(5), || {
+            for (_, cmd) in mgr.drain_commands() {
+                if let ScriptCommand::ShowToast { message } = cmd {
+                    toasts.push(message);
+                }
+            }
+            toasts.contains(&"once:1".to_string())
+                && toasts.contains(&"on:1:0".to_string())
+                && toasts.contains(&"on:2:0".to_string())
+                && toasts.contains(&"ended:88:true:false:91".to_string())
+                && toasts.contains(&"dj:nova:Up next!".to_string())
+                && toasts.contains(&"lvl:75".to_string())
+                && toasts.contains(&"hk:act1:Ctrl+Shift+D".to_string())
+        });
+        assert!(all_ok, "missing expected event toasts: {toasts:?}");
+        assert_eq!(
+            toasts.iter().filter(|t| t.starts_with("once:")).count(),
+            1,
+            "once listener fired more than once: {toasts:?}"
+        );
+        assert!(
+            !toasts.iter().any(|t| t.starts_with("wrong-target:")),
+            "hotkey_triggered leaked to another script: {toasts:?}"
+        );
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_permission_and_16kb_cap() {
+        let dir = make_temp_dir("clipboard");
+        fs::write(
+            dir.join("deny-clip.js"),
+            "// @name Deny Clip\n// @permissions ui:actions\nsc.ui.copyText('secret');\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("allow-clip.js"),
+            r#"// @name Allow Clip
+// @permissions ui:clipboard
+sc.ui.copyText("hello world");
+sc.ui.copyText("é".repeat(12000));
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+
+        let done = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 2
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "deny-clip")
+                    .is_some_and(|s| {
+                        !s.running
+                            && s.error
+                                .as_deref()
+                                .is_some_and(|e| e.contains("ui:clipboard"))
+                    })
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "allow-clip")
+                    .is_some_and(|s| s.running && s.error.is_none())
+        });
+        assert!(done, "unexpected clipboard state: {:?}", mgr.ui_snapshot());
+
+        let cmds = mgr.drain_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            (
+                "allow-clip".to_string(),
+                ScriptCommand::CopyToClipboard {
+                    text: "hello world".to_string()
+                }
+            )
+        );
+        match &cmds[1] {
+            (id, ScriptCommand::CopyToClipboard { text }) => {
+                assert_eq!(id, "allow-clip");
+                assert!(text.len() <= MAX_CLIPBOARD_BYTES);
+                assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
+                assert!(text.chars().all(|c| c == 'é'));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actions_unregister_hotkeys_and_ui_nav_commands() {
+        let dir = make_temp_dir("ui-v2");
+        fs::write(
+            dir.join("good-ui.js"),
+            r#"// @name Good UI
+// @permissions ui:actions
+sc.ui.registerAction("a1", "First", "sidebar", "ctrl+shift+d");
+sc.ui.registerAction("a1", "Updated", "track_context_menu");
+sc.ui.registerAction("a2", "Temp", "sidebar");
+sc.ui.unregisterAction("a2");
+const bound = sc.ui.registerHotkey("alt+f9", "a1");
+sc.log(bound);
+sc.ui.navigate("studio");
+sc.ui.toggleMiniPlayer();
+sc.ui.setMiniPlayer(true);
+sc.ui.toggleQueuePanel();
+sc.ui.setQueuePanel(false);
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bad-hotkey.js"),
+            "// @name Bad Hotkey\n// @permissions ui:actions\nsc.ui.registerAction('x', 'X');\nsc.ui.registerHotkey('Ctrl+C', 'x');\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bad-hotkey-nomod.js"),
+            "// @name Bad Hotkey No Mod\n// @permissions ui:actions\nsc.ui.registerHotkey('Shift+D', 'y');\n",
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+
+        let done = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 3
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "good-ui")
+                    .is_some_and(|s| s.running && s.error.is_none())
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "bad-hotkey")
+                    .is_some_and(|s| !s.running && s.error.is_some())
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "bad-hotkey-nomod")
+                    .is_some_and(|s| !s.running && s.error.is_some())
+        });
+        assert!(done, "unexpected ui snapshot: {:?}", mgr.ui_snapshot());
+
+        let ui = mgr.ui_snapshot();
+        let good = ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "good-ui")
+            .unwrap();
+        assert_eq!(good.actions.len(), 1);
+        assert_eq!(good.actions[0].action_id, "a1");
+        assert_eq!(good.actions[0].label, "Updated");
+        assert_eq!(good.actions[0].location, ActionLocation::TrackContextMenu);
+        assert_eq!(good.actions[0].shortcut.as_deref(), Some("Alt+F9"));
+        assert_eq!(good.logs[0], "[LOG] Alt+F9");
+
+        let cmds: Vec<ScriptCommand> = mgr.drain_commands().into_iter().map(|(_, c)| c).collect();
+        assert_eq!(
+            cmds,
+            vec![
+                ScriptCommand::Navigate {
+                    target: "studio".to_string()
+                },
+                ScriptCommand::ToggleMiniPlayer,
+                ScriptCommand::SetMiniPlayer { open: true },
+                ScriptCommand::ToggleQueuePanel,
+                ScriptCommand::SetQueuePanel { open: false },
+            ]
+        );
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_audio_dj_library_v2_bindings_and_redaction() {
+        let dir = make_temp_dir("v2-full-apis");
+        fs::write(
+            dir.join("all-v2.js"),
+            r#"// @name All V2
+// @permissions playback:read, queue:write, audio:write, library:read, dj:speak, ui:actions
+const wf = sc.playback.getWaveform();
+const lv = sc.audio.getLevels();
+const presets = sc.audio.getEqPresets();
+const top2 = sc.library.getTopTracks(1);
+const loadedPl = sc.library.getPlaylistTracks(10);
+const missingPl = sc.library.getPlaylistTracks(99);
+const djMeta = {
+  freq: sc.dj.getTalkFrequency(),
+  vol: sc.dj.getVoiceVolume(),
+  voices: sc.dj.getVoices(),
+};
+sc.log(JSON.stringify({
+  wfLen: wf.length,
+  peakL: lv.peak_left,
+  presetCount: presets.length,
+  topCount: top2.length,
+  loadedCount: loadedPl ? loadedPl.length : -1,
+  missingIsNull: missingPl === null,
+  djMeta,
+}));
+
+sc.queue.append(101);
+sc.queue.addTracks([201, 202]);
+sc.queue.mergePlaylist(10);
+sc.queue.jumpTo(2);
+
+sc.audio.saveEqPreset("Punchy", [4, 2, 0, 1, 3]);
+sc.audio.setCrossfade(true, 4.5);
+sc.audio.setCrossfade(true, 6.0, { curve: "equal_power", split_enabled: true, fade_in_secs: 3.0, fade_out_secs: 5.0 });
+sc.audio.setCrossfadeCurve("s_curve");
+
+sc.dj.expandQueue();
+sc.dj.setVoiceEnabled(true);
+sc.dj.setTalkFrequency("often");
+sc.dj.setVoiceVolume(1.2);
+
+let cbCount = 0;
+const reqId = sc.library.search("ambient", (res) => {
+  cbCount++;
+  sc.ui.toast("search-cb:" + cbCount + ":" + res.request_id + ":" + res.tracks.length);
+});
+sc.log("REQ:" + reqId);
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sparse-add.js"),
+            r#"// @name Sparse Add
+// @permissions queue:write
+const a = [];
+a.length = 0xFFFFFFFF;
+sc.queue.addTracks(a);
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("pb-redacted.js"),
+            r#"// @name PB Redacted
+// @permissions playback:read
+const s = sc.playback.getState();
+sc.log(JSON.stringify({
+  wf: s.waveform.length,
+  peak: s.audio_levels.peak_left,
+  top: s.top_tracks.length,
+  plKeys: Object.keys(s.playlist_tracks).length,
+}));
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("no-pb-read.js"),
+            r#"// @name No PB Read
+// @permissions ui:actions
+let denied = 0;
+try { sc.playback.getWaveform(); } catch (_) { denied++; }
+try { sc.audio.getLevels(); } catch (_) { denied++; }
+try { sc.audio.getEqPresets(); } catch (_) { denied++; }
+try { sc.library.getTopTracks(); } catch (_) { denied++; }
+try { sc.library.search("x"); } catch (_) { denied++; }
+sc.log("DENIED:" + denied);
+"#,
+        )
+        .unwrap();
+
+        let track = ScriptTrackInfo {
+            id: 777,
+            title: "Cloud".to_string(),
+            artist: "Sky".to_string(),
+            tags: vec!["ambient".to_string()],
+            ..Default::default()
+        };
+        let mut snap = ScriptStateSnapshot::default();
+        snap.waveform = vec![0.1, 0.4, 0.8];
+        snap.audio_levels = ScriptAudioLevels {
+            peak_left: 0.5,
+            peak_right: 0.4,
+            rms_left: 0.2,
+            rms_right: 0.2,
+            integrated_lufs: Some(-14.0),
+            auto_level_gain_db: Some(0.5),
+        };
+        snap.eq_presets = vec![crate::protocol::ScriptEqPresetInfo {
+            name: "Flat".to_string(),
+            bands_db: [0.0; 5],
+            builtin: true,
+        }];
+        snap.top_tracks = vec![
+            crate::protocol::ScriptTopTrackStat {
+                track_id: 1,
+                title: "One".to_string(),
+                artist: "A".to_string(),
+                play_count: 10,
+                total_played_ms: 100_000,
+                permalink_url: None,
+            },
+            crate::protocol::ScriptTopTrackStat {
+                track_id: 2,
+                title: "Two".to_string(),
+                artist: "B".to_string(),
+                play_count: 5,
+                total_played_ms: 50_000,
+                permalink_url: None,
+            },
+        ];
+        snap.playlist_tracks.insert(10, vec![track.clone()]);
+        snap.dj_talk_frequency = "balanced".to_string();
+        snap.dj_voice_volume = 0.9;
+        snap.dj_voices = vec!["alloy".to_string(), "nova".to_string()];
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.push_snapshot(snap);
+        mgr.sync_config(true, &approved);
+
+        let ready = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 4
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "all-v2")
+                    .is_some_and(|s| s.running && s.logs.len() >= 2)
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "sparse-add")
+                    .is_some_and(|s| {
+                        !s.running
+                            && s.error
+                                .as_deref()
+                                .is_some_and(|e| e.contains("exceeds max 500"))
+                    })
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "pb-redacted")
+                    .is_some_and(|s| s.running && !s.logs.is_empty())
+                && ui
+                    .scripts
+                    .iter()
+                    .find(|s| s.manifest.id == "no-pb-read")
+                    .is_some_and(|s| s.running && !s.logs.is_empty())
+        });
+        assert!(ready, "v2 full apis failed: {:?}", mgr.ui_snapshot());
+
+        let ui = mgr.ui_snapshot();
+        let no_pb_info = ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "no-pb-read")
+            .unwrap();
+        assert_eq!(no_pb_info.logs.last().map(String::as_str), Some("[LOG] DENIED:5"));
+        let all_info = ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "all-v2")
+            .unwrap();
+        let summary: Value =
+            serde_json::from_str(all_info.logs[0].strip_prefix("[LOG] ").unwrap()).unwrap();
+        assert_eq!(summary["wfLen"], 3);
+        assert_eq!(summary["peakL"], 0.5);
+        assert_eq!(summary["presetCount"], 1);
+        assert_eq!(summary["topCount"], 1);
+        assert_eq!(summary["loadedCount"], 1);
+        assert_eq!(summary["missingIsNull"], true);
+        assert_eq!(summary["djMeta"]["freq"], "balanced");
+        assert_eq!(summary["djMeta"]["voices"], serde_json::json!(["alloy", "nova"]));
+
+        let req_id = all_info.logs[1]
+            .strip_prefix("[LOG] REQ:")
+            .unwrap()
+            .to_string();
+        assert!(!req_id.is_empty());
+
+        let redacted_info = ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "pb-redacted")
+            .unwrap();
+        let redacted: Value =
+            serde_json::from_str(redacted_info.logs[0].strip_prefix("[LOG] ").unwrap()).unwrap();
+        assert_eq!(
+            redacted,
+            serde_json::json!({
+                "wf": 3,
+                "peak": 0.5,
+                "top": 0,
+                "plKeys": 0,
+            })
+        );
+
+        let cmds: Vec<ScriptCommand> = mgr.drain_commands().into_iter().map(|(_, c)| c).collect();
+        assert!(cmds.contains(&ScriptCommand::LibraryLoadPlaylist { playlist_id: 99 }));
+        assert!(cmds.contains(&ScriptCommand::QueueAppend {
+            track_ids: vec![101]
+        }));
+        assert!(cmds.contains(&ScriptCommand::QueueAppend {
+            track_ids: vec![201, 202]
+        }));
+        assert!(cmds.contains(&ScriptCommand::QueueMergePlaylist { playlist_id: 10 }));
+        assert!(cmds.contains(&ScriptCommand::QueueJumpTo { index: 2 }));
+        assert!(cmds.contains(&ScriptCommand::SaveEqPreset {
+            name: "Punchy".to_string(),
+            bands_db: [4.0, 2.0, 0.0, 1.0, 3.0],
+        }));
+        assert!(cmds.contains(&ScriptCommand::SetCrossfade {
+            enabled: true,
+            duration_secs: Some(4.5),
+        }));
+        assert!(cmds.contains(&ScriptCommand::SetCrossfadeAdvanced {
+            enabled: Some(true),
+            duration_secs: Some(6.0),
+            curve: Some("equal_power".to_string()),
+            split_enabled: Some(true),
+            fade_in_secs: Some(3.0),
+            fade_out_secs: Some(5.0),
+        }));
+        assert!(cmds.contains(&ScriptCommand::SetCrossfadeAdvanced {
+            enabled: None,
+            duration_secs: None,
+            curve: Some("s_curve".to_string()),
+            split_enabled: None,
+            fade_in_secs: None,
+            fade_out_secs: None,
+        }));
+        assert!(cmds.contains(&ScriptCommand::DjExpandQueue));
+        assert!(cmds.contains(&ScriptCommand::SetDjVoiceEnabled { enabled: true }));
+        assert!(cmds.contains(&ScriptCommand::SetDjTalkFrequency {
+            frequency: "often".to_string()
+        }));
+        assert!(cmds.contains(&ScriptCommand::SetDjVoiceVolume { volume: 1.2 }));
+        assert!(cmds.contains(&ScriptCommand::LibrarySearch {
+            request_id: req_id.clone(),
+            query: "ambient".to_string(),
+            limit: None,
+        }));
+
+        // Deliver SearchResults twice and confirm one-shot callback fires exactly once.
+        let search_evt = ScriptEvent::SearchResults {
+            request_id: req_id.clone(),
+            query: "ambient".to_string(),
+            tracks: vec![track],
+            error: None,
+        };
+        mgr.emit_event(search_evt.clone());
+        mgr.emit_event(search_evt);
+
+        let expected_toast = format!("search-cb:1:{req_id}:1");
+        let mut toasts = Vec::new();
+        let got_cb = wait_until(Duration::from_secs(5), || {
+            for (_, cmd) in mgr.drain_commands() {
+                if let ScriptCommand::ShowToast { message } = cmd {
+                    toasts.push(message);
+                }
+            }
+            toasts.contains(&expected_toast)
+        });
+        assert!(got_cb, "search callback did not fire: {toasts:?}");
+        thread::sleep(Duration::from_millis(80));
+        for (_, cmd) in mgr.drain_commands() {
+            if let ScriptCommand::ShowToast { message } = cmd {
+                toasts.push(message);
+            }
+        }
+        assert_eq!(
+            toasts.iter().filter(|t| t.starts_with("search-cb:")).count(),
+            1,
+            "search callback fired more than once: {toasts:?}"
+        );
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_audio_levels_refreshes_get_levels_without_full_snapshot() {
+        let dir = make_temp_dir("audio-levels-refresh");
+        fs::write(
+            dir.join("vu.js"),
+            r#"// @name VU
+// @permissions playback:read, ui:actions
+sc.on("audio_levels", () => {
+  const lv = sc.audio.getLevels();
+  const s = sc.playback.getState();
+  sc.ui.toast(
+    "vu:" +
+      Math.round(lv.peak_left * 100) +
+      ":" +
+      Math.round(lv.rms_right * 100) +
+      ":" +
+      (s.current_track ? s.current_track.id : 0),
+  );
+});
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        let mut initial = ScriptStateSnapshot::default();
+        initial.current_track = Some(ScriptTrackInfo {
+            id: 42,
+            title: "Keep".to_string(),
+            artist: "Me".to_string(),
+            ..Default::default()
+        });
+        mgr.push_snapshot(initial);
+        mgr.sync_config(true, &approved);
+        assert!(wait_until(Duration::from_secs(5), || {
+            mgr.ui_snapshot().scripts.first().is_some_and(|s| s.running)
+        }));
+
+        let fresh = ScriptAudioLevels {
+            peak_left: 0.88,
+            peak_right: 0.72,
+            rms_left: 0.41,
+            rms_right: 0.35,
+            integrated_lufs: Some(-13.5),
+            auto_level_gain_db: Some(-0.5),
+        };
+        mgr.update_audio_levels(fresh.clone());
+        mgr.emit_event(ScriptEvent::AudioLevels { levels: fresh });
+
+        let mut toasts = Vec::new();
+        let ok = wait_until(Duration::from_secs(5), || {
+            for (_, cmd) in mgr.drain_commands() {
+                if let ScriptCommand::ShowToast { message } = cmd {
+                    toasts.push(message);
+                }
+            }
+            toasts.contains(&"vu:88:35:42".to_string())
+        });
+        assert!(ok, "sc.audio.getLevels() did not see updated levels: {toasts:?}");
 
         mgr.shutdown();
         let _ = fs::remove_dir_all(&dir);

@@ -1,23 +1,24 @@
-// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions
+// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.0)
 //
 // Declare metadata and permissions in leading `// @tag` comments (first 80 lines):
 //   // @name My Script
-//   // @version 1.0.0
+//   // @version 2.0.0
 //   // @author Your Name
 //   // @description What this script does.
 //   // @permissions playback:read, playback:control, ui:actions
 //   // @connect api.example.com
 //
 // Valid permission keys:
-//   "playback:read"    - Read playback state and current track
+//   "playback:read"    - Read playback state, waveform, audio levels, EQ presets, and current track
 //   "playback:control" - Play, pause, seek, volume, shuffle, play tracks/playlists/URLs
 //   "queue:read"       - Read queue and play history
-//   "queue:write"      - Modify and reorder the queue, optimize for DJ
-//   "audio:write"      - Control EQ, crossfade, auto-level, sleep timer, output device
-//   "library:read"     - Read likes, playlists, feed, and listening stats
-//   "dj:speak"         - Toggle True DJ, pick archetype, speak via DJ voice
+//   "queue:write"      - Modify and reorder the queue, append tracks, merge playlists, optimize for DJ
+//   "audio:write"      - Control EQ, custom presets, crossfade, auto-level, sleep timer, output device
+//   "library:read"     - Read likes, playlists, playlist tracks, feed, stats, top tracks, and search
+//   "dj:speak"         - Control True DJ, voice settings, queue expansion, and trigger DJ voice speech
 //   "theme:write"      - Switch theme or set custom palette colors
-//   "ui:actions"       - Register sidebar/context actions, settings, toasts, status badge
+//   "ui:actions"       - Register sidebar/context actions, hotkeys, settings, toasts, badge, and navigation
+//   "ui:clipboard"     - Copy text to the system clipboard (write-only, max 16 KB)
 //   "storage"          - Persistent per-script JSON key/value store
 //   "net:fetch"        - HTTPS requests to explicitly approved @connect domains only
 
@@ -31,6 +32,7 @@ type ScriptPermissionKey =
   | "dj:speak"
   | "theme:write"
   | "ui:actions"
+  | "ui:clipboard"
   | "storage"
   | "net:fetch";
 
@@ -46,6 +48,9 @@ interface ScriptTrackInfo {
   playback_count: number | null;
   likes_count: number | null;
   is_drm_only: boolean;
+  tags: string[];
+  created_at: string | null;
+  waveform_url: string | null;
 }
 
 interface ScriptPlaylistInfo {
@@ -62,6 +67,30 @@ interface ScriptStatsInfo {
   unique_tracks: number;
 }
 
+interface ScriptTopTrackStat {
+  track_id: number;
+  title: string;
+  artist: string;
+  play_count: number;
+  total_played_ms: number;
+  permalink_url: string | null;
+}
+
+interface ScriptAudioLevels {
+  peak_left: number;
+  peak_right: number;
+  rms_left: number;
+  rms_right: number;
+  integrated_lufs: number | null;
+  auto_level_gain_db: number | null;
+}
+
+interface ScriptEqPresetInfo {
+  name: string;
+  bands_db: [number, number, number, number, number];
+  builtin: boolean;
+}
+
 interface ScriptEqInfo {
   enabled: boolean;
   bands_db: [number, number, number, number, number];
@@ -71,6 +100,17 @@ interface ScriptEqInfo {
 interface ScriptCrossfadeInfo {
   enabled: boolean;
   duration_secs: number;
+  curve: string;
+  fade_in_secs: number;
+  fade_out_secs: number;
+  split_enabled: boolean;
+}
+
+interface ScriptCrossfadeOptions {
+  curve?: string;
+  split_enabled?: boolean;
+  fade_in_secs?: number;
+  fade_out_secs?: number;
 }
 
 interface ScriptStateSnapshot {
@@ -98,6 +138,17 @@ interface ScriptStateSnapshot {
   dj_voice_enabled: boolean;
   dj_archetype: string;
   sleep_timer_minutes_left: number | null;
+  waveform: number[];
+  audio_levels: ScriptAudioLevels;
+  eq_presets: ScriptEqPresetInfo[];
+  top_tracks: ScriptTopTrackStat[];
+  playlist_tracks: Record<string, ScriptTrackInfo[]>;
+  dj_talk_frequency: string;
+  dj_voice_volume: number;
+  dj_voices: string[];
+  active_nav: string;
+  mini_player_open: boolean;
+  queue_panel_open: boolean;
 }
 
 type ScriptSettingKind =
@@ -117,6 +168,12 @@ type ActionLocation = "sidebar" | "track_context_menu";
 
 interface ScriptEventMap {
   track_changed: { track: ScriptTrackInfo | null };
+  track_ended: {
+    track: ScriptTrackInfo;
+    completed: boolean;
+    skipped: boolean;
+    listened_secs: number;
+  };
   playback_state_changed: { playing: boolean };
   track_progress: { position_secs: number; duration_secs: number };
   queue_changed: { len: number; current_index: number | null };
@@ -126,11 +183,24 @@ interface ScriptEventMap {
     crossfade: ScriptCrossfadeInfo;
     auto_level_enabled: boolean;
   };
+  audio_levels: { levels: ScriptAudioLevels };
+  dj_spoke: { text: string; voice: string; track_id: number | null };
+  search_results: {
+    request_id: string;
+    query: string;
+    tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
   theme_changed: { theme: string };
   action_triggered: {
     script_id: string;
     action_id: string;
     track_id: number | null;
+  };
+  hotkey_triggered: {
+    script_id: string;
+    action_id: string;
+    shortcut: string;
   };
   setting_changed: {
     script_id: string;
@@ -160,12 +230,28 @@ interface ScriptNetResponse {
   ok: boolean;
   headers: Record<string, string>;
   body: string;
+  text: string;
+  json(): unknown;
 }
 
 declare const sc: {
+  readonly apiVersion: string;
+  readonly appVersion: string;
+  readonly scriptId: string;
+
   log(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
 
   on<K extends keyof ScriptEventMap>(
+    event: K,
+    handler: (data: ScriptEventMap[K]) => void,
+  ): void;
+  off<K extends keyof ScriptEventMap>(
+    event: K,
+    handler: (data: ScriptEventMap[K]) => void,
+  ): void;
+  once<K extends keyof ScriptEventMap>(
     event: K,
     handler: (data: ScriptEventMap[K]) => void,
   ): void;
@@ -174,6 +260,7 @@ declare const sc: {
     /** Requires "playback:read" */
     getState(): ScriptStateSnapshot;
     getCurrentTrack(): ScriptTrackInfo | null;
+    getWaveform(): number[];
     isPlaying(): boolean;
     getPosition(): number;
     getDuration(): number;
@@ -206,6 +293,10 @@ declare const sc: {
     getHistory(): ScriptTrackInfo[];
     /** Requires "queue:write" */
     playNext(trackId: number): void;
+    append(trackId: number): void;
+    addTracks(trackIds: number[]): void;
+    mergePlaylist(playlistId: number): void;
+    jumpTo(index: number): void;
     move(from: number, to: number): void;
     remove(index: number): void;
     clear(): void;
@@ -216,6 +307,8 @@ declare const sc: {
   audio: {
     /** Requires "playback:read" */
     getEq(): ScriptEqInfo;
+    getEqPresets(): ScriptEqPresetInfo[];
+    getLevels(): ScriptAudioLevels;
     getCrossfade(): ScriptCrossfadeInfo;
     isAutoLevelEnabled(): boolean;
     getOutputDevices(): string[];
@@ -225,7 +318,16 @@ declare const sc: {
     setEqEnabled(enabled: boolean): void;
     setEqBands(bandsDb: [number, number, number, number, number]): void;
     setEqPreset(name: string): void;
-    setCrossfade(enabled: boolean, durationSecs?: number): void;
+    saveEqPreset(
+      name: string,
+      bandsDb: [number, number, number, number, number],
+    ): void;
+    setCrossfade(
+      enabled: boolean,
+      durationSecs?: number,
+      opts?: ScriptCrossfadeOptions,
+    ): void;
+    setCrossfadeCurve(curve: string): void;
     setAutoLevel(enabled: boolean): void;
     setSleepTimer(minutes: number | null): void;
     selectOutputDevice(name: string | null): void;
@@ -235,8 +337,14 @@ declare const sc: {
     /** Requires "library:read" */
     getLikes(): ScriptTrackInfo[];
     getPlaylists(): ScriptPlaylistInfo[];
+    getPlaylistTracks(playlistId: number): ScriptTrackInfo[] | null;
     getFeed(): ScriptTrackInfo[];
     getStats(): ScriptStatsInfo;
+    getTopTracks(limit?: number): ScriptTopTrackStat[];
+    search(
+      query: string,
+      callback?: (result: ScriptEventMap["search_results"]) => void,
+    ): string;
   };
 
   dj: {
@@ -244,10 +352,17 @@ declare const sc: {
     isEnabled(): boolean;
     isVoiceEnabled(): boolean;
     getArchetype(): string;
+    getTalkFrequency(): string;
+    getVoiceVolume(): number;
+    getVoices(): string[];
     /** Requires "dj:speak" */
     setEnabled(enabled: boolean): void;
     setArchetype(archetype: string): void;
     speak(text: string, voice?: string): void;
+    expandQueue(): void;
+    setVoiceEnabled(enabled: boolean): void;
+    setTalkFrequency(frequency: string): void;
+    setVoiceVolume(volume: number): void;
   };
 
   theme: {
@@ -261,7 +376,14 @@ declare const sc: {
 
   ui: {
     /** Requires "ui:actions" */
-    registerAction(id: string, label: string, location?: ActionLocation): void;
+    registerAction(
+      id: string,
+      label: string,
+      location?: ActionLocation,
+      shortcut?: string | null,
+    ): void;
+    unregisterAction(id: string): void;
+    registerHotkey(shortcut: string, actionId: string): string;
     registerSetting(
       key: string,
       label: string,
@@ -271,6 +393,13 @@ declare const sc: {
     getSetting(key: string): boolean | number | string | null;
     toast(message: string): void;
     setStatusBadge(text: string | null): void;
+    navigate(target: string): void;
+    toggleMiniPlayer(): void;
+    setMiniPlayer(open: boolean): void;
+    toggleQueuePanel(): void;
+    setQueuePanel(open: boolean): void;
+    /** Requires "ui:clipboard" (write-only, max 16 KB) */
+    copyText(text: string): void;
   };
 
   storage: {

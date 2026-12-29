@@ -1,4 +1,4 @@
-# JavaScript Script API
+# JavaScript Script API (v2.0)
 
 Complete reference for sandboxed ES2022 plugin scripts (`*.js`) executed by the `boa_engine` runtime.
 
@@ -11,7 +11,7 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 
 ```js
 // @name My Script
-// @version 1.0.0
+// @version 2.0.0
 // @author Your Name
 // @description Short description of what this script does.
 // @permissions playback:read, playback:control, ui:actions
@@ -21,41 +21,56 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 | Tag | Required | Notes |
 | --- | --- | --- |
 | `@name` | Recommended | Display name in **Settings → Scripts & API**. |
-| `@version` | Recommended | Semantic version string (e.g. `1.0.0`). |
+| `@version` | Recommended | Semantic version string (e.g. `2.0.0`). |
 | `@author` | Optional | Author handle. |
 | `@description` | Optional | Shown under the script name in Settings. |
-| `@permissions` | Yes (for privileged APIs) | Comma-separated [permission keys](/guide/security#permission-keys). |
+| `@permissions` | Yes (for privileged APIs) | Comma-separated [permission keys](/guide/security#permission-keys) (12 keys). |
 | `@connect` | Only with `net:fetch` | Comma-separated exact lowercase HTTPS hostnames (never `*`, schemes, paths, IPs, or `localhost`). |
 
 ---
 
-## Logging & Events
+## Runtime Constants, Logging & Events
 
-### `sc.log(...args)`
-Writes a line to the script's bounded 50-line log ring buffer (viewable under **Settings → Scripts & API**).
+### Read-Only Metadata Constants
+- `sc.apiVersion: string` — Script API version (`"2.0"`).
+- `sc.appVersion: string` — Desktop player version (e.g. `"0.2.0"`).
+- `sc.scriptId: string` — Sanitized script ID derived from the filename.
 
-### `sc.on(event, handler)`
-Subscribes to player events (up to 64 listeners per event per script).
+### Logging
+- `sc.log(...args)` — Appends a `[LOG]` line to the script's bounded 50-line log ring buffer (512 chars max per line, viewable under **Settings → Scripts & API**).
+- `sc.warn(...args)` — Appends a `[WARN]` line to the script's log ring buffer.
+- `sc.error(...args)` — Appends an `[ERROR]` line to the script's log ring buffer.
 
-| Event Name | Payload Type |
-| --- | --- |
-| `track_changed` | `{ track: ScriptTrackInfo \| null }` |
-| `playback_state_changed` | `{ playing: boolean }` |
-| `track_progress` | `{ position_secs: number; duration_secs: number }` |
-| `queue_changed` | `{ len: number; current_index: number \| null }` |
-| `volume_changed` | `{ volume: number; muted: boolean }` |
-| `audio_settings_changed` | `{ eq: ScriptEqInfo; crossfade: ScriptCrossfadeInfo; auto_level_enabled: boolean }` |
-| `theme_changed` | `{ theme: string }` |
-| `action_triggered` | `{ script_id: string; action_id: string; track_id: number \| null }` |
-| `setting_changed` | `{ script_id: string; key: string; value: ScriptSettingValue }` |
+### Event Subscriptions
+- `sc.on(event, handler)` — Subscribes to a player event (up to **64** listeners per event per script).
+- `sc.off(event, handler)` — Unsubscribes a previously registered handler matching the exact function reference.
+- `sc.once(event, handler)` — Subscribes for a single firing (automatically removed before the callback executes).
+
+| Event Name | Permission | Payload Type |
+| --- | --- | --- |
+| `track_changed` | `playback:read` | `{ track: ScriptTrackInfo \| null }` |
+| `track_ended` | `playback:read` | `{ track: ScriptTrackInfo; completed: boolean; skipped: boolean; listened_secs: number }` |
+| `playback_state_changed` | `playback:read` | `{ playing: boolean }` |
+| `track_progress` | `playback:read` | `{ position_secs: number; duration_secs: number }` |
+| `queue_changed` | `queue:read` | `{ len: number; current_index: number \| null }` |
+| `volume_changed` | `playback:read` | `{ volume: number; muted: boolean }` |
+| `audio_settings_changed` | `playback:read` | `{ eq: ScriptEqInfo; crossfade: ScriptCrossfadeInfo; auto_level_enabled: boolean }` |
+| `audio_levels` | `playback:read` | `{ levels: ScriptAudioLevels }` *(throttled ~5 Hz while playing)* |
+| `dj_spoke` | `playback:read` | `{ text: string; voice: string; track_id: number \| null }` |
+| `search_results` | `library:read` | `{ request_id: string; query: string; tracks: ScriptTrackInfo[]; error: string \| null }` |
+| `theme_changed` | `playback:read` | `{ theme: string }` |
+| `action_triggered` | `ui:actions` | `{ script_id: string; action_id: string; track_id: number \| null }` *(scoped to owning script)* |
+| `hotkey_triggered` | `ui:actions` | `{ script_id: string; action_id: string; shortcut: string }` *(scoped to owning script)* |
+| `setting_changed` | `ui:actions` | `{ script_id: string; key: string; value: ScriptSettingValue }` *(scoped to owning script)* |
 
 ---
 
 ## `sc.playback`
 
 **Read methods** (require `playback:read`):
-- `getState(): ScriptStateSnapshot` — Returns safe state snapshot. *(Redacts `queue`/`current_index`/`history` without `queue:read` and `likes`/`playlists`/`feed`/`stats` without `library:read`.)*
-- `getCurrentTrack(): ScriptTrackInfo | null`
+- `getState(): ScriptStateSnapshot` — Returns a permission-filtered state snapshot. *(Redacts `queue`/`current_index`/`history` without `queue:read`; redacts `likes`/`playlists`/`feed`/`stats`/`top_tracks`/`playlist_tracks` without `library:read`; `waveform` and `audio_levels` require `playback:read`.)*
+- `getCurrentTrack(): ScriptTrackInfo | null` — Includes v2.0 metadata fields: `tags: string[]` (up to 32 parsed SoundCloud tags), `created_at: string | null`, and `waveform_url: string | null` alongside `id`, `title`, `artist`, `duration_ms`, `permalink_url`, `artwork_url`, `genre`, `bpm`, `playback_count`, `likes_count`, and `is_drm_only`.
+- `getWaveform(): number[]` — Returns normalized waveform peak samples for the active track (capped at 256 samples).
 - `isPlaying(): boolean`
 - `getPosition(): number` (seconds)
 - `getDuration(): number` (seconds)
@@ -92,6 +107,10 @@ Subscribes to player events (up to 64 listeners per event per script).
 
 **Write methods** (require `queue:write`):
 - `playNext(trackId: number): void`
+- `append(trackId: number): void` — Appends a single known track ID to the end of the queue without disturbing the current track.
+- `addTracks(trackIds: number[]): void` — Appends up to **500** track IDs to the end of the queue (deduplicated, sparse-array safe).
+- `mergePlaylist(playlistId: number): void` — Merges all tracks from a playlist into the active queue (triggers a load if the playlist is not yet cached).
+- `jumpTo(index: number): void` — Jumps to and plays the track at the given 0-based queue index.
 - `move(from: number, to: number): void`
 - `remove(index: number): void`
 - `clear(): void`
@@ -103,8 +122,10 @@ Subscribes to player events (up to 64 listeners per event per script).
 ## `sc.audio`
 
 **Read methods** (require `playback:read`):
-- `getEq(): ScriptEqInfo` — `{ enabled, bands_db: [f32; 5], active_preset }`
-- `getCrossfade(): ScriptCrossfadeInfo` — `{ enabled, duration_secs }`
+- `getEq(): ScriptEqInfo` — `{ enabled, bands_db: [number; 5], active_preset }`
+- `getEqPresets(): ScriptEqPresetInfo[]` — Lists all built-in and saved custom EQ presets (`{ name, bands_db, builtin }`).
+- `getLevels(): ScriptAudioLevels` — Live post-EQ stereo metering (`{ peak_left, peak_right, rms_left, rms_right, integrated_lufs, auto_level_gain_db }`).
+- `getCrossfade(): ScriptCrossfadeInfo` — `{ enabled, duration_secs, curve, fade_in_secs, fade_out_secs, split_enabled }`
 - `isAutoLevelEnabled(): boolean`
 - `getOutputDevices(): string[]`
 - `getActiveOutputDevice(): string | null`
@@ -114,9 +135,14 @@ Subscribes to player events (up to 64 listeners per event per script).
 - `setEqEnabled(enabled: boolean): void`
 - `setEqBands(bandsDb: [number, number, number, number, number]): void` *(80 Hz, 250 Hz, 1 kHz, 4 kHz, 12 kHz; clamped to `-12..+12 dB`)*
 - `setEqPreset(name: string): void` *(matches built-in or custom preset names case-insensitively, e.g. `"Flat"`, `"Bass Boost"`, `"Vocal"`, `"Late Night"`, `"Electronic"`, `"Acoustic"`)*
-- `setCrossfade(enabled: boolean, durationSecs?: number): void` *(duration clamped `1.0..15.0 s`)*
+- `saveEqPreset(name: string, bandsDb: [number, number, number, number, number]): void` *(saves or updates a custom 5-band preset; name non-empty, host truncates to max 48 chars with control characters stripped and rejects overwriting built-in preset names; bands clamped `-12..+12 dB`)*
+- `setCrossfade(enabled: boolean, durationSecs?: number, opts?: ScriptCrossfadeOptions): void`
+  - 2-argument calls remain 100% backwards compatible.
+  - Optional 3rd `opts` object supports `{ curve?: string; split_enabled?: boolean; fade_in_secs?: number; fade_out_secs?: number }`.
+  - Durations are clamped by the player host: `durationSecs` to `1.0..15.0 s`, and `fade_in_secs` / `fade_out_secs` to `0.5..15.0 s`.
+- `setCrossfadeCurve(curve: string): void` *(built-in curve presets: `"Smooth"`, `"Clean"`, `"DJ"`, `"Fast Cut"`, `"Slow Blend"`, `"Early Drop"`, `"Late Hold"`, `"Punchy"`, `"Vinyl"`)*
 - `setAutoLevel(enabled: boolean): void`
-- `setSleepTimer(minutes: number | null): void`
+- `setSleepTimer(minutes: number | null): void` *(clamped `1..1440`, or `null` to cancel)*
 - `selectOutputDevice(name: string | null): void` *(`null` = system default)*
 
 ---
@@ -126,8 +152,11 @@ Subscribes to player events (up to 64 listeners per event per script).
 Requires `library:read`:
 - `getLikes(): ScriptTrackInfo[]`
 - `getPlaylists(): ScriptPlaylistInfo[]`
+- `getPlaylistTracks(playlistId: number): ScriptTrackInfo[] | null` — Returns cached tracks for `playlistId`, or `null` while automatically requesting a background load so subsequent calls receive the tracks.
 - `getFeed(): ScriptTrackInfo[]`
 - `getStats(): ScriptStatsInfo` — `{ total_plays, total_played_ms, unique_tracks }`
+- `getTopTracks(limit?: number): ScriptTopTrackStat[]` — Top played tracks (`{ track_id, title, artist, play_count, total_played_ms, permalink_url }`).
+- `search(query: string, callback?: (result: ScriptEventMap["search_results"]) => void): string` — Runs a live SoundCloud search (query trimmed, max 200 chars), returns a unique `request_id`, delivers results to the optional one-shot `callback` (up to 64 pending callbacks per script), and also emits `search_results`. *(Runtime also accepts an optional numeric limit as the 2nd argument: `search(query, limit, callback?)`, clamped `1..25`.)*
 
 ---
 
@@ -137,11 +166,18 @@ Requires `library:read`:
 - `isEnabled(): boolean`
 - `isVoiceEnabled(): boolean`
 - `getArchetype(): string`
+- `getTalkFrequency(): string` — Current host talk cadence (e.g. `"Every set"`, `"Relaxed"`, `"Minimal"`).
+- `getVoiceVolume(): number` — AI DJ voice gain multiplier.
+- `getVoices(): string[]` — Available local TTS voice IDs.
 
 **Control methods** (require `dj:speak`):
 - `setEnabled(enabled: boolean): void`
 - `setArchetype(archetype: string): void` *(`"Warmup"`, `"Peak Energy"`, `"Deep Flow"`, `"Discovery"`)*
-- `speak(text: string, voice?: string): void` *(max 320 chars; uses local AI DJ voice if enabled and ready)*
+- `speak(text: string, voice?: string): void` *(uses local AI DJ voice if enabled and ready; triggers `dj_spoke` when spoken)*
+- `expandQueue(): void` — Asks True DJ to expand the active queue with related tracks.
+- `setVoiceEnabled(enabled: boolean): void`
+- `setTalkFrequency(frequency: string): void` *(`"Every set"`, `"Relaxed"`, `"Minimal"`)*
+- `setVoiceVolume(volume: number): void` *(host clamps effective volume to `0.20..1.40`)*
 
 ---
 
@@ -159,9 +195,13 @@ Requires `library:read`:
 
 ## `sc.ui`
 
-Requires `ui:actions`:
-- `registerAction(id: string, label: string, location?: "sidebar" | "track_context_menu"): void`
-- `registerSetting(key: string, label: string, kind: ScriptSettingKind, defaultValue?: boolean | number | string | null): void`
+**Actions, Settings & Navigation** (require `ui:actions`):
+- `registerAction(id: string, label: string, location?: "sidebar" | "track_context_menu", shortcut?: string | null): void`
+  - Max **32** actions per script. Calling `registerAction` with an existing `id` updates its `label`, `location`, and optional `shortcut` in place.
+  - Passing a `shortcut` validates and canonicalizes it identically to `registerHotkey` (throws on invalid or reserved shortcuts).
+- `unregisterAction(id: string): void` — Removes a previously registered action (and any bound hotkey).
+- `registerHotkey(shortcut: string, actionId: string): string` — Validates and canonicalizes an in-app keyboard shortcut (e.g. `"ctrl+shift+c"` → `"Ctrl+Shift+C"`), binds it to `actionId` (creating a sidebar action if `actionId` is not yet registered), and returns the canonical shortcut string. Pressing the shortcut dispatches `action_triggered` and `hotkey_triggered` to the owning script. See [In-App Script Hotkeys](/guide/security#in-app-script-hotkeys) for allowed and reserved keys.
+- `registerSetting(key: string, label: string, kind: ScriptSettingKind, defaultValue?: boolean | number | string | null): void` *(max 64 settings per script)*
   - `kind` values:
     - `{ type: "toggle" }`
     - `{ type: "slider", min: number, max: number, step: number }`
@@ -169,8 +209,16 @@ Requires `ui:actions`:
     - `{ type: "text" }`
     - `{ type: "button" }`
 - `getSetting(key: string): boolean | number | string | null`
-- `toast(message: string): void` *(max 120 chars)*
-- `setStatusBadge(text: string | null): void` *(subtle sidebar label, max 40 chars)*
+- `toast(message: string): void`
+- `setStatusBadge(text: string | null): void` *(subtle sidebar label, max 64 chars)*
+- `navigate(target: string): void` — Switches the active view (`"likes"`, `"feed"`, `"studio"`, `"stats"`, `"settings"`, `"search"`, or `"playlist:<id>"`).
+- `toggleMiniPlayer(): void`
+- `setMiniPlayer(open: boolean): void`
+- `toggleQueuePanel(): void`
+- `setQueuePanel(open: boolean): void`
+
+**Clipboard** (requires `ui:clipboard` — **write-only**):
+- `copyText(text: string): void` — Copies text to the OS clipboard (UTF-8-safe **16 KB** cap). No clipboard read API exists.
 
 ---
 
@@ -187,7 +235,9 @@ Requires `storage` (isolated per-script JSON KV store, max 500 keys / 1 MB):
 ## `sc.net`
 
 Requires `net:fetch` AND domain listed in `// @connect`:
-- `fetch(url: string, options?: { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; headers?: Record<string, string>; body?: string }): { status: number; ok: boolean; headers: Record<string, string>; body: string }`
+- `fetch(url: string, options?: { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; headers?: Record<string, string>; body?: string }): ScriptNetResponse`
+  - Returns `{ status: number; ok: boolean; headers: Record<string, string>; body: string; text: string; json(): unknown }`.
+  - `res.json()` parses the response body as JSON (throws `SyntaxError` on invalid JSON). `res.text` aliases `res.body` for backwards compatibility.
 
 > Synchronous call with a 10 s timeout, aborted immediately on app shutdown. See [Permissions & Security](/guide/security#sc-net-fetch-ssrf-dns-rebinding-protection) for SSRF and rate limits.
 

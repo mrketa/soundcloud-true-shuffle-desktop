@@ -96,6 +96,16 @@ pub struct Track {
     #[serde(default)]
     pub genre: Option<String>,
     #[serde(default)]
+    pub tag_list: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub bpm: Option<f32>,
+    #[serde(default)]
+    pub playback_count: Option<u64>,
+    #[serde(default)]
+    pub likes_count: Option<u64>,
+    #[serde(default)]
     pub policy: String,
     #[serde(default)]
     pub track_authorization: String,
@@ -157,6 +167,56 @@ impl Track {
     /// True for unhydrated playlist stub objects returned by SoundCloud (`{ id: 123 }` without title/media).
     pub fn is_stub(&self) -> bool {
         self.title.is_empty() && self.media.is_none()
+    }
+
+    /// Parses SoundCloud's `tag_list` string into individual tags.
+    /// Supports both whitespace-separated tokens and `"quoted multi word"` tags,
+    /// trims whitespace, skips empty tags, and caps output at 32 tags.
+    pub fn parsed_tags(&self) -> Vec<String> {
+        const MAX_TAGS: usize = 32;
+        let Some(raw) = self.tag_list.as_deref() else {
+            return Vec::new();
+        };
+        let mut tags = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+
+        let flush = |buf: &mut String, out: &mut Vec<String>| -> bool {
+            let trimmed = buf.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            buf.clear();
+            out.len() >= MAX_TAGS
+        };
+
+        for ch in raw.chars() {
+            if in_quotes {
+                if ch == '"' {
+                    in_quotes = false;
+                    if flush(&mut current, &mut tags) {
+                        return tags;
+                    }
+                } else {
+                    current.push(ch);
+                }
+            } else if ch == '"' {
+                if !current.is_empty() && flush(&mut current, &mut tags) {
+                    return tags;
+                }
+                in_quotes = true;
+            } else if ch.is_whitespace() {
+                if !current.is_empty() && flush(&mut current, &mut tags) {
+                    return tags;
+                }
+            } else {
+                current.push(ch);
+            }
+        }
+        if !current.is_empty() {
+            let _ = flush(&mut current, &mut tags);
+        }
+        tags
     }
 
     pub fn transcoding_summary(&self) -> TranscodingSummary {
@@ -485,5 +545,72 @@ mod tests {
         );
         t.user = None;
         assert_eq!(t.effective_artwork_url(), None);
+    }
+
+    #[test]
+    fn deserializes_optional_metadata_fields_with_defaults() {
+        let minimal: Track = serde_json::from_str(r#"{"id": 10, "title": "Minimal"}"#).unwrap();
+        assert_eq!(minimal.id, 10);
+        assert_eq!(minimal.tag_list, None);
+        assert_eq!(minimal.created_at, None);
+        assert_eq!(minimal.bpm, None);
+        assert_eq!(minimal.playback_count, None);
+        assert_eq!(minimal.likes_count, None);
+
+        let rich: Track = serde_json::from_str(
+            r#"{
+                "id": 20,
+                "title": "Rich",
+                "tag_list": "electronic \"deep house\" chill",
+                "created_at": "2026-01-15T12:34:56Z",
+                "bpm": 124.5,
+                "playback_count": 987654,
+                "likes_count": 4321
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(rich.tag_list.as_deref(), Some("electronic \"deep house\" chill"));
+        assert_eq!(rich.created_at.as_deref(), Some("2026-01-15T12:34:56Z"));
+        assert_eq!(rich.bpm, Some(124.5));
+        assert_eq!(rich.playback_count, Some(987_654));
+        assert_eq!(rich.likes_count, Some(4_321));
+    }
+
+    #[test]
+    fn parsed_tags_handles_quotes_whitespace_empties_and_cap() {
+        let mut t = Track {
+            id: 1,
+            ..Default::default()
+        };
+        assert!(t.parsed_tags().is_empty());
+
+        t.tag_list = Some("   \t\n \"\" \"   \"  ".to_string());
+        assert!(t.parsed_tags().is_empty());
+
+        t.tag_list = Some(
+            r#"  ambient "deep house"   techno "lo-fi beats" "  spaced tag  " dnb  "#.to_string(),
+        );
+        assert_eq!(
+            t.parsed_tags(),
+            vec!["ambient", "deep house", "techno", "lo-fi beats", "spaced tag", "dnb"]
+        );
+
+        // Handles adjacent quotes and unclosed trailing quote gracefully.
+        t.tag_list = Some(r#""first tag""second tag" plain"unclosed multi word"#.to_string());
+        assert_eq!(
+            t.parsed_tags(),
+            vec!["first tag", "second tag", "plain", "unclosed multi word"]
+        );
+
+        // Caps at 32 tags.
+        let many = (1..=45)
+            .map(|i| format!("tag{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        t.tag_list = Some(many);
+        let parsed = t.parsed_tags();
+        assert_eq!(parsed.len(), 32);
+        assert_eq!(parsed.first().map(String::as_str), Some("tag1"));
+        assert_eq!(parsed.last().map(String::as_str), Some("tag32"));
     }
 }

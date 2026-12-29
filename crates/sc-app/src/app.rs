@@ -25,12 +25,14 @@ use sc_model::{
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
 use sc_scripts::protocol::{
-    ActionLocation, ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEvent,
-    ScriptManagerUiSnapshot, ScriptPlaylistInfo, ScriptSettingKind, ScriptSettingValue,
-    ScriptStateSnapshot, ScriptStatsInfo, ScriptTrackInfo,
+    ActionLocation, CompanionArtwork, CompanionDiagnosticsSnapshot, CompanionSearchRequest,
+    ScriptAudioLevels, ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEqPresetInfo,
+    ScriptEvent, ScriptManagerUiSnapshot, ScriptPlaylistInfo, ScriptSettingKind,
+    ScriptSettingValue, ScriptStateSnapshot, ScriptStatsInfo, ScriptTopTrackStat, ScriptTrackInfo,
+    validate_script_shortcut,
 };
 use sc_scripts::runtime::{ScriptManagerHandle, install_example_scripts};
-use sc_scripts::server::{CompanionServerHandle, generate_api_token};
+use sc_scripts::server::{CompanionServerExtras, CompanionServerHandle, generate_api_token};
 use sc_shuffle::{DjAnnounceReason, DjScriptGenerator, SourceId, TrueShuffleQueue};
 use sc_storage::AppStorage;
 
@@ -72,7 +74,16 @@ const MAX_SCRIPT_SNAPSHOT_HISTORY: usize = 100;
 const MAX_SCRIPT_SNAPSHOT_LIKES: usize = 500;
 const MAX_SCRIPT_SNAPSHOT_PLAYLISTS: usize = 200;
 const MAX_SCRIPT_SNAPSHOT_FEED: usize = 200;
+const MAX_SCRIPT_SNAPSHOT_WAVEFORM: usize = 256;
+const MAX_SCRIPT_SNAPSHOT_TOP_TRACKS: usize = 50;
+const MAX_SCRIPT_SNAPSHOT_PLAYLIST_TRACKS_MAP: usize = 20;
+const MAX_SCRIPT_SNAPSHOT_TRACKS_PER_PLAYLIST: usize = 250;
+const MAX_SCRIPT_QUEUE_APPEND: usize = 500;
+const MAX_SCRIPT_SEARCH_CACHE: usize = 500;
+const MAX_SCRIPT_CLIPBOARD_BYTES: usize = 16 * 1024;
 const SCRIPT_PROGRESS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
+const SCRIPT_AUDIO_LEVELS_INTERVAL: Duration = Duration::from_millis(180);
+const COMPANION_DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const SCRIPT_UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_SCRIPT_API_PORT: u16 = 38471;
 
@@ -426,6 +437,16 @@ pub enum Message {
     CopyScriptLogs(String),
     ScriptPlayTrackResult(Result<Option<Track>, String>),
     ScriptPlayUrlResult(Result<ResolvedResource, String>),
+    ScriptSearchFinished {
+        request_id: String,
+        query: String,
+        result: Result<Vec<Track>, String>,
+    },
+    ScriptPlaylistLoaded {
+        playlist_id: u64,
+        result: Result<Playlist, String>,
+    },
+    ScriptShortcutPressed(String),
     QuitApp,
 }
 
@@ -533,6 +554,7 @@ fn handle_app_event(
     }
     let iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key,
+        physical_key,
         modifiers,
         repeat,
         ..
@@ -574,22 +596,31 @@ fn handle_app_event(
         keyboard::Key::Named(keyboard::key::Named::Escape) => {
             Some(Message::ClearQueueSearchOrNotice)
         }
-        keyboard::Key::Named(keyboard::key::Named::F11) if !repeat => {
+        keyboard::Key::Named(keyboard::key::Named::F11)
+            if !primary && !alt && !modifiers.shift() && !repeat =>
+        {
             Some(Message::ToggleFullscreenWindow)
         }
-        keyboard::Key::Character(ref c) if primary && !alt && !repeat && c.eq_ignore_ascii_case("b") => {
+        keyboard::Key::Character(ref c)
+            if primary && !alt && !modifiers.shift() && !repeat && c.eq_ignore_ascii_case("b") =>
+        {
             Some(Message::ToggleSidebar)
         }
-        keyboard::Key::Character(ref c) if primary && !alt && !repeat && c.eq_ignore_ascii_case("k") => {
+        keyboard::Key::Character(ref c)
+            if primary && !alt && !modifiers.shift() && !repeat && c.eq_ignore_ascii_case("k") =>
+        {
             Some(Message::FocusOmnibar)
         }
-        keyboard::Key::Character(ref c) if primary && !alt && !repeat && c.eq_ignore_ascii_case("f") => {
+        keyboard::Key::Character(ref c)
+            if primary && !alt && !modifiers.shift() && !repeat && c.eq_ignore_ascii_case("f") =>
+        {
             Some(Message::ToggleListFilter)
         }
         keyboard::Key::Character(ref c) if !primary && !alt && !repeat && c.eq_ignore_ascii_case("m") => {
             Some(Message::ToggleMute)
         }
-        _ => None,
+        _ => canonicalize_iced_script_shortcut(&key, physical_key, modifiers, repeat)
+            .map(Message::ScriptShortcutPressed),
     }
 }
 
@@ -693,7 +724,7 @@ pub struct App {
     dj_tracks_since_spoke: usize,
     dj_last_spoken_line: Option<String>,
     dj_pending_cold_open: bool,
-    dj_pending_subtitle: Option<(u64, String)>,
+    dj_pending_subtitle: Option<(u64, String, String, Option<u64>)>,
     dj_fast_skip_times: Vec<Instant>,
     dj_drm_ducked: bool,
     swap_baseline_xfades: Option<u64>,
@@ -729,10 +760,22 @@ pub struct App {
     script_event_tx: tokio::sync::broadcast::Sender<ScriptEvent>,
     companion_cmd_tx: tokio::sync::mpsc::UnboundedSender<(String, ScriptCommand)>,
     companion_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<(String, ScriptCommand)>,
+    companion_artwork: Arc<std::sync::RwLock<Option<CompanionArtwork>>>,
+    companion_artwork_is_large: bool,
+    companion_diagnostics: Arc<std::sync::RwLock<CompanionDiagnosticsSnapshot>>,
+    companion_search_tx: tokio::sync::mpsc::UnboundedSender<CompanionSearchRequest>,
+    companion_search_rx: Option<tokio::sync::mpsc::UnboundedReceiver<CompanionSearchRequest>>,
+    script_search_cache: Arc<Mutex<VecDeque<Track>>>,
+    script_loading_playlists: HashSet<u64>,
     companion_server: Option<CompanionServerHandle>,
     pending_script_cmds: VecDeque<(String, ScriptCommand)>,
     script_ui: ScriptManagerUiSnapshot,
     script_status_badge: Option<String>,
+    script_fade_in_secs: Option<f32>,
+    script_fade_out_secs: Option<f32>,
+    last_ended_playback_gen: Option<u64>,
+    track_listen_accum_secs: f64,
+    track_listen_last_sample: Option<Instant>,
     last_script_track_id: Option<u64>,
     last_script_playing: bool,
     last_script_volume: f32,
@@ -743,6 +786,8 @@ pub struct App {
     last_script_crossfade: ScriptCrossfadeInfo,
     last_script_auto_level: bool,
     last_script_progress_push: Instant,
+    last_script_levels_push: Instant,
+    last_companion_diag_refresh: Instant,
     last_script_ui_refresh: Instant,
     acknowledged_error_count: u64,
     error_popover_open: bool,
@@ -833,11 +878,18 @@ impl App {
         let script_shared_state = Arc::new(std::sync::RwLock::new(ScriptStateSnapshot::default()));
         let (script_event_tx, _) = tokio::sync::broadcast::channel(128);
         let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (companion_search_tx, companion_search_rx) = tokio::sync::mpsc::unbounded_channel();
+        let companion_artwork = Arc::new(std::sync::RwLock::new(None));
+        let companion_diagnostics = Arc::new(std::sync::RwLock::new(
+            CompanionDiagnosticsSnapshot {
+                app_version: APP_VERSION.to_string(),
+                active_backend: "native".to_string(),
+                ..Default::default()
+            },
+        ));
+        let script_search_cache = Arc::new(Mutex::new(VecDeque::new()));
         let initial_script_eq = compute_script_eq_info(&settings);
-        let initial_script_crossfade = ScriptCrossfadeInfo {
-            enabled: settings.crossfade_enabled,
-            duration_secs: sanitize_f32(settings.crossfade_duration_secs),
-        };
+        let initial_script_crossfade = compute_script_crossfade_info(&settings, None, None);
         let initial_script_auto_level = settings.auto_level_enabled;
 
         let app = Self {
@@ -952,10 +1004,22 @@ impl App {
             script_event_tx,
             companion_cmd_tx,
             companion_cmd_rx,
+            companion_artwork,
+            companion_artwork_is_large: false,
+            companion_diagnostics,
+            companion_search_tx,
+            companion_search_rx: Some(companion_search_rx),
+            script_search_cache,
+            script_loading_playlists: HashSet::new(),
             companion_server: None,
             pending_script_cmds: VecDeque::new(),
             script_ui: ScriptManagerUiSnapshot::default(),
             script_status_badge: None,
+            script_fade_in_secs: None,
+            script_fade_out_secs: None,
+            last_ended_playback_gen: None,
+            track_listen_accum_secs: 0.0,
+            track_listen_last_sample: None,
             last_script_track_id: None,
             last_script_playing: false,
             last_script_volume: sanitize_f32(initial_vol).clamp(0.0, 1.0),
@@ -966,6 +1030,8 @@ impl App {
             last_script_crossfade: initial_script_crossfade,
             last_script_auto_level: initial_script_auto_level,
             last_script_progress_push: Instant::now(),
+            last_script_levels_push: Instant::now(),
+            last_companion_diag_refresh: Instant::now(),
             last_script_ui_refresh: Instant::now(),
             acknowledged_error_count: 0,
             error_popover_open: false,
@@ -1046,7 +1112,9 @@ impl App {
             || updating
             || scripts_active
             || self.settings.live_sync_enabled;
-        let tick_ms = if is_playing
+        let tick_ms = if is_playing && scripts_active {
+            200
+        } else if is_playing
             || self.toast.is_some()
             || self.sleep_deadline.is_some()
             || self.settings_dirty_at.is_some()
@@ -1124,6 +1192,9 @@ impl App {
                 }
                 if Some(id) == self.mini_window {
                     self.mini_window = None;
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.push_script_state_and_event(None);
+                    }
                     return window::close(id);
                 }
                 Task::none()
@@ -1218,11 +1289,44 @@ impl App {
             Message::Platform(ev) => self.handle_platform_event(ev),
             Message::RuntimeReady(handle) => {
                 self.rt_handle = Some(handle.clone());
+                if let Some(mut search_rx) = self.companion_search_rx.take() {
+                    let search_cache = Arc::clone(&self.script_search_cache);
+                    handle.spawn(async move {
+                        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                        while let Some(req) = search_rx.recv().await {
+                            let sem_clone = Arc::clone(&sem);
+                            let cache_clone = Arc::clone(&search_cache);
+                            tokio::spawn(async move {
+                                let _permit = sem_clone.acquire_owned().await.ok();
+                                let limit = req.limit.clamp(1, 25);
+                                let res = async {
+                                    let mut client =
+                                        ScClient::new(KeyringCredentialStore::default())
+                                            .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
+                                    let page = client
+                                        .search_tracks(&req.query, limit)
+                                        .await
+                                        .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
+                                    let items: Vec<Track> =
+                                        page.items.into_iter().take(limit).collect();
+                                    let infos: Vec<ScriptTrackInfo> =
+                                        items.iter().map(track_to_script_info).collect();
+                                    cache_script_search_tracks(&cache_clone, items);
+                                    Ok(infos)
+                                }
+                                .await;
+                                let _ = req.reply_tx.send(res);
+                            });
+                        }
+                    });
+                }
+                self.refresh_listening_stats();
                 self.script_manager.set_rt_handle(handle.clone());
                 self.script_manager
                     .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
                 self.sync_script_ui_snapshot();
                 self.push_script_state_and_event(None);
+                self.refresh_companion_diagnostics();
                 if self.settings.script_api_server_enabled {
                     self.start_companion_server();
                 }
@@ -1381,6 +1485,10 @@ impl App {
                 self.playlists = playlists;
                 self.likes = likes;
                 self.feed = feed;
+                self.refresh_listening_stats();
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.push_script_state_and_event(None);
+                }
                 let tasks = vec![
                     self.ensure_pinned_and_hero_artwork(),
                     self.queue_visible_artwork_fetches(),
@@ -1405,6 +1513,9 @@ impl App {
                 }
                 self.active_nav = nav.clone();
                 self.main_scroll_y = 0.0;
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.push_script_state_and_event(None);
+                }
                 let reset_scroll = iced::widget::operation::scroll_to(
                     main_list_scroll_id(),
                     iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
@@ -1498,6 +1609,10 @@ impl App {
                 let title = playlist.title.clone();
                 let tracks = playlist.tracks.clone();
                 self.loaded_playlists.insert(pid, playlist);
+                self.script_loading_playlists.remove(&pid);
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.push_script_state_and_event(None);
+                }
                 match action {
                     PlaylistLoadAction::ViewOnly => {
                         self.status_line =
@@ -1735,6 +1850,9 @@ impl App {
             }
             Message::CloseMiniWindow => {
                 if let Some(id) = self.mini_window.take() {
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.push_script_state_and_event(None);
+                    }
                     window::close(id)
                 } else {
                     Task::none()
@@ -2135,6 +2253,7 @@ impl App {
                         ),
                     );
                     if self.settings.drm_webview_playback_enabled {
+                        self.last_ended_playback_gen = Some(self.playback_generation);
                         return self.start_drm_track(track);
                     }
                     self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
@@ -2156,16 +2275,27 @@ impl App {
             }
             Message::RetryTrack(track) => {
                 self.cancel_dj_voice_overlay();
+                if self.playback_notice.is_some()
+                    && self.current_track.as_ref().is_some_and(|t| t.id == track.id)
+                {
+                    self.last_ended_playback_gen = Some(self.playback_generation);
+                }
                 self.start_playing_track(track)
             }
             Message::WaveformLoaded { track_id, bars } => {
                 if self.current_track.as_ref().is_some_and(|t| t.id == track_id) {
                     self.current_waveform = bars;
                     self.waveform_reveal_anim.reset_and_animate(0.0, 1.0);
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.push_script_state_and_event(None);
+                    }
                 }
                 Task::none()
             }
             Message::ArtworkLoaded { url, bytes } => {
+                if let Some(ref data) = bytes {
+                    self.maybe_update_companion_artwork_for_url(&url, data);
+                }
                 self.artwork_cache.mark_finished(&url, bytes);
                 Task::none()
             }
@@ -2215,6 +2345,8 @@ impl App {
             }
             Message::CrossfadeDurationChanged(secs) => {
                 self.settings.crossfade_duration_secs = secs.clamp(1.0, 15.0);
+                self.script_fade_in_secs = None;
+                self.script_fade_out_secs = None;
                 self.mark_settings_dirty();
                 Task::none()
             }
@@ -2853,6 +2985,9 @@ impl App {
                 self.show_queue = !self.show_queue;
                 self.right_panel_anim
                     .set_target(if self.show_queue { 1.0 } else { 0.0 });
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.push_script_state_and_event(None);
+                }
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::SetQueueTab(tab) => {
@@ -3092,6 +3227,7 @@ impl App {
                             self.status_line = format!("Audio output: {dev_name}");
                             self.engine = Some(engine);
                             if let Some(track) = self.current_track.clone() {
+                                self.last_ended_playback_gen = Some(self.playback_generation);
                                 return self.start_playing_track(track);
                             }
                         }
@@ -3115,6 +3251,14 @@ impl App {
                     let _ = st.artwork.clear(&st.db);
                 }
                 self.artwork_cache = ArtworkMemoryCache::default();
+                self.companion_artwork_is_large = false;
+                {
+                    let mut guard = self
+                        .companion_artwork
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = None;
+                }
                 self.refresh_storage_stats();
                 self.status_line = "Artwork cache cleared".to_string();
                 Task::batch([
@@ -3124,10 +3268,16 @@ impl App {
             }
             Message::ToggleMiniPlayer => {
                 if let Some(id) = self.mini_window.take() {
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.push_script_state_and_event(None);
+                    }
                     window::close(id)
                 } else {
                     let (id, task) = window::open(mini_window_settings());
                     self.mini_window = Some(id);
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.push_script_state_and_event(None);
+                    }
                     task.map(Message::MiniWindowOpened)
                 }
             }
@@ -3682,6 +3832,80 @@ impl App {
                     Task::none()
                 }
             },
+            Message::ScriptSearchFinished {
+                request_id,
+                query,
+                result,
+            } => {
+                let (tracks, error) = match result {
+                    Ok(items) => {
+                        let infos: Vec<ScriptTrackInfo> =
+                            items.iter().map(track_to_script_info).collect();
+                        cache_script_search_tracks(&self.script_search_cache, items);
+                        (infos, None)
+                    }
+                    Err(err) => (Vec::new(), Some(crate::diagnostics::redact_secrets(&err))),
+                };
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.emit_script_event_only(ScriptEvent::SearchResults {
+                        request_id,
+                        query,
+                        tracks,
+                        error,
+                    });
+                }
+                Task::none()
+            }
+            Message::ScriptPlaylistLoaded {
+                playlist_id,
+                result,
+            } => {
+                self.script_loading_playlists.remove(&playlist_id);
+                match result {
+                    Ok(playlist) => {
+                        self.loaded_playlists.insert(playlist.id, playlist);
+                        if self.settings.scripts_enabled || self.companion_server.is_some() {
+                            self.push_script_state_and_event(None);
+                        }
+                    }
+                    Err(err) => {
+                        crate::diagnostics::warn(
+                            "scripts",
+                            format!("library_load_playlist id={playlist_id} failed: {err}"),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::ScriptShortcutPressed(shortcut) => {
+                if !self.settings.scripts_enabled {
+                    return Task::none();
+                }
+                let matched: Vec<(String, String)> = self
+                    .script_ui
+                    .actions
+                    .iter()
+                    .filter(|a| a.shortcut.as_deref() == Some(shortcut.as_str()))
+                    .map(|a| (a.script_id.clone(), a.action_id.clone()))
+                    .collect();
+                if matched.is_empty() {
+                    return Task::none();
+                }
+                let current_track_id = self.current_track.as_ref().map(|t| t.id);
+                for (script_id, action_id) in matched {
+                    self.script_manager.trigger_action(
+                        script_id.clone(),
+                        action_id.clone(),
+                        current_track_id,
+                    );
+                    self.emit_script_event_only(ScriptEvent::HotkeyTriggered {
+                        script_id,
+                        action_id,
+                        shortcut: shortcut.clone(),
+                    });
+                }
+                Task::none()
+            }
             Message::QuitApp => self.shutdown_and_exit(),
         }
     }
@@ -3774,6 +3998,7 @@ impl App {
     }
 
     fn reset_session_state(&mut self) {
+        self.emit_track_ended_if_needed(false, true);
         self.cancel_dj_voice_overlay();
         self.dj_voice_client.shutdown();
         self.dj_voice_status = DjVoiceStatus::Off;
@@ -3795,12 +4020,16 @@ impl App {
         self.playlists.clear();
         self.feed.clear();
         self.loaded_playlists.clear();
+        self.script_loading_playlists.clear();
         self.search_results.clear();
         self.resolved_tracks.clear();
         self.resolved_url = None;
         self.queue = TrueShuffleQueue::new(self.queue.shuffle_enabled());
         self.current_track = None;
         self.current_waveform = default_waveform();
+        self.track_listen_accum_secs = 0.0;
+        self.track_listen_last_sample = None;
+        self.refresh_companion_artwork_from_disk();
         self.standby_track_id = None;
         self.standby_loading = false;
         self.crossfade_triggered_for_gen = None;
@@ -3892,7 +4121,12 @@ impl App {
             .dj_voice_client
             .request_synthesis(&line.speech_text, self.settings.dj_voice_id)
         {
-            self.dj_pending_subtitle = Some((id, line.subtitle));
+            self.dj_pending_subtitle = Some((
+                id,
+                line.subtitle,
+                self.settings.dj_voice_id.id().to_string(),
+                track.map(|t| t.id),
+            ));
         }
     }
 
@@ -4094,10 +4328,11 @@ impl App {
             cur_queue_len.min(MAX_SCRIPT_SNAPSHOT_QUEUE),
         );
         let cur_eq = compute_script_eq_info(&self.settings);
-        let cur_crossfade = ScriptCrossfadeInfo {
-            enabled: self.settings.crossfade_enabled,
-            duration_secs: sanitize_f32(self.settings.crossfade_duration_secs),
-        };
+        let cur_crossfade = compute_script_crossfade_info(
+            &self.settings,
+            self.script_fade_in_secs,
+            self.script_fade_out_secs,
+        );
         let cur_auto_level = self.settings.auto_level_enabled;
         let mut events = Vec::new();
 
@@ -4157,12 +4392,35 @@ impl App {
             }
         }
 
+        if api_active
+            && self.last_companion_diag_refresh.elapsed() >= COMPANION_DIAGNOSTICS_REFRESH_INTERVAL
+        {
+            self.last_companion_diag_refresh = Instant::now();
+            self.refresh_companion_diagnostics();
+        }
+
         if !events.is_empty() || executed_any || periodic_due {
             let mut ev_iter = events.into_iter();
             self.push_script_state_and_event(ev_iter.next());
             for ev in ev_iter {
                 self.emit_script_event_only(ev);
             }
+        }
+
+        if cur_playing && self.last_script_levels_push.elapsed() >= SCRIPT_AUDIO_LEVELS_INTERVAL {
+            self.last_script_levels_push = Instant::now();
+            let levels = self.current_script_audio_levels();
+            {
+                let mut guard = self
+                    .script_shared_state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.audio_levels = levels.clone();
+            }
+            if scripts_active {
+                self.script_manager.update_audio_levels(levels.clone());
+            }
+            self.emit_script_event_only(ScriptEvent::AudioLevels { levels });
         }
 
         if tasks.is_empty() {
@@ -4172,8 +4430,206 @@ impl App {
         }
     }
 
+    fn current_script_audio_levels(&self) -> ScriptAudioLevels {
+        let (peak_left, peak_right, rms_left, rms_right) =
+            if self.is_playing() && self.active_backend == ActiveBackend::Native {
+                self.engine.as_ref().map_or((0.0, 0.0, 0.0, 0.0), |e| {
+                    let tel = e.telemetry();
+                    (
+                        sanitize_f32(tel.peak_left).clamp(0.0, 1.0),
+                        sanitize_f32(tel.peak_right).clamp(0.0, 1.0),
+                        sanitize_f32(tel.rms_left).clamp(0.0, 1.0),
+                        sanitize_f32(tel.rms_right).clamp(0.0, 1.0),
+                    )
+                })
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+        let integrated_lufs = self
+            .current_auto_level
+            .map(|s| s.integrated_lufs)
+            .filter(|v| v.is_finite());
+        let auto_level_gain_db = self.current_auto_level.and_then(|s| {
+            if self.settings.auto_level_enabled {
+                let lin = sc_audio::compute_auto_level_gain(&s, sc_audio::DEFAULT_TARGET_LUFS);
+                if lin.is_finite() && lin > 0.0 {
+                    let db = 20.0 * lin.log10();
+                    db.is_finite().then_some(db)
+                } else {
+                    None
+                }
+            } else {
+                Some(0.0)
+            }
+        });
+        ScriptAudioLevels {
+            peak_left,
+            peak_right,
+            rms_left,
+            rms_right,
+            integrated_lufs,
+            auto_level_gain_db,
+        }
+    }
+
+    fn emit_track_ended_if_needed(&mut self, completed: bool, skipped: bool) {
+        let playback_gen = self.playback_generation;
+        if playback_gen == 0 || self.last_ended_playback_gen == Some(playback_gen) {
+            return;
+        }
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        self.last_ended_playback_gen = Some(playback_gen);
+        let mut listened = self.track_listen_accum_secs;
+        if self.is_playing()
+            && let Some(prev) = self.track_listen_last_sample.take()
+        {
+            listened += prev.elapsed().as_secs_f64().min(2.0);
+        }
+        let pos = self.active_position_secs().max(0.0);
+        let listened_secs = sanitize_f64(if listened > 0.05 { listened } else { pos }.max(0.0));
+        if self.settings.scripts_enabled || self.companion_server.is_some() {
+            self.emit_script_event_only(ScriptEvent::TrackEnded {
+                track: track_to_script_info(&track),
+                completed,
+                skipped,
+                listened_secs,
+            });
+        }
+    }
+
+    fn maybe_update_companion_artwork_for_url(&mut self, url: &str, data: &[u8]) {
+        let Some(track) = self.current_track.as_ref() else {
+            return;
+        };
+        let Some(raw) = track.effective_artwork_url() else {
+            return;
+        };
+        let large_key = large_artwork_url(raw);
+        let thumb_key = thumbnail_url(raw);
+        let is_large = url == large_key;
+        let is_thumb = url == thumb_key;
+        if !is_large && !is_thumb {
+            return;
+        }
+        if is_thumb && self.companion_artwork_is_large {
+            let same_track = self
+                .companion_artwork
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|a| a.track_id))
+                == Some(track.id);
+            if same_track {
+                return;
+            }
+        }
+        let Some(content_type) = detect_companion_image_content_type(data) else {
+            return;
+        };
+        let mut guard = self
+            .companion_artwork
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CompanionArtwork {
+            track_id: Some(track.id),
+            content_type: content_type.to_string(),
+            bytes: data.to_vec(),
+        });
+        self.companion_artwork_is_large = is_large;
+    }
+
+    fn refresh_companion_artwork_from_disk(&mut self) {
+        let Some(track) = self.current_track.as_ref() else {
+            self.companion_artwork_is_large = false;
+            let mut guard = self
+                .companion_artwork
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            return;
+        };
+        let tid = track.id;
+        let already_loaded_large = self.companion_artwork_is_large
+            && self
+                .companion_artwork
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|a| a.track_id))
+                == Some(tid);
+        if already_loaded_large {
+            return;
+        }
+
+        let mut found: Option<(CompanionArtwork, bool)> = None;
+        if let Some(raw) = track.effective_artwork_url()
+            && let Some(storage) = &self.storage
+            && let Ok(guard) = storage.lock()
+        {
+            let now = now_unix();
+            for (key, is_large) in [(large_artwork_url(raw), true), (thumbnail_url(raw), false)] {
+                if let Ok(Some(bytes)) = guard.artwork.get(&guard.db, &key, now)
+                    && let Some(ct) = detect_companion_image_content_type(&bytes)
+                {
+                    found = Some((
+                        CompanionArtwork {
+                            track_id: Some(tid),
+                            content_type: ct.to_string(),
+                            bytes,
+                        },
+                        is_large,
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let mut guard = self
+            .companion_artwork
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((art, is_large)) = found {
+            *guard = Some(art);
+            self.companion_artwork_is_large = is_large;
+        } else if guard.as_ref().and_then(|a| a.track_id) != Some(tid) {
+            *guard = None;
+            self.companion_artwork_is_large = false;
+        }
+    }
+
+    fn build_companion_diagnostics(&self) -> CompanionDiagnosticsSnapshot {
+        let tel = self.engine.as_ref().map(|e| e.telemetry());
+        CompanionDiagnosticsSnapshot {
+            app_version: APP_VERSION.to_string(),
+            active_backend: match self.active_backend {
+                ActiveBackend::Native => "native".to_string(),
+                ActiveBackend::DrmWebView => "drm_webview".to_string(),
+            },
+            sample_rate: tel.map(|t| t.sample_rate).unwrap_or(0),
+            underruns: tel.map(|t| t.underruns).unwrap_or(0),
+            stream_errors: tel.map(|t| t.stream_errors).unwrap_or(0),
+            crossfades_completed: tel.map(|t| t.crossfades_completed).unwrap_or(0),
+            warn_count: crate::diagnostics::warn_count(),
+            error_count: crate::diagnostics::error_count(),
+        }
+    }
+
+    fn refresh_companion_diagnostics(&self) {
+        let snap = self.build_companion_diagnostics();
+        let mut guard = self
+            .companion_diagnostics
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = snap;
+    }
+
     fn build_script_state_snapshot(&self) -> ScriptStateSnapshot {
         let eq = compute_script_eq_info(&self.settings);
+        let crossfade = compute_script_crossfade_info(
+            &self.settings,
+            self.script_fade_in_secs,
+            self.script_fade_out_secs,
+        );
 
         let sleep_timer_minutes_left = match self.sleep_timer_choice {
             SleepTimerChoice::Off | SleepTimerChoice::EndOfTrack => None,
@@ -4224,6 +4680,117 @@ impl App {
             .map(track_to_script_info)
             .collect();
 
+        let waveform = if self.current_track.is_some() {
+            self.current_waveform
+                .iter()
+                .take(MAX_SCRIPT_SNAPSHOT_WAVEFORM)
+                .copied()
+                .map(|v| sanitize_f32(v).clamp(0.0, 1.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let audio_levels = self.current_script_audio_levels();
+
+        let eq_presets: Vec<ScriptEqPresetInfo> = builtin_eq_presets()
+            .into_iter()
+            .map(|p| ScriptEqPresetInfo {
+                name: p.name,
+                bands_db: p.bands_db.map(sanitize_f32),
+                builtin: true,
+            })
+            .chain(
+                self.settings
+                    .custom_eq_presets
+                    .iter()
+                    .map(|p| ScriptEqPresetInfo {
+                        name: p.name.clone(),
+                        bands_db: p.bands_db.map(sanitize_f32),
+                        builtin: false,
+                    }),
+            )
+            .collect();
+
+        let top_tracks: Vec<ScriptTopTrackStat> = self
+            .stats_top_tracks
+            .iter()
+            .take(MAX_SCRIPT_SNAPSHOT_TOP_TRACKS)
+            .map(|item| {
+                let known = self.find_known_track(item.stats.track_id);
+                let title = item
+                    .title
+                    .clone()
+                    .or_else(|| known.as_ref().map(|t| t.title.clone()))
+                    .unwrap_or_else(|| format!("Track #{}", item.stats.track_id));
+                let artist = item
+                    .artist
+                    .clone()
+                    .or_else(|| known.as_ref().map(|t| t.artist_name().to_string()))
+                    .unwrap_or_default();
+                let permalink_url = known
+                    .as_ref()
+                    .map(|t| sanitize_public_url(&t.permalink_url))
+                    .filter(|u| !u.is_empty());
+                ScriptTopTrackStat {
+                    track_id: item.stats.track_id,
+                    title,
+                    artist,
+                    play_count: item.stats.play_count,
+                    total_played_ms: item.stats.total_played_ms,
+                    permalink_url,
+                }
+            })
+            .collect();
+
+        let mut playlist_tracks = std::collections::HashMap::new();
+        for pl in &self.playlists {
+            if playlist_tracks.len() >= MAX_SCRIPT_SNAPSHOT_PLAYLIST_TRACKS_MAP {
+                break;
+            }
+            if let Some(loaded) = self.loaded_playlists.get(&pl.id) {
+                playlist_tracks.insert(
+                    pl.id,
+                    loaded
+                        .tracks
+                        .iter()
+                        .take(MAX_SCRIPT_SNAPSHOT_TRACKS_PER_PLAYLIST)
+                        .map(track_to_script_info)
+                        .collect(),
+                );
+            }
+        }
+        if playlist_tracks.len() < MAX_SCRIPT_SNAPSHOT_PLAYLIST_TRACKS_MAP {
+            let mut extra_ids: Vec<u64> = self
+                .loaded_playlists
+                .keys()
+                .copied()
+                .filter(|id| !playlist_tracks.contains_key(id))
+                .collect();
+            extra_ids.sort_unstable();
+            for pid in extra_ids {
+                if playlist_tracks.len() >= MAX_SCRIPT_SNAPSHOT_PLAYLIST_TRACKS_MAP {
+                    break;
+                }
+                if let Some(loaded) = self.loaded_playlists.get(&pid) {
+                    playlist_tracks.insert(
+                        pid,
+                        loaded
+                            .tracks
+                            .iter()
+                            .take(MAX_SCRIPT_SNAPSHOT_TRACKS_PER_PLAYLIST)
+                            .map(track_to_script_info)
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        let dj_voices: Vec<String> = DjVoiceId::all()
+            .iter()
+            .map(|v| v.id().to_string())
+            .collect();
+
         ScriptStateSnapshot {
             playing: self.is_playing(),
             position_secs: sanitize_f64(self.active_position_secs().max(0.0)),
@@ -4245,10 +4812,7 @@ impl App {
                 unique_tracks: self.stats_summary.unique_tracks,
             },
             eq,
-            crossfade: ScriptCrossfadeInfo {
-                enabled: self.settings.crossfade_enabled,
-                duration_secs: sanitize_f32(self.settings.crossfade_duration_secs),
-            },
+            crossfade,
             auto_level_enabled: self.settings.auto_level_enabled,
             output_devices: self.output_devices.clone(),
             active_output_device: self
@@ -4260,6 +4824,17 @@ impl App {
             dj_voice_enabled: self.settings.dj_voice_enabled,
             dj_archetype: self.settings.dj_archetype.label().to_string(),
             sleep_timer_minutes_left,
+            waveform,
+            audio_levels,
+            eq_presets,
+            top_tracks,
+            playlist_tracks,
+            dj_talk_frequency: self.settings.dj_talk_frequency.label().to_string(),
+            dj_voice_volume: sanitize_f32(self.settings.dj_voice_volume).clamp(0.20, 1.40),
+            dj_voices,
+            active_nav: active_nav_key(&self.active_nav),
+            mini_player_open: self.mini_window.is_some(),
+            queue_panel_open: self.show_queue,
         }
     }
 
@@ -4311,16 +4886,25 @@ impl App {
             );
             return;
         };
+        self.refresh_companion_artwork_from_disk();
+        self.refresh_companion_diagnostics();
+        self.push_script_state_and_event(None);
         let token = self.settings.script_api_token.clone();
+        let extras = CompanionServerExtras {
+            artwork: Arc::clone(&self.companion_artwork),
+            diagnostics: Arc::clone(&self.companion_diagnostics),
+            search_tx: Some(self.companion_search_tx.clone()),
+        };
         let mut last_err = None;
         for attempt in 0..5 {
-            match CompanionServerHandle::start(
+            match CompanionServerHandle::start_with_extras(
                 &rt,
                 port,
                 token.clone(),
                 Arc::clone(&self.script_shared_state),
                 self.companion_cmd_tx.clone(),
                 self.script_event_tx.clone(),
+                extras.clone(),
             ) {
                 Ok(handle) => {
                     crate::diagnostics::info(
@@ -4552,6 +5136,53 @@ impl App {
                     Task::none()
                 }
             }
+            ScriptCommand::QueueAppend { track_ids } => {
+                let mut tracks = Vec::new();
+                let mut seen = HashSet::new();
+                for id in track_ids.into_iter().take(MAX_SCRIPT_QUEUE_APPEND) {
+                    if id == 0 || !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some(track) = self.find_known_track(id) {
+                        tracks.push(track);
+                    }
+                }
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let added = self.queue.append_tracks(tracks);
+                if added > 0 {
+                    crate::diagnostics::record_breadcrumb(format!(
+                        "[{source}] queue_append +{added}"
+                    ));
+                    self.persist_queue();
+                    self.status_line = format!("Appended {added} track(s) to queue");
+                    return Task::batch([
+                        self.maybe_preload_standby(),
+                        self.queue_visible_queue_artwork_fetches(),
+                    ]);
+                }
+                Task::none()
+            }
+            ScriptCommand::QueueMergePlaylist { playlist_id } => {
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] queue_merge_playlist id={playlist_id}"
+                ));
+                self.update(Message::MergePlaylistPressed(playlist_id))
+            }
+            ScriptCommand::QueueJumpTo { index } => {
+                if index >= self.queue.order().len() {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] queue_jump_to: index {index} out of bounds"),
+                    );
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] queue_jump_to idx={index}"
+                ));
+                self.update(Message::PlayTrackInQueue(index))
+            }
             ScriptCommand::QueueMove { from, to } => self.update(Message::MoveQueueItem(from, to)),
             ScriptCommand::QueueRemove { index } => self.update(Message::RemoveQueueItem(index)),
             ScriptCommand::QueueClear => {
@@ -4572,6 +5203,68 @@ impl App {
                 ])
             }
             ScriptCommand::QueueOptimizeForDj => self.update(Message::OptimizeQueueDjNow),
+            ScriptCommand::LibrarySearch {
+                request_id,
+                query,
+                limit,
+            } => {
+                let req_id = clip_chars(request_id.trim(), 128);
+                let q = clip_chars(query.trim(), 200);
+                let lim = limit.unwrap_or(20).clamp(1, 50);
+                if q.is_empty() {
+                    self.emit_script_event_only(ScriptEvent::SearchResults {
+                        request_id: req_id,
+                        query: q,
+                        tracks: Vec::new(),
+                        error: Some("Search query must not be empty".to_string()),
+                    });
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!("[{source}] library_search"));
+                let q_for_task = q.clone();
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .search_tracks(&q_for_task, lim)
+                            .await
+                            .map(|p| p.items.into_iter().take(lim).collect())
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::ScriptSearchFinished {
+                        request_id: req_id,
+                        query: q,
+                        result,
+                    },
+                )
+            }
+            ScriptCommand::LibraryLoadPlaylist { playlist_id } => {
+                if self.loaded_playlists.contains_key(&playlist_id)
+                    || !self.script_loading_playlists.insert(playlist_id)
+                {
+                    return Task::none();
+                }
+                let secret = self
+                    .playlists
+                    .iter()
+                    .find(|p| p.id == playlist_id)
+                    .and_then(|p| p.secret_token.clone());
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .fetch_playlist_full(playlist_id, secret.as_deref())
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::ScriptPlaylistLoaded {
+                        playlist_id,
+                        result,
+                    },
+                )
+            }
             ScriptCommand::SetEqEnabled { enabled } => {
                 if self.settings.eq.enabled != enabled {
                     self.update(Message::ToggleEqEnabled)
@@ -4606,6 +5299,56 @@ impl App {
                     Task::none()
                 }
             }
+            ScriptCommand::SaveEqPreset { name, bands_db } => {
+                let clean_name: String = name
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect();
+                let clean_name = clean_name.trim().to_string();
+                if clean_name.is_empty() {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] save_eq_preset: empty preset name"),
+                    );
+                    return Task::none();
+                }
+                if builtin_eq_presets()
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&clean_name))
+                {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] save_eq_preset: cannot overwrite built-in '{clean_name}'"),
+                    );
+                    return Task::none();
+                }
+                let sanitized = bands_db.map(|b| sanitize_f32(b).clamp(-12.0, 12.0));
+                if let Some(existing) = self
+                    .settings
+                    .custom_eq_presets
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(&clean_name))
+                {
+                    existing.bands_db = sanitized;
+                } else if self.settings.custom_eq_presets.len() >= MAX_CUSTOM_PRESETS {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!(
+                            "[{source}] save_eq_preset: custom preset limit reached ({MAX_CUSTOM_PRESETS})"
+                        ),
+                    );
+                    return Task::none();
+                } else {
+                    self.settings.custom_eq_presets.push(SavedEqPreset {
+                        name: clean_name.clone(),
+                        bands_db: sanitized,
+                    });
+                }
+                self.persist_settings();
+                Task::none()
+            }
             ScriptCommand::SetCrossfade {
                 enabled,
                 duration_secs,
@@ -4615,6 +5358,83 @@ impl App {
                     && dur.is_finite()
                 {
                     self.settings.crossfade_duration_secs = dur.clamp(1.0, 15.0);
+                    self.script_fade_in_secs = None;
+                    self.script_fade_out_secs = None;
+                }
+                self.persist_settings();
+                Task::none()
+            }
+            ScriptCommand::SetCrossfadeAdvanced {
+                enabled,
+                duration_secs,
+                curve,
+                split_enabled,
+                fade_in_secs,
+                fade_out_secs,
+            } => {
+                if let Some(en) = enabled {
+                    self.settings.crossfade_enabled = en;
+                }
+                if let Some(dur) = duration_secs
+                    && dur.is_finite()
+                {
+                    self.settings.crossfade_duration_secs = dur.clamp(1.0, 15.0);
+                    if fade_in_secs.is_none() && fade_out_secs.is_none() && split_enabled != Some(true)
+                    {
+                        self.script_fade_in_secs = None;
+                        self.script_fade_out_secs = None;
+                    }
+                }
+                if let Some(raw_curve) = curve {
+                    if let Some(parsed) =
+                        parse_crossfade_curve(&raw_curve, &self.settings.custom_crossfade_presets)
+                    {
+                        self.settings.crossfade_curve = parsed;
+                    } else {
+                        crate::diagnostics::warn(
+                            "scripts",
+                            format!("[{source}] set_crossfade_advanced: unknown curve '{raw_curve}'"),
+                        );
+                    }
+                }
+                if let Some(split) = split_enabled {
+                    let h = handles_for_curve(&self.settings.crossfade_curve);
+                    let currently_split = !h.linked;
+                    if split != currently_split {
+                        self.settings.crossfade_curve = CrossfadeCurve::CustomBezier {
+                            linked: !split,
+                            out_p1: h.out_p1,
+                            out_p2: h.out_p2,
+                            in_p1: h.in_p1,
+                            in_p2: h.in_p2,
+                        };
+                    }
+                    if !split {
+                        self.script_fade_in_secs = None;
+                        self.script_fade_out_secs = None;
+                    }
+                }
+                let mut updated_split_dur = false;
+                if let Some(fi) = fade_in_secs
+                    && fi.is_finite()
+                {
+                    self.script_fade_in_secs = Some(fi.clamp(0.5, 15.0));
+                    updated_split_dur = true;
+                }
+                if let Some(fo) = fade_out_secs
+                    && fo.is_finite()
+                {
+                    self.script_fade_out_secs = Some(fo.clamp(0.5, 15.0));
+                    updated_split_dur = true;
+                }
+                if duration_secs.is_none() && updated_split_dur {
+                    let fi = self
+                        .script_fade_in_secs
+                        .unwrap_or(self.settings.crossfade_duration_secs);
+                    let fo = self
+                        .script_fade_out_secs
+                        .unwrap_or(self.settings.crossfade_duration_secs);
+                    self.settings.crossfade_duration_secs = fi.max(fo).clamp(1.0, 15.0);
                 }
                 self.persist_settings();
                 Task::none()
@@ -4688,9 +5508,39 @@ impl App {
                     .and_then(parse_dj_voice_id)
                     .unwrap_or(self.settings.dj_voice_id);
                 if let Some(id) = self.dj_voice_client.request_synthesis(&clipped, voice_id) {
-                    self.dj_pending_subtitle = Some((id, clipped));
+                    self.dj_pending_subtitle = Some((
+                        id,
+                        clipped,
+                        voice_id.id().to_string(),
+                        self.current_track.as_ref().map(|t| t.id),
+                    ));
                 }
                 Task::none()
+            }
+            ScriptCommand::DjExpandQueue => self.update(Message::DjExpandRelated),
+            ScriptCommand::SetDjVoiceEnabled { enabled } => {
+                if self.settings.dj_voice_enabled != enabled {
+                    self.update(Message::ToggleDjVoiceEnabled)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetDjTalkFrequency { frequency } => {
+                if let Some(freq) = parse_dj_talk_frequency(&frequency) {
+                    self.update(Message::SelectDjTalkFrequency(freq))
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] set_dj_talk_frequency: unknown '{frequency}'"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetDjVoiceVolume { volume } => {
+                if !volume.is_finite() {
+                    return Task::none();
+                }
+                self.update(Message::DjVoiceVolumeChanged(volume.clamp(0.20, 1.40)))
             }
             ScriptCommand::SetTheme { theme } => {
                 if let Some(mode) = parse_theme_mode(&theme) {
@@ -4774,6 +5624,39 @@ impl App {
                     .filter(|t| !t.is_empty());
                 Task::none()
             }
+            ScriptCommand::CopyToClipboard { text } => {
+                let clipped = truncate_utf8_bytes(&text, MAX_SCRIPT_CLIPBOARD_BYTES);
+                iced::clipboard::write(clipped)
+            }
+            ScriptCommand::Navigate { target } => {
+                if let Some(nav) = parse_nav_target(&target) {
+                    self.update(Message::SelectNav(nav))
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] navigate: unknown target '{target}'"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::ToggleMiniPlayer => self.update(Message::ToggleMiniPlayer),
+            ScriptCommand::SetMiniPlayer { open } => {
+                if open && self.mini_window.is_none() {
+                    self.update(Message::ToggleMiniPlayer)
+                } else if !open && self.mini_window.is_some() {
+                    self.update(Message::CloseMiniWindow)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::ToggleQueuePanel => self.update(Message::ToggleQueuePanel),
+            ScriptCommand::SetQueuePanel { open } => {
+                if self.show_queue != open {
+                    self.update(Message::ToggleQueuePanel)
+                } else {
+                    Task::none()
+                }
+            }
         }
     }
 
@@ -4811,11 +5694,18 @@ impl App {
             }
         }
         if let Some(clip) = voice_clip {
-            if let Some((pid, subtitle)) = self.dj_pending_subtitle.take() {
+            if let Some((pid, subtitle, voice, track_id)) = self.dj_pending_subtitle.take() {
                 if pid == clip.id {
-                    self.dj_last_spoken_line = Some(subtitle);
+                    self.dj_last_spoken_line = Some(subtitle.clone());
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.emit_script_event_only(ScriptEvent::DjSpoke {
+                            text: subtitle,
+                            voice,
+                            track_id,
+                        });
+                    }
                 } else {
-                    self.dj_pending_subtitle = Some((pid, subtitle));
+                    self.dj_pending_subtitle = Some((pid, subtitle, voice, track_id));
                 }
             }
             if let Some(engine) = self.engine.as_mut() {
@@ -4825,6 +5715,15 @@ impl App {
                     self.settings.dj_voice_volume,
                 );
             }
+        }
+        if self.is_playing() && self.current_track.is_some() {
+            let now = Instant::now();
+            if let Some(prev) = self.track_listen_last_sample {
+                self.track_listen_accum_secs += now.duration_since(prev).as_secs_f64().min(2.0);
+            }
+            self.track_listen_last_sample = Some(now);
+        } else {
+            self.track_listen_last_sample = None;
         }
         if let Some(engine) = self.engine.as_mut() {
             engine.reap_retired_consumers();
@@ -4950,6 +5849,7 @@ impl App {
                     && dur_secs - pos_secs <= 0.25);
 
             if track_ended {
+                self.emit_track_ended_if_needed(true, false);
                 if self.sleep_timer_choice == SleepTimerChoice::EndOfTrack {
                     self.sleep_timer_choice = SleepTimerChoice::Off;
                     self.sleep_deadline = None;
@@ -5018,6 +5918,7 @@ impl App {
                 self.active_backend = ActiveBackend::Native;
                 self.drm_telemetry.playing = false;
                 if let Some(next) = self.queue.advance_next(policy).cloned() {
+                    self.emit_track_ended_if_needed(true, false);
                     self.persist_queue();
                     self.maybe_announce_natural_transition(&next);
                     return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
@@ -5153,6 +6054,7 @@ impl App {
             self.standby_track_id = None;
             self.standby_loading = false;
             if let Some(track) = self.current_track.clone() {
+                self.last_ended_playback_gen = Some(self.playback_generation);
                 return Task::batch([sync_task, self.start_playing_track(track)]);
             }
             return sync_task;
@@ -5171,6 +6073,7 @@ impl App {
         let remaining = dur_secs - pos_secs;
 
         if self.sleep_timer_choice == SleepTimerChoice::EndOfTrack && remaining <= 0.25 {
+            self.emit_track_ended_if_needed(true, false);
             self.sleep_timer_choice = SleepTimerChoice::Off;
             self.sleep_deadline = None;
             if let Some(engine) = &self.engine {
@@ -5234,6 +6137,7 @@ impl App {
                 self.swap_started_at = Some(Instant::now());
             }
             if let Some(next) = self.queue.advance_next(policy).cloned() {
+                self.emit_track_ended_if_needed(true, false);
                 self.persist_queue();
                 self.maybe_announce_natural_transition(&next);
                 return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
@@ -5253,6 +6157,7 @@ impl App {
                 let _ = engine.start_fade_out(dur, curve.clone());
             }
             if let Some(next) = self.queue.advance_next(policy).cloned() {
+                self.emit_track_ended_if_needed(true, false);
                 self.persist_queue();
                 self.maybe_announce_natural_transition(&next);
                 return Task::batch([
@@ -5269,29 +6174,31 @@ impl App {
                     .as_ref()
                     .is_some_and(|e| e.active_decoder_eof());
             remaining <= 0.05 || decoder_eof_drained
-        } && let Some(next) = self.queue.advance_next(policy).cloned()
-        {
-            if remaining > 0.05 {
-                crate::diagnostics::record_breadcrumb(format!(
-                    "eof-advance (track_id={})",
-                    track.id
-                ));
+        } {
+            self.emit_track_ended_if_needed(true, false);
+            if let Some(next) = self.queue.advance_next(policy).cloned() {
+                if remaining > 0.05 {
+                    crate::diagnostics::record_breadcrumb(format!(
+                        "eof-advance (track_id={})",
+                        track.id
+                    ));
+                }
+                self.persist_queue();
+                self.maybe_announce_natural_transition(&next);
+                if self.standby_track_id == Some(next.id)
+                    && has_standby_decoder
+                    && !is_drm_only_track(&next)
+                    && let Some(engine) = self.engine.as_mut()
+                {
+                    let baseline_preempts = engine.telemetry().preempt_swaps;
+                    let _ = engine.preempt_to_standby();
+                    self.swap_baseline_preempts = Some(baseline_preempts);
+                    self.swap_baseline_xfades = None;
+                    self.swap_started_at = Some(Instant::now());
+                    return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
+                }
+                return Task::batch([sync_task, self.start_playing_track(next)]);
             }
-            self.persist_queue();
-            self.maybe_announce_natural_transition(&next);
-            if self.standby_track_id == Some(next.id)
-                && has_standby_decoder
-                && !is_drm_only_track(&next)
-                && let Some(engine) = self.engine.as_mut()
-            {
-                let baseline_preempts = engine.telemetry().preempt_swaps;
-                let _ = engine.preempt_to_standby();
-                self.swap_baseline_preempts = Some(baseline_preempts);
-                self.swap_baseline_xfades = None;
-                self.swap_started_at = Some(Instant::now());
-                return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
-            }
-            return Task::batch([sync_task, self.start_playing_track(next)]);
         }
 
         if self.standby_track_id.is_none() && !self.standby_loading && !self.is_swap_in_flight() {
@@ -5322,7 +6229,10 @@ impl App {
             && let Ok(st) = storage.lock()
         {
             self.stats_summary = st.db.total_listening_summary().unwrap_or_default();
-            self.stats_top_tracks = st.db.top_played_tracks_with_meta(25).unwrap_or_default();
+            self.stats_top_tracks = st
+                .db
+                .top_played_tracks_with_meta(MAX_SCRIPT_SNAPSHOT_TOP_TRACKS)
+                .unwrap_or_default();
         }
     }
 
@@ -5341,11 +6251,18 @@ impl App {
                 return Some(t.clone());
             }
         }
-        self.search_results
+        if let Some(t) = self
+            .search_results
             .iter()
             .chain(self.resolved_tracks.iter())
             .find(|t| t.id == track_id)
-            .cloned()
+        {
+            return Some(t.clone());
+        }
+        self.script_search_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.iter().find(|t| t.id == track_id).cloned())
     }
 
     fn trigger_live_sync(&mut self, manual: bool) -> Task<Message> {
@@ -5426,6 +6343,7 @@ impl App {
         fade_in_secs: f32,
         curve: &CrossfadeCurve,
     ) -> Task<Message> {
+        self.emit_track_ended_if_needed(false, true);
         let cued_dur = self.drm_standby_duration;
         self.drm_standby_track_id = None;
         self.drm_standby_gen = None;
@@ -5447,6 +6365,9 @@ impl App {
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
+        self.track_listen_accum_secs = 0.0;
+        self.track_listen_last_sample = None;
+        self.refresh_companion_artwork_from_disk();
         self.drm_telemetry = DrmTelemetry {
             playback_gen: cue_gen,
             playing: true,
@@ -5494,6 +6415,7 @@ impl App {
     }
 
     fn start_drm_track(&mut self, track: Track) -> Task<Message> {
+        self.emit_track_ended_if_needed(false, true);
         if let Some(engine) = &self.engine {
             let _ = engine.pause();
         }
@@ -5524,6 +6446,9 @@ impl App {
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
+        self.track_listen_accum_secs = 0.0;
+        self.track_listen_last_sample = None;
+        self.refresh_companion_artwork_from_disk();
         self.drm_telemetry = DrmTelemetry {
             playback_gen: next_gen,
             playing: false,
@@ -5573,6 +6498,7 @@ impl App {
     }
 
     fn start_playing_track(&mut self, track: Track) -> Task<Message> {
+        self.emit_track_ended_if_needed(false, true);
         if is_drm_only_track(&track) {
             if self.settings.drm_webview_playback_enabled {
                 return self.start_drm_track(track);
@@ -5588,6 +6514,9 @@ impl App {
             self.invalidate_standby();
             self.playback_generation = self.alloc_generation();
             self.current_track = None;
+            self.track_listen_accum_secs = 0.0;
+            self.track_listen_last_sample = None;
+            self.refresh_companion_artwork_from_disk();
             self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
             self.push_platform_now_playing(true);
             return Task::none();
@@ -5613,6 +6542,9 @@ impl App {
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
+        self.track_listen_accum_secs = 0.0;
+        self.track_listen_last_sample = None;
+        self.refresh_companion_artwork_from_disk();
         self.dock_anim.set_target(1.0);
         self.playhead_anim.snap(0.0);
         self.refresh_current_auto_level();
@@ -5635,6 +6567,7 @@ impl App {
     }
 
     fn on_track_became_active(&mut self, track: Track, engine_pos: f64) -> Task<Message> {
+        self.emit_track_ended_if_needed(false, true);
         self.playback_notice = None;
         let next_gen = self.alloc_generation();
         self.playback_generation = next_gen;
@@ -5646,6 +6579,9 @@ impl App {
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = engine_pos;
         self.last_persisted_secs = 0;
+        self.track_listen_accum_secs = 0.0;
+        self.track_listen_last_sample = None;
+        self.refresh_companion_artwork_from_disk();
         self.dock_anim.set_target(1.0);
         self.playhead_anim.snap(0.0);
         self.refresh_current_auto_level();
@@ -10045,7 +10981,7 @@ impl App {
                 .width(Length::Fill),
             );
         } else {
-            for (i, item) in self.stats_top_tracks.iter().enumerate() {
+            for (i, item) in self.stats_top_tracks.iter().take(25).enumerate() {
                 let tid = item.stats.track_id;
                 let is_playing = playing_id == Some(tid);
                 let title = item
@@ -12437,6 +13373,308 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn cache_script_search_tracks(cache: &Arc<Mutex<VecDeque<Track>>>, tracks: Vec<Track>) {
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    for track in tracks {
+        if track.id == 0 {
+            continue;
+        }
+        if let Some(pos) = guard.iter().position(|t| t.id == track.id) {
+            guard.remove(pos);
+        }
+        if guard.len() >= MAX_SCRIPT_SEARCH_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back(track);
+    }
+}
+
+fn detect_companion_image_content_type(data: &[u8]) -> Option<&'static str> {
+    if data.len() < 12 {
+        return None;
+    }
+    if data[0] == 0xFF && data[1] == 0xD8 {
+        return Some("image/jpeg");
+    }
+    if data[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn canonicalize_iced_script_shortcut(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+) -> Option<String> {
+    if repeat || modifiers.logo() {
+        return None;
+    }
+    let ctrl = modifiers.control();
+    let alt = modifiers.alt();
+    if !ctrl && !alt {
+        return None;
+    }
+    let key_token: Option<String> = match key {
+        keyboard::Key::Named(named) => match named {
+            keyboard::key::Named::F1 => Some("F1".to_string()),
+            keyboard::key::Named::F2 => Some("F2".to_string()),
+            keyboard::key::Named::F3 => Some("F3".to_string()),
+            keyboard::key::Named::F4 => Some("F4".to_string()),
+            keyboard::key::Named::F5 => Some("F5".to_string()),
+            keyboard::key::Named::F6 => Some("F6".to_string()),
+            keyboard::key::Named::F7 => Some("F7".to_string()),
+            keyboard::key::Named::F8 => Some("F8".to_string()),
+            keyboard::key::Named::F9 => Some("F9".to_string()),
+            keyboard::key::Named::F10 => Some("F10".to_string()),
+            keyboard::key::Named::F11 => Some("F11".to_string()),
+            keyboard::key::Named::F12 => Some("F12".to_string()),
+            _ => None,
+        },
+        keyboard::Key::Character(c) => {
+            if c.len() == 1 {
+                let b = c.as_bytes()[0];
+                if b.is_ascii_alphabetic() {
+                    Some((b.to_ascii_uppercase() as char).to_string())
+                } else if b.is_ascii_digit() {
+                    Some((b as char).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        keyboard::Key::Unidentified => None,
+    }
+    .or_else(|| {
+        let keyboard::key::Physical::Code(code) = physical_key else {
+            return None;
+        };
+        let s = match code {
+            keyboard::key::Code::KeyA => "A",
+            keyboard::key::Code::KeyB => "B",
+            keyboard::key::Code::KeyC => "C",
+            keyboard::key::Code::KeyD => "D",
+            keyboard::key::Code::KeyE => "E",
+            keyboard::key::Code::KeyF => "F",
+            keyboard::key::Code::KeyG => "G",
+            keyboard::key::Code::KeyH => "H",
+            keyboard::key::Code::KeyI => "I",
+            keyboard::key::Code::KeyJ => "J",
+            keyboard::key::Code::KeyK => "K",
+            keyboard::key::Code::KeyL => "L",
+            keyboard::key::Code::KeyM => "M",
+            keyboard::key::Code::KeyN => "N",
+            keyboard::key::Code::KeyO => "O",
+            keyboard::key::Code::KeyP => "P",
+            keyboard::key::Code::KeyQ => "Q",
+            keyboard::key::Code::KeyR => "R",
+            keyboard::key::Code::KeyS => "S",
+            keyboard::key::Code::KeyT => "T",
+            keyboard::key::Code::KeyU => "U",
+            keyboard::key::Code::KeyV => "V",
+            keyboard::key::Code::KeyW => "W",
+            keyboard::key::Code::KeyX => "X",
+            keyboard::key::Code::KeyY => "Y",
+            keyboard::key::Code::KeyZ => "Z",
+            keyboard::key::Code::Digit0 => "0",
+            keyboard::key::Code::Digit1 => "1",
+            keyboard::key::Code::Digit2 => "2",
+            keyboard::key::Code::Digit3 => "3",
+            keyboard::key::Code::Digit4 => "4",
+            keyboard::key::Code::Digit5 => "5",
+            keyboard::key::Code::Digit6 => "6",
+            keyboard::key::Code::Digit7 => "7",
+            keyboard::key::Code::Digit8 => "8",
+            keyboard::key::Code::Digit9 => "9",
+            keyboard::key::Code::F1 => "F1",
+            keyboard::key::Code::F2 => "F2",
+            keyboard::key::Code::F3 => "F3",
+            keyboard::key::Code::F4 => "F4",
+            keyboard::key::Code::F5 => "F5",
+            keyboard::key::Code::F6 => "F6",
+            keyboard::key::Code::F7 => "F7",
+            keyboard::key::Code::F8 => "F8",
+            keyboard::key::Code::F9 => "F9",
+            keyboard::key::Code::F10 => "F10",
+            keyboard::key::Code::F11 => "F11",
+            keyboard::key::Code::F12 => "F12",
+            _ => return None,
+        };
+        Some(s.to_string())
+    });
+
+    let key_token = key_token?;
+    let mut raw = String::with_capacity(20);
+    if ctrl {
+        raw.push_str("Ctrl+");
+    }
+    if alt {
+        raw.push_str("Alt+");
+    }
+    if modifiers.shift() {
+        raw.push_str("Shift+");
+    }
+    raw.push_str(&key_token);
+    validate_script_shortcut(&raw)
+}
+
+fn crossfade_curve_name(curve: &CrossfadeCurve, custom_presets: &[CrossfadePreset]) -> String {
+    match curve {
+        CrossfadeCurve::Smooth => "Smooth".to_string(),
+        CrossfadeCurve::Clean => "Clean".to_string(),
+        CrossfadeCurve::Dj => "DJ".to_string(),
+        CrossfadeCurve::CustomBezier { .. } => builtin_crossfade_presets()
+            .into_iter()
+            .chain(custom_presets.iter().cloned())
+            .find(|p| &p.curve == curve)
+            .map(|p| p.name)
+            .unwrap_or_else(|| "Custom".to_string()),
+    }
+}
+
+fn parse_crossfade_curve(
+    raw: &str,
+    custom_presets: &[CrossfadePreset],
+) -> Option<CrossfadeCurve> {
+    let key = normalize_lookup_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(preset) = builtin_crossfade_presets()
+        .into_iter()
+        .chain(custom_presets.iter().cloned())
+        .find(|p| normalize_lookup_key(&p.name) == key)
+    {
+        return Some(preset.curve);
+    }
+    match key.as_str() {
+        "smooth" | "equalpower" | "scurve" | "cosine" | "exponential" => {
+            Some(CrossfadeCurve::Smooth)
+        }
+        "clean" | "linear" => Some(CrossfadeCurve::Clean),
+        "dj" | "djcut" | "cut" => Some(CrossfadeCurve::Dj),
+        _ => None,
+    }
+}
+
+fn compute_script_crossfade_info(
+    settings: &AppSettings,
+    fade_in_override: Option<f32>,
+    fade_out_override: Option<f32>,
+) -> ScriptCrossfadeInfo {
+    let handles = handles_for_curve(&settings.crossfade_curve);
+    let split_enabled = !handles.linked;
+    let dur = sanitize_f32(settings.crossfade_duration_secs).clamp(1.0, 15.0);
+    let fade_in_secs = if split_enabled {
+        fade_in_override
+            .map(|v| sanitize_f32(v).clamp(0.5, 15.0))
+            .unwrap_or(dur)
+    } else {
+        dur
+    };
+    let fade_out_secs = if split_enabled {
+        fade_out_override
+            .map(|v| sanitize_f32(v).clamp(0.5, 15.0))
+            .unwrap_or(dur)
+    } else {
+        dur
+    };
+    ScriptCrossfadeInfo {
+        enabled: settings.crossfade_enabled,
+        duration_secs: dur,
+        curve: crossfade_curve_name(&settings.crossfade_curve, &settings.custom_crossfade_presets),
+        fade_in_secs,
+        fade_out_secs,
+        split_enabled,
+    }
+}
+
+fn parse_dj_talk_frequency(raw: &str) -> Option<DjTalkFrequency> {
+    let key = normalize_lookup_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    match key.as_str() {
+        "everyset" | "often" | "frequent" | "high" | "active" => Some(DjTalkFrequency::EverySet),
+        "relaxed" | "balanced" | "medium" | "normal" | "moderate" => Some(DjTalkFrequency::Relaxed),
+        "minimal" | "rare" | "low" | "quiet" | "off" | "never" => Some(DjTalkFrequency::Minimal),
+        _ => None,
+    }
+}
+
+fn active_nav_key(nav: &ActiveNav) -> String {
+    match nav {
+        ActiveNav::Feed => "feed".to_string(),
+        ActiveNav::Likes => "likes".to_string(),
+        ActiveNav::Playlist(id) => format!("playlist:{id}"),
+        ActiveNav::Search => "search".to_string(),
+        ActiveNav::PasteUrl => "paste_url".to_string(),
+        ActiveNav::Studio => "studio".to_string(),
+        ActiveNav::Stats => "stats".to_string(),
+        ActiveNav::Settings => "settings".to_string(),
+    }
+}
+
+fn parse_nav_target(raw: &str) -> Option<ActiveNav> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("playlist:") {
+        let id: u64 = rest.trim().parse().ok()?;
+        return (id > 0).then_some(ActiveNav::Playlist(id));
+    }
+    match lower.as_str() {
+        "likes" => Some(ActiveNav::Likes),
+        "feed" => Some(ActiveNav::Feed),
+        "studio" => Some(ActiveNav::Studio),
+        "stats" => Some(ActiveNav::Stats),
+        "settings" => Some(ActiveNav::Settings),
+        "search" => Some(ActiveNav::Search),
+        "paste_url" | "paste-url" | "url" => Some(ActiveNav::PasteUrl),
+        _ => None,
+    }
+}
+
+fn sanitize_https_url_strip_query(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if clean.len() <= 512
+        && clean
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && !clean.bytes().any(|b| b <= b' ' || b == 0x7f)
+    {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
 fn bound_snapshot_index(current_index: Option<usize>, queue_len: usize) -> Option<usize> {
     current_index.filter(|&i| i < queue_len)
 }
@@ -12480,9 +13718,11 @@ fn is_valid_soundcloud_https_url(raw: &str) -> bool {
 fn track_to_script_info(track: &Track) -> ScriptTrackInfo {
     let artwork_url = track
         .effective_artwork_url()
-        .map(|u| u.trim().split(['?', '#']).next().unwrap_or("").trim())
-        .filter(|u| u.starts_with("https://"))
-        .map(str::to_string);
+        .and_then(sanitize_https_url_strip_query);
+    let waveform_url = track
+        .waveform_url
+        .as_deref()
+        .and_then(sanitize_https_url_strip_query);
     ScriptTrackInfo {
         id: track.id,
         title: track.title.clone(),
@@ -12491,10 +13731,13 @@ fn track_to_script_info(track: &Track) -> ScriptTrackInfo {
         permalink_url: sanitize_public_url(&track.permalink_url),
         artwork_url,
         genre: track.genre.clone(),
-        bpm: None,
-        playback_count: None,
-        likes_count: None,
+        bpm: track.bpm.filter(|v| v.is_finite() && *v > 0.0),
+        playback_count: track.playback_count,
+        likes_count: track.likes_count,
         is_drm_only: is_drm_only_track(track),
+        tags: track.parsed_tags(),
+        created_at: track.created_at.clone(),
+        waveform_url,
     }
 }
 
@@ -12826,5 +14069,267 @@ mod tests {
         let info = compute_script_eq_info(&settings);
         assert!(info.enabled);
         assert_eq!(info.bands_db, [0.0, 1.5, 0.0, 0.0, -2.0]);
+    }
+
+    #[test]
+    fn track_to_script_info_populates_v2_metadata_and_strips_query() {
+        let track = Track {
+            id: 99,
+            title: "Midnight Run".to_string(),
+            duration: 215_000,
+            permalink_url: "https://soundcloud.com/dj/midnight-run".to_string(),
+            waveform_url: Some("https://wave.sndcdn.com/abc.json?token=secret".to_string()),
+            tag_list: Some("synthwave \"deep house\" chill".to_string()),
+            created_at: Some("2026-01-15T12:00:00Z".to_string()),
+            bpm: Some(124.5),
+            playback_count: Some(12_345),
+            likes_count: Some(678),
+            ..Default::default()
+        };
+        let info = track_to_script_info(&track);
+        assert_eq!(info.tags, vec!["synthwave", "deep house", "chill"]);
+        assert_eq!(info.created_at.as_deref(), Some("2026-01-15T12:00:00Z"));
+        assert_eq!(
+            info.waveform_url.as_deref(),
+            Some("https://wave.sndcdn.com/abc.json")
+        );
+        assert_eq!(info.bpm, Some(124.5));
+        assert_eq!(info.playback_count, Some(12_345));
+        assert_eq!(info.likes_count, Some(678));
+
+        let bad_bpm = Track {
+            bpm: Some(f32::NAN),
+            waveform_url: Some("http://insecure.example/w.json".to_string()),
+            ..Default::default()
+        };
+        let bad_info = track_to_script_info(&bad_bpm);
+        assert_eq!(bad_info.bpm, None);
+        assert_eq!(bad_info.waveform_url, None);
+    }
+
+    #[test]
+    fn v2_script_helpers_parse_shortcuts_nav_curves_dj_and_artwork() {
+        // Shortcut canonicalization (Ctrl+Shift+C allowed, Ctrl+C reserved, repeat ignored)
+        let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        assert_eq!(
+            canonicalize_iced_script_shortcut(
+                &keyboard::Key::Character("c".into()),
+                keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                ctrl_shift,
+                false,
+            ),
+            Some("Ctrl+Shift+C".to_string())
+        );
+        assert_eq!(
+            canonicalize_iced_script_shortcut(
+                &keyboard::Key::Character("c".into()),
+                keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                keyboard::Modifiers::CTRL,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            canonicalize_iced_script_shortcut(
+                &keyboard::Key::Character("!".into()),
+                keyboard::key::Physical::Code(keyboard::key::Code::Digit1),
+                ctrl_shift,
+                false,
+            ),
+            Some("Ctrl+Shift+1".to_string())
+        );
+        assert_eq!(
+            canonicalize_iced_script_shortcut(
+                &keyboard::Key::Named(keyboard::key::Named::F9),
+                keyboard::key::Physical::Code(keyboard::key::Code::F9),
+                keyboard::Modifiers::ALT,
+                false,
+            ),
+            Some("Alt+F9".to_string())
+        );
+        assert_eq!(
+            canonicalize_iced_script_shortcut(
+                &keyboard::Key::Named(keyboard::key::Named::F9),
+                keyboard::key::Physical::Code(keyboard::key::Code::F9),
+                keyboard::Modifiers::ALT,
+                true,
+            ),
+            None
+        );
+
+        // Navigation targets
+        assert_eq!(parse_nav_target("likes"), Some(ActiveNav::Likes));
+        assert_eq!(parse_nav_target("Studio"), Some(ActiveNav::Studio));
+        assert_eq!(parse_nav_target("playlist:42"), Some(ActiveNav::Playlist(42)));
+        assert_eq!(parse_nav_target("playlist:0"), None);
+        assert_eq!(parse_nav_target("unknown"), None);
+        assert_eq!(active_nav_key(&ActiveNav::Playlist(42)), "playlist:42");
+
+        // Crossfade curve parsing & info
+        assert_eq!(parse_crossfade_curve("equal_power", &[]), Some(CrossfadeCurve::Smooth));
+        assert_eq!(parse_crossfade_curve("linear", &[]), Some(CrossfadeCurve::Clean));
+        assert_eq!(parse_crossfade_curve("DJ", &[]), Some(CrossfadeCurve::Dj));
+        assert!(parse_crossfade_curve("Fast Cut", &[]).is_some());
+        assert_eq!(parse_crossfade_curve("nonexistent", &[]), None);
+
+        let mut settings = AppSettings::default();
+        settings.crossfade_duration_secs = 6.0;
+        let cf = compute_script_crossfade_info(&settings, Some(3.0), Some(5.0));
+        assert!(!cf.split_enabled);
+        assert_eq!(cf.curve, "Smooth");
+        assert_eq!(cf.fade_in_secs, 6.0);
+        assert_eq!(cf.fade_out_secs, 6.0);
+
+        settings.crossfade_curve = CrossfadeCurve::CustomBezier {
+            linked: false,
+            out_p1: (0.2, 0.2),
+            out_p2: (0.8, 0.8),
+            in_p1: (0.2, 0.2),
+            in_p2: (0.8, 0.8),
+        };
+        let cf_split = compute_script_crossfade_info(&settings, Some(3.5), Some(5.5));
+        assert!(cf_split.split_enabled);
+        assert_eq!(cf_split.fade_in_secs, 3.5);
+        assert_eq!(cf_split.fade_out_secs, 5.5);
+
+        // DJ talk frequency
+        assert_eq!(parse_dj_talk_frequency("Every set"), Some(DjTalkFrequency::EverySet));
+        assert_eq!(parse_dj_talk_frequency("every_set"), Some(DjTalkFrequency::EverySet));
+        assert_eq!(parse_dj_talk_frequency("often"), Some(DjTalkFrequency::EverySet));
+        assert_eq!(parse_dj_talk_frequency("balanced"), Some(DjTalkFrequency::Relaxed));
+        assert_eq!(parse_dj_talk_frequency("minimal"), Some(DjTalkFrequency::Minimal));
+        assert_eq!(parse_dj_talk_frequency("bad"), None);
+        assert_eq!(DjTalkFrequency::Relaxed.label(), "Relaxed");
+
+        // Companion artwork content-type magic bytes
+        assert_eq!(
+            detect_companion_image_content_type(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_companion_image_content_type(&[
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0
+            ]),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_companion_image_content_type(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(detect_companion_image_content_type(b"GIF89a000000"), None);
+        assert_eq!(detect_companion_image_content_type(b"<svg></svg>123"), None);
+
+        // UTF-8 safe byte truncation for clipboard
+        let s = "é".repeat(10_000);
+        let clipped = truncate_utf8_bytes(&s, MAX_SCRIPT_CLIPBOARD_BYTES);
+        assert_eq!(clipped.len(), MAX_SCRIPT_CLIPBOARD_BYTES);
+        assert!(clipped.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn handle_app_event_preserves_builtin_shortcuts_without_hijacking_script_hotkeys() {
+        let make_key_event = |key: keyboard::Key,
+                              physical_key: keyboard::key::Physical,
+                              modifiers: keyboard::Modifiers| {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key,
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let win_id = window::Id::unique();
+        let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+
+        // Built-in F11 and Ctrl+B/K/F still trigger built-in app actions.
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::F11),
+                    keyboard::key::Physical::Code(keyboard::key::Code::F11),
+                    keyboard::Modifiers::empty(),
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ToggleFullscreenWindow)
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character("b".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyB),
+                    keyboard::Modifiers::CTRL,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ToggleSidebar)
+        ));
+
+        // Valid script hotkeys Ctrl+Shift+B/K/F and Ctrl+F11 / Alt+F11 are NOT hijacked.
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character("b".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyB),
+                    ctrl_shift,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ScriptShortcutPressed(ref s)) if s == "Ctrl+Shift+B"
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character("k".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyK),
+                    ctrl_shift,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ScriptShortcutPressed(ref s)) if s == "Ctrl+Shift+K"
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character("f".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyF),
+                    ctrl_shift,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ScriptShortcutPressed(ref s)) if s == "Ctrl+Shift+F"
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::F11),
+                    keyboard::key::Physical::Code(keyboard::key::Code::F11),
+                    keyboard::Modifiers::CTRL,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ScriptShortcutPressed(ref s)) if s == "Ctrl+F11"
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::F11),
+                    keyboard::key::Physical::Code(keyboard::key::Code::F11),
+                    keyboard::Modifiers::ALT,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::ScriptShortcutPressed(ref s)) if s == "Alt+F11"
+        ));
     }
 }

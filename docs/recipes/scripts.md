@@ -217,3 +217,142 @@ sc.on("track_changed", (data) => {
   sc.theme.resetPalette();
 });
 ```
+
+## 6. ListenBrainz / Last.fm Scrobbler (`listenbrainz-scrobbler.js`)
+
+Uses the v2.0 `track_ended` event (`completed`, `skipped`, `listened_secs`) and `res.json()` to submit finished listens to [ListenBrainz](https://listenbrainz.org) over HTTPS. *(To target Last.fm instead, swap `@connect` to `ws.audioscrobbler.com` and sign the `track.scrobble` POST parameters.)*
+
+```js
+// @name ListenBrainz Scrobbler
+// @version 2.0.0
+// @author True Shuffle
+// @description Submits completed listens to ListenBrainz on track_ended.
+// @permissions playback:read, ui:actions, storage, net:fetch
+// @connect api.listenbrainz.org
+
+sc.ui.registerSetting("enabled", "Enable Scrobbling", { type: "toggle" }, true);
+sc.ui.registerSetting("user_token", "ListenBrainz User Token", { type: "text" }, "");
+sc.ui.registerSetting(
+  "min_listen_secs",
+  "Minimum Listen Time (s)",
+  { type: "slider", min: 15, max: 120, step: 5 },
+  30,
+);
+
+function updateBadge() {
+  const count = Number(sc.storage.get("scrobble_count")) || 0;
+  sc.ui.setStatusBadge(count > 0 ? "Scrobbled: " + count : null);
+}
+
+sc.on("track_ended", (data) => {
+  if (sc.ui.getSetting("enabled") === false) return;
+  if (!data || !data.track) return;
+
+  const token = String(sc.ui.getSetting("user_token") || "").trim();
+  if (!token) return;
+
+  const rawMin = Number(sc.ui.getSetting("min_listen_secs"));
+  const minSecs = Number.isFinite(rawMin) ? rawMin : 30;
+  const durationSecs = (data.track.duration_ms || 0) / 1000;
+  const qualified =
+    data.listened_secs >= minSecs &&
+    (data.completed || (!data.skipped && durationSecs > 0 && data.listened_secs >= durationSecs * 0.5));
+
+  if (!qualified) return;
+
+  const listenedAt = Math.floor(Date.now() / 1000 - data.listened_secs);
+  const payload = {
+    listen_type: "single",
+    payload: [
+      {
+        listened_at: listenedAt,
+        track_metadata: {
+          artist_name: data.track.artist,
+          track_name: data.track.title,
+          additional_info: {
+            media_player: "SoundCloud True Shuffle Desktop",
+            media_player_version: sc.appVersion,
+            origin_url: data.track.permalink_url || undefined,
+            duration_ms: data.track.duration_ms || undefined,
+            tags: Array.isArray(data.track.tags) ? data.track.tags.slice(0, 10) : undefined,
+          },
+        },
+      },
+    ],
+  };
+
+  try {
+    const res = sc.net.fetch("https://api.listenbrainz.org/1/submit-listens", {
+      method: "POST",
+      headers: {
+        Authorization: "Token " + token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const parsed = res.json();
+      const nextCount = (Number(sc.storage.get("scrobble_count")) || 0) + 1;
+      sc.storage.set("scrobble_count", nextCount);
+      updateBadge();
+      sc.log("Scrobbled (" + (parsed && parsed.status ? parsed.status : "ok") + "): " + data.track.artist + " - " + data.track.title);
+    } else {
+      sc.warn("ListenBrainz HTTP " + res.status + ": " + res.body);
+    }
+  } catch (err) {
+    sc.error("Scrobble failed: " + err);
+  }
+});
+
+updateBadge();
+```
+
+## 7. Hotkey + Clipboard Now-Playing Copier (`copy-now-playing-hotkey.js`)
+
+Binds a non-reserved in-app shortcut (`Ctrl+Shift+C`) and a sidebar button to copy the current track + SoundCloud link using the write-only `ui:clipboard` permission. *(A combined starter version is also installed via **Settings → Scripts & API → Examples** as `smart-scrobble-and-copy.js`.)*
+
+```js
+// @name Hotkey Now-Playing Copier
+// @version 2.0.0
+// @author True Shuffle
+// @description Copies the current track and link via Ctrl+Shift+C or sidebar button.
+// @permissions playback:read, ui:actions, ui:clipboard
+
+sc.ui.registerSetting(
+  "format",
+  "Copy Format",
+  { type: "select", options: ["Artist - Title + URL", "Artist - Title", "URL Only"] },
+  "Artist - Title + URL",
+);
+sc.ui.registerAction("copy_now_playing", "Copy Now Playing", "sidebar");
+const canonicalShortcut = sc.ui.registerHotkey("Ctrl+Shift+C", "copy_now_playing");
+sc.log("Registered hotkey: " + canonicalShortcut + " (API v" + sc.apiVersion + ")");
+
+function formatTrack(track) {
+  const mode = sc.ui.getSetting("format");
+  if (mode === "URL Only") return track.permalink_url || (track.artist + " - " + track.title);
+  if (mode === "Artist - Title") return track.artist + " - " + track.title;
+  return track.permalink_url
+    ? track.artist + " - " + track.title + " (" + track.permalink_url + ")"
+    : track.artist + " - " + track.title;
+}
+
+// Pressing the hotkey fires both `action_triggered` and `hotkey_triggered`, so run
+// the shared copy handler on `action_triggered` to avoid copying twice.
+sc.on("action_triggered", (data) => {
+  if (!data || data.action_id !== "copy_now_playing") return;
+  const track = sc.playback.getCurrentTrack();
+  if (!track) {
+    sc.ui.toast("Nothing is playing right now.");
+    return;
+  }
+  sc.ui.copyText(formatTrack(track));
+  sc.ui.toast("Copied: " + track.artist + " - " + track.title);
+});
+
+sc.on("hotkey_triggered", (data) => {
+  if (data && data.action_id === "copy_now_playing") {
+    sc.log("Triggered via hotkey " + data.shortcut);
+  }
+});
+```

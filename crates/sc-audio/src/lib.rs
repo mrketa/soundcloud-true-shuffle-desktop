@@ -56,6 +56,75 @@ pub struct EngineTelemetry {
     pub crossfades_completed: u64,
     pub preempt_swaps: u64,
     pub sample_rate: u32,
+    pub peak_left: f32,
+    pub peak_right: f32,
+    pub rms_left: f32,
+    pub rms_right: f32,
+}
+
+impl EngineTelemetry {
+    pub fn from_shared(shared: &MixerSharedTelemetry, sample_rate: u32) -> Self {
+        let frames = shared.active_frames_played.load(Ordering::Relaxed);
+        let sr = sample_rate.max(1);
+        let active_deck = if shared.active_deck.load(Ordering::Relaxed) == 0 {
+            DeckId::A
+        } else {
+            DeckId::B
+        };
+        let playing = shared.playing.load(Ordering::Relaxed);
+        let voice_playing = shared.voice_playing.load(Ordering::Relaxed);
+        let (peak_left, peak_right, rms_left, rms_right) = if playing || voice_playing {
+            (
+                clamp_finite(
+                    f32::from_bits(shared.peak_left_bits.load(Ordering::Relaxed)),
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
+                clamp_finite(
+                    f32::from_bits(shared.peak_right_bits.load(Ordering::Relaxed)),
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
+                clamp_finite(
+                    f32::from_bits(shared.rms_left_bits.load(Ordering::Relaxed)),
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
+                clamp_finite(
+                    f32::from_bits(shared.rms_right_bits.load(Ordering::Relaxed)),
+                    0.0,
+                    1.0,
+                    0.0,
+                ),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        Self {
+            active_deck,
+            playing,
+            voice_playing,
+            crossfade_active: shared.crossfade_active.load(Ordering::Relaxed),
+            crossfade_progress: f32::from_bits(
+                shared.crossfade_progress_bits.load(Ordering::Relaxed),
+            ),
+            active_position_secs: frames as f64 / sr as f64,
+            active_deck_drained: shared.active_deck_drained.load(Ordering::Relaxed),
+            underruns: shared.underruns.load(Ordering::Relaxed),
+            output_frames: shared.output_frames.load(Ordering::Relaxed),
+            stream_errors: shared.stream_errors.load(Ordering::Relaxed),
+            crossfades_completed: shared.crossfades_completed.load(Ordering::Relaxed),
+            preempt_swaps: shared.preempt_swaps.load(Ordering::Relaxed),
+            sample_rate: sr,
+            peak_left,
+            peak_right,
+            rms_left,
+            rms_right,
+        }
+    }
 }
 
 pub struct AudioEngine {
@@ -447,25 +516,7 @@ impl AudioEngine {
     }
 
     pub fn telemetry(&self) -> EngineTelemetry {
-        let frames = self.telemetry.active_frames_played.load(Ordering::Relaxed);
-        let sr = self.output.sample_rate().max(1);
-        EngineTelemetry {
-            active_deck: self.active_deck(),
-            playing: self.telemetry.playing.load(Ordering::Relaxed),
-            voice_playing: self.telemetry.voice_playing.load(Ordering::Relaxed),
-            crossfade_active: self.telemetry.crossfade_active.load(Ordering::Relaxed),
-            crossfade_progress: f32::from_bits(
-                self.telemetry.crossfade_progress_bits.load(Ordering::Relaxed),
-            ),
-            active_position_secs: frames as f64 / sr as f64,
-            active_deck_drained: self.telemetry.active_deck_drained.load(Ordering::Relaxed),
-            underruns: self.telemetry.underruns.load(Ordering::Relaxed),
-            output_frames: self.telemetry.output_frames.load(Ordering::Relaxed),
-            stream_errors: self.telemetry.stream_errors.load(Ordering::Relaxed),
-            crossfades_completed: self.telemetry.crossfades_completed.load(Ordering::Relaxed),
-            preempt_swaps: self.telemetry.preempt_swaps.load(Ordering::Relaxed),
-            sample_rate: sr,
-        }
+        EngineTelemetry::from_shared(&self.telemetry, self.output.sample_rate())
     }
 }
 
@@ -498,5 +549,61 @@ mod guard_tests {
     fn preload_guard_rejects_when_crossfade_active() {
         assert!(ensure_not_crossfading(false).is_ok());
         assert!(ensure_not_crossfading(true).is_err());
+    }
+
+    #[test]
+    fn engine_telemetry_exposes_clamped_peak_and_rms_and_zeros_when_paused() {
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(16);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(16);
+        let shared = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(48_000, 2, 1.0, false, cmd_rx, garbage_tx, Arc::clone(&shared));
+
+        // Feed stereo DC after micro-fade so expected post-soft-clip peak == RMS.
+        let (mut prod, cons) = RingBuffer::<f32>::new(4_096);
+        for _ in 0..1_024 {
+            prod.push(0.6).unwrap();
+            prod.push(-0.3).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+            })
+            .unwrap();
+
+        let mut warmup = vec![0.0_f32; 400 * 2];
+        mixer.render_stereo_f32(&mut warmup);
+        let mut block = vec![0.0_f32; 256 * 2];
+        mixer.render_stereo_f32(&mut block);
+
+        let tel = EngineTelemetry::from_shared(&shared, 48_000);
+        assert!(tel.playing);
+        assert!((tel.peak_left - 0.6).abs() < 1e-4, "peak_left={}", tel.peak_left);
+        assert!((tel.peak_right - 0.3).abs() < 1e-4, "peak_right={}", tel.peak_right);
+        assert!((tel.rms_left - 0.6).abs() < 1e-4, "rms_left={}", tel.rms_left);
+        assert!((tel.rms_right - 0.3).abs() < 1e-4, "rms_right={}", tel.rms_right);
+
+        // Non-finite or out-of-range bits are sanitized/clamped into 0.0..=1.0.
+        shared.peak_left_bits.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        shared.peak_right_bits.store(2.5_f32.to_bits(), Ordering::Relaxed);
+        shared.rms_left_bits.store((-0.5_f32).to_bits(), Ordering::Relaxed);
+        shared.rms_right_bits.store(f32::INFINITY.to_bits(), Ordering::Relaxed);
+        let clamped = EngineTelemetry::from_shared(&shared, 48_000);
+        assert_eq!(clamped.peak_left, 0.0);
+        assert_eq!(clamped.peak_right, 1.0);
+        assert_eq!(clamped.rms_left, 0.0);
+        assert_eq!(clamped.rms_right, 0.0);
+
+        // Paused resets EngineTelemetry levels to 0.0.
+        cmd_tx.push(MixerCommand::Pause).unwrap();
+        mixer.render_stereo_f32(&mut block);
+        let paused = EngineTelemetry::from_shared(&shared, 48_000);
+        assert!(!paused.playing);
+        assert_eq!(paused.peak_left, 0.0);
+        assert_eq!(paused.peak_right, 0.0);
+        assert_eq!(paused.rms_left, 0.0);
+        assert_eq!(paused.rms_right, 0.0);
     }
 }

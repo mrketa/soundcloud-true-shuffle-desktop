@@ -14,6 +14,10 @@ This happens automatically whenever you add/remove a permission in `// @permissi
 - Infinite `Promise.resolve().then(...)` chains trip the **1,000** microtask jobs-per-turn limit.
 - Deep recursion trips the **128** call recursion limit.
 
+### `sc.ui.registerHotkey` throws "Invalid or reserved shortcut"
+- Shortcuts must include `Ctrl` or `Alt` (plus optional `Shift`) and a single `A-Z`, `0-9`, or `F1`–`F12` key.
+- Reserved shortcuts (`Ctrl+A`, `Ctrl+B`, `Ctrl+C`, `Ctrl+F`, `Ctrl+K`, `Ctrl+Q`, `Ctrl+V`, `Ctrl+W`, `Ctrl+X`, `Ctrl+Y`, `Ctrl+Z`, `Alt+F4`) cannot be registered by scripts. Try a shifted combo such as `Ctrl+Shift+C` or `Alt+Shift+D`.
+
 ### `sc.net.fetch` returns an error
 - Confirm both `net:fetch` is in `// @permissions` **and** the exact hostname is in `// @connect`.
 - Only `https://` on port `443` to public IPs is permitted (no `http://`, `localhost`, LAN IPs, or redirects).
@@ -23,9 +27,14 @@ This happens automatically whenever you add/remove a permission in `// @permissi
 
 | Symptom | Cause & Fix |
 | --- | --- |
-| `401 Unauthorized` | Missing or mismatched token. Copy the current token from **Settings → Scripts & API → Copy Token**. For HTTP use `Authorization: Bearer <token>`; `?token=` works only on `/api/v1/ws`. |
+| `400 Bad Request` | Invalid JSON payload, `/api/v1/commands` batch > 16 items, `?fmt=` > 160 chars, missing/oversized `?q=` on `/api/v1/search`, or unsupported `Transfer-Encoding` header. |
+| `401 Unauthorized` | Missing or mismatched token. Copy the current token from **Settings → Scripts & API → Copy Token**. For HTTP (including `/api/v1/artwork/current` and `/api/v1/now-playing.txt`) use `Authorization: Bearer <token>`; `?token=` works only on `/api/v1/ws`. |
 | `403 Forbidden` | Invalid `Host` or `Origin` header. Connect via `127.0.0.1:<port>` or `localhost:<port>`. Local HTML files (`file://` / `null`) are allowed; external `https://` sites are blocked. |
-| `429 Too Many Requests` | Exceeded **60 commands / second** rate limit. Debounce rapid sliders or volume calls. |
+| `404 Not Found` | Unknown route, or `GET /api/v1/artwork/current` when no cover art is cached for the active track. |
+| `405 Method Not Allowed` | Wrong HTTP verb for an existing endpoint (e.g. `GET` on `/api/v1/command` or `POST` on `/api/v1/state`). |
+| `429 Too Many Requests` | Exceeded **60 commands / second** rate limit (shared across `/api/v1/command`, `/api/v1/commands` per command, `/api/v1/search`, and WebSocket commands). Debounce rapid sliders or volume calls. |
+| `502` / `503` / `504` on `/api/v1/search` | Upstream search failure (`502`), search bridge not yet active (`503`), or 5 s search timeout (`504`). |
+| No `audio_levels` events on WebSocket | `audio_levels` is opt-in by default to prevent 5 Hz floods. Send `{ "type": "subscribe", "events": ["audio_levels", ...] }` (or `["*"]`) after connecting. |
 | Port already in use | Another process is using port `38471`. Check what is listening locally or change `script_api_port` in settings. |
 | OBS overlay shows blank | Enable **Localhost Companion API**, verify the token inside the HTML file matches **Copy Token**, and confirm `ws://127.0.0.1:38471/api/v1/ws?token=...`. |
 

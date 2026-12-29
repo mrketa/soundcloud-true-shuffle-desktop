@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use rand::RngCore;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
@@ -16,19 +16,30 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
-use crate::protocol::{ScriptCommand, ScriptEvent, ScriptStateSnapshot};
+use crate::protocol::{
+    CompanionArtwork, CompanionDiagnosticsSnapshot, CompanionSearchRequest, ScriptCommand,
+    ScriptEvent, ScriptStateSnapshot,
+};
 use crate::spec::{COMPANION_API_DOC, SCRIPT_API_DTS};
 
 pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_CMDS_PER_SEC: usize = 60;
+pub const MAX_BATCH_COMMANDS: usize = 16;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_TOKEN_LEN: usize = 16;
+const MAX_NOW_PLAYING_FMT_CHARS: usize = 160;
+const MAX_SEARCH_QUERY_CHARS: usize = 200;
+const DEFAULT_SEARCH_LIMIT: usize = 10;
+const MAX_SEARCH_LIMIT: usize = 25;
+const MAX_WS_REQUEST_ID_CHARS: usize = 64;
+const MAX_WS_SUBSCRIBE_EVENTS: usize = 64;
 const COMMAND_SOURCE: &str = "companion-api";
 
 /// Generates a 256-bit cryptographically random API token encoded as 64 lowercase hex chars.
@@ -99,6 +110,16 @@ impl RateLimiter {
     }
 
     fn allow(&self) -> bool {
+        self.allow_n(1)
+    }
+
+    fn allow_n(&self, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
+        if count > MAX_CMDS_PER_SEC {
+            return false;
+        }
         let now = Instant::now();
         let window = Duration::from_secs(1);
         let mut queue = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
@@ -108,12 +129,22 @@ impl RateLimiter {
         {
             queue.pop_front();
         }
-        if queue.len() >= MAX_CMDS_PER_SEC {
+        if queue.len().saturating_add(count) > MAX_CMDS_PER_SEC {
             return false;
         }
-        queue.push_back(now);
+        for _ in 0..count {
+            queue.push_back(now);
+        }
         true
     }
+}
+
+/// Optional extra shared handles wired by the desktop host for Companion API v2 routes.
+#[derive(Clone, Default)]
+pub struct CompanionServerExtras {
+    pub artwork: Arc<RwLock<Option<CompanionArtwork>>>,
+    pub diagnostics: Arc<RwLock<CompanionDiagnosticsSnapshot>>,
+    pub search_tx: Option<mpsc::UnboundedSender<CompanionSearchRequest>>,
 }
 
 struct ServerContext {
@@ -122,12 +153,17 @@ struct ServerContext {
     shared_state: Arc<RwLock<ScriptStateSnapshot>>,
     cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
     event_tx: broadcast::Sender<ScriptEvent>,
+    artwork: Arc<RwLock<Option<CompanionArtwork>>>,
+    diagnostics: Arc<RwLock<CompanionDiagnosticsSnapshot>>,
+    search_tx: Option<mpsc::UnboundedSender<CompanionSearchRequest>>,
+    search_timeout: Duration,
     rate_limiter: RateLimiter,
 }
 
 /// Handle controlling a running localhost HTTP + WebSocket Companion API server.
 ///
-/// The listener is only bound when [`CompanionServerHandle::start`] is called.
+/// The listener is only bound when [`CompanionServerHandle::start`] or
+/// [`CompanionServerHandle::start_with_extras`] is called.
 /// Dropping the handle signals shutdown and aborts the accept loop.
 pub struct CompanionServerHandle {
     bound_addr: SocketAddr,
@@ -143,6 +179,49 @@ impl CompanionServerHandle {
         shared_state: Arc<RwLock<ScriptStateSnapshot>>,
         cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
         event_tx: broadcast::Sender<ScriptEvent>,
+    ) -> Result<Self, String> {
+        Self::start_with_extras(
+            rt,
+            port,
+            token,
+            shared_state,
+            cmd_tx,
+            event_tx,
+            CompanionServerExtras::default(),
+        )
+    }
+
+    pub fn start_with_extras(
+        rt: &tokio::runtime::Handle,
+        port: u16,
+        token: String,
+        shared_state: Arc<RwLock<ScriptStateSnapshot>>,
+        cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
+        event_tx: broadcast::Sender<ScriptEvent>,
+        extras: CompanionServerExtras,
+    ) -> Result<Self, String> {
+        Self::start_internal(
+            rt,
+            port,
+            token,
+            shared_state,
+            cmd_tx,
+            event_tx,
+            extras,
+            SEARCH_TIMEOUT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_internal(
+        rt: &tokio::runtime::Handle,
+        port: u16,
+        token: String,
+        shared_state: Arc<RwLock<ScriptStateSnapshot>>,
+        cmd_tx: mpsc::UnboundedSender<(String, ScriptCommand)>,
+        event_tx: broadcast::Sender<ScriptEvent>,
+        extras: CompanionServerExtras,
+        search_timeout: Duration,
     ) -> Result<Self, String> {
         if token.len() < MIN_TOKEN_LEN {
             return Err(format!(
@@ -175,6 +254,10 @@ impl CompanionServerHandle {
             shared_state,
             cmd_tx,
             event_tx,
+            artwork: extras.artwork,
+            diagnostics: extras.diagnostics,
+            search_tx: extras.search_tx,
+            search_timeout,
             rate_limiter: RateLimiter::new(),
         });
         let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -530,15 +613,15 @@ async fn read_body_bounded(
     }
 }
 
-async fn write_http_response(
+async fn write_http_response_with_content_type(
     stream: &mut TcpStream,
     status_code: u16,
     reason: &str,
     cors_origin: Option<&str>,
     include_www_authenticate: bool,
-    json_body: Option<&[u8]>,
+    content_type: Option<&str>,
+    body: &[u8],
 ) {
-    let body = json_body.unwrap_or(&[]);
     let mut resp = Vec::with_capacity(256 + body.len());
     let mut header = format!(
         "HTTP/1.1 {status_code} {reason}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
@@ -553,8 +636,8 @@ async fn write_http_response(
     if include_www_authenticate {
         header.push_str("WWW-Authenticate: Bearer\r\n");
     }
-    if json_body.is_some() {
-        header.push_str("Content-Type: application/json; charset=utf-8\r\n");
+    if let Some(ct) = content_type {
+        header.push_str(&format!("Content-Type: {ct}\r\n"));
     }
     header.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     resp.extend_from_slice(header.as_bytes());
@@ -565,6 +648,248 @@ async fn write_http_response(
         let _ = stream.flush().await;
     })
     .await;
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    cors_origin: Option<&str>,
+    include_www_authenticate: bool,
+    json_body: Option<&[u8]>,
+) {
+    let content_type = json_body.map(|_| "application/json; charset=utf-8");
+    write_http_response_with_content_type(
+        stream,
+        status_code,
+        reason,
+        cors_origin,
+        include_www_authenticate,
+        content_type,
+        json_body.unwrap_or(&[]),
+    )
+    .await;
+}
+
+fn validate_artwork_content_type(raw: &str) -> Option<&'static str> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn strip_crlf_chars(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+fn parse_now_playing_fmt(query: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut fmt_val: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "fmt" {
+            if fmt_val.is_some() {
+                return Err("duplicate query parameter 'fmt'");
+            }
+            fmt_val = Some(v.into_owned());
+        }
+    }
+    if let Some(ref fmt) = fmt_val
+        && fmt.chars().count() > MAX_NOW_PLAYING_FMT_CHARS
+    {
+        return Err("query parameter 'fmt' exceeds 160 character limit");
+    }
+    Ok(fmt_val)
+}
+
+fn render_now_playing(state: &ScriptStateSnapshot, fmt: Option<&str>) -> String {
+    if state.current_track.is_none() && fmt.is_none() {
+        return String::new();
+    }
+    let template = fmt.unwrap_or("{artist} \u{2014} {title}");
+    let status = match state.current_track.as_ref() {
+        None => "idle",
+        Some(_) if state.playing => "playing",
+        Some(_) => "paused",
+    };
+    let (artist, title, genre) = match state.current_track.as_ref() {
+        Some(track) => (
+            strip_crlf_chars(&track.artist),
+            strip_crlf_chars(&track.title),
+            track
+                .genre
+                .as_deref()
+                .map(strip_crlf_chars)
+                .unwrap_or_default(),
+        ),
+        None => (String::new(), String::new(), String::new()),
+    };
+
+    let clean_template = strip_crlf_chars(template);
+    let mut out = String::with_capacity(clean_template.len() + artist.len() + title.len());
+    let mut rest = clean_template.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{artist}") {
+            out.push_str(&artist);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{title}") {
+            out.push_str(&title);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{genre}") {
+            out.push_str(&genre);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{status}") {
+            out.push_str(status);
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn parse_search_query(query: Option<&str>) -> Result<(String, usize), &'static str> {
+    let Some(query) = query else {
+        return Err("missing required query parameter 'q'");
+    };
+    let mut q_val: Option<String> = None;
+    let mut limit_val: Option<usize> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "q" {
+            if q_val.is_some() {
+                return Err("duplicate query parameter 'q'");
+            }
+            q_val = Some(v.into_owned());
+        } else if k == "limit" {
+            if limit_val.is_some() {
+                return Err("duplicate query parameter 'limit'");
+            }
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "invalid query parameter 'limit'")?;
+            limit_val = Some(parsed);
+        }
+    }
+    let raw_q = q_val.ok_or("missing required query parameter 'q'")?;
+    if raw_q.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err("query parameter 'q' must be 1..=200 characters");
+    }
+    let trimmed = raw_q.trim();
+    if trimmed.is_empty() {
+        return Err("query parameter 'q' must be 1..=200 characters");
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("query parameter 'q' contains invalid control characters");
+    }
+    let limit = limit_val
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_LIMIT);
+    Ok((trimmed.to_string(), limit))
+}
+
+fn extract_optional_id(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<String>, &'static str> {
+    match map.remove("id") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            if s.is_empty() || s.chars().count() > MAX_WS_REQUEST_ID_CHARS {
+                return Err("id must be 1..=64 characters");
+            }
+            if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("id contains invalid control characters");
+            }
+            Ok(Some(s))
+        }
+        Some(_) => Err("id must be a string"),
+    }
+}
+
+fn batch_item_ok(id: Option<&str>) -> serde_json::Value {
+    match id {
+        Some(id) => json!({ "id": id, "ok": true }),
+        None => json!({ "ok": true }),
+    }
+}
+
+fn batch_item_error(id: Option<&str>, error: &str) -> serde_json::Value {
+    match id {
+        Some(id) => json!({ "id": id, "ok": false, "error": error }),
+        None => json!({ "ok": false, "error": error }),
+    }
+}
+
+async fn read_request_body_or_reply(
+    reader: &mut BufReader<TcpStream>,
+    headers: &HashMap<String, String>,
+    origin: Option<&str>,
+) -> Option<Vec<u8>> {
+    let content_length = match parse_content_length(headers) {
+        Ok(len) => len,
+        Err(()) => {
+            send_json_error(
+                reader.get_mut(),
+                400,
+                "Bad Request",
+                origin,
+                false,
+                "invalid Content-Length",
+            )
+            .await;
+            return None;
+        }
+    };
+    if content_length > MAX_BODY_BYTES {
+        send_json_error(
+            reader.get_mut(),
+            413,
+            "Payload Too Large",
+            origin,
+            false,
+            "request body exceeds 256 KiB limit",
+        )
+        .await;
+        return None;
+    }
+    match read_body_bounded(reader, content_length).await {
+        Ok(b) => Some(b),
+        Err("too_large") => {
+            send_json_error(
+                reader.get_mut(),
+                413,
+                "Payload Too Large",
+                origin,
+                false,
+                "request body exceeds 256 KiB limit",
+            )
+            .await;
+            None
+        }
+        Err("timeout") => {
+            send_json_error(
+                reader.get_mut(),
+                408,
+                "Request Timeout",
+                origin,
+                false,
+                "request body timed out",
+            )
+            .await;
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 async fn send_json_error(
@@ -590,7 +915,7 @@ async fn send_json_error(
 async fn handle_connection(
     stream: TcpStream,
     ctx: Arc<ServerContext>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut reader = BufReader::new(stream);
     let head = match read_request_head(&mut reader).await {
@@ -826,6 +1151,196 @@ async fn handle_connection(
             let mut s = reader.into_inner();
             write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
         }
+        ("GET", "/api/v1/waveform") => {
+            let body = {
+                let state = ctx.shared_state.read().unwrap_or_else(|e| e.into_inner());
+                let track_id = state.current_track.as_ref().map(|t| t.id);
+                serde_json::to_vec(&json!({
+                    "track_id": track_id,
+                    "samples": &state.waveform,
+                }))
+                .unwrap_or_default()
+            };
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+        }
+        ("GET", "/api/v1/levels") => {
+            let body = {
+                let state = ctx.shared_state.read().unwrap_or_else(|e| e.into_inner());
+                serde_json::to_vec(&state.audio_levels).unwrap_or_default()
+            };
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+        }
+        ("GET", "/api/v1/artwork/current") => {
+            let cached = {
+                let guard = ctx.artwork.read().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            let mut s = reader.into_inner();
+            let Some(art) = cached.filter(|a| !a.bytes.is_empty()) else {
+                send_json_error(&mut s, 404, "Not Found", origin, false, "no artwork cached").await;
+                return;
+            };
+            let Some(content_type) = validate_artwork_content_type(&art.content_type) else {
+                send_json_error(
+                    &mut s,
+                    404,
+                    "Not Found",
+                    origin,
+                    false,
+                    "unsupported artwork content type",
+                )
+                .await;
+                return;
+            };
+            write_http_response_with_content_type(
+                &mut s,
+                200,
+                "OK",
+                origin,
+                false,
+                Some(content_type),
+                &art.bytes,
+            )
+            .await;
+        }
+        ("GET", "/api/v1/now-playing.txt") => {
+            let fmt = match parse_now_playing_fmt(head.query.as_deref()) {
+                Ok(fmt) => fmt,
+                Err(msg) => {
+                    let mut s = reader.into_inner();
+                    send_json_error(&mut s, 400, "Bad Request", origin, false, msg).await;
+                    return;
+                }
+            };
+            let text = {
+                let state = ctx.shared_state.read().unwrap_or_else(|e| e.into_inner());
+                render_now_playing(&state, fmt.as_deref())
+            };
+            let mut s = reader.into_inner();
+            write_http_response_with_content_type(
+                &mut s,
+                200,
+                "OK",
+                origin,
+                false,
+                Some("text/plain; charset=utf-8"),
+                text.as_bytes(),
+            )
+            .await;
+        }
+        ("GET", "/api/v1/search") => {
+            let (query, limit) = match parse_search_query(head.query.as_deref()) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    let mut s = reader.into_inner();
+                    send_json_error(&mut s, 400, "Bad Request", origin, false, msg).await;
+                    return;
+                }
+            };
+            if !ctx.rate_limiter.allow() {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    origin,
+                    false,
+                    "rate limit exceeded",
+                )
+                .await;
+                return;
+            }
+            let Some(search_tx) = ctx.search_tx.as_ref() else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "search bridge unavailable",
+                )
+                .await;
+                return;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if search_tx
+                .send(CompanionSearchRequest {
+                    query: query.clone(),
+                    limit,
+                    reply_tx,
+                })
+                .is_err()
+            {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "search bridge unavailable",
+                )
+                .await;
+                return;
+            }
+
+            let search_res = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                res = timeout(ctx.search_timeout, reply_rx) => res,
+            };
+
+            let mut s = reader.into_inner();
+            match search_res {
+                Ok(Ok(Ok(tracks))) => {
+                    let body = serde_json::to_vec(&json!({
+                        "query": query,
+                        "tracks": tracks,
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+                }
+                Ok(Ok(Err(_))) => {
+                    send_json_error(&mut s, 502, "Bad Gateway", origin, false, "search failed")
+                        .await;
+                }
+                Ok(Err(_)) => {
+                    send_json_error(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        origin,
+                        false,
+                        "search bridge unavailable",
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_json_error(
+                        &mut s,
+                        504,
+                        "Gateway Timeout",
+                        origin,
+                        false,
+                        "search timed out",
+                    )
+                    .await;
+                }
+            }
+        }
+        ("GET", "/api/v1/diagnostics") => {
+            let body = {
+                let diag = ctx.diagnostics.read().unwrap_or_else(|e| e.into_inner());
+                serde_json::to_vec(&*diag).unwrap_or_default()
+            };
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+        }
         ("GET", "/api/v1/spec") => {
             let body = serde_json::to_vec(&json!({
                 "dts": SCRIPT_API_DTS,
@@ -836,64 +1351,9 @@ async fn handle_connection(
             write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
         }
         ("POST", "/api/v1/command") => {
-            let content_length = match parse_content_length(&head.headers) {
-                Ok(len) => len,
-                Err(()) => {
-                    let mut s = reader.into_inner();
-                    send_json_error(
-                        &mut s,
-                        400,
-                        "Bad Request",
-                        origin,
-                        false,
-                        "invalid Content-Length",
-                    )
-                    .await;
-                    return;
-                }
-            };
-            if content_length > MAX_BODY_BYTES {
-                let mut s = reader.into_inner();
-                send_json_error(
-                    &mut s,
-                    413,
-                    "Payload Too Large",
-                    origin,
-                    false,
-                    "request body exceeds 256 KiB limit",
-                )
-                .await;
+            let Some(body) = read_request_body_or_reply(&mut reader, &head.headers, origin).await
+            else {
                 return;
-            }
-            let body = match read_body_bounded(&mut reader, content_length).await {
-                Ok(b) => b,
-                Err("too_large") => {
-                    let mut s = reader.into_inner();
-                    send_json_error(
-                        &mut s,
-                        413,
-                        "Payload Too Large",
-                        origin,
-                        false,
-                        "request body exceeds 256 KiB limit",
-                    )
-                    .await;
-                    return;
-                }
-                Err("timeout") => {
-                    let mut s = reader.into_inner();
-                    send_json_error(
-                        &mut s,
-                        408,
-                        "Request Timeout",
-                        origin,
-                        false,
-                        "request body timed out",
-                    )
-                    .await;
-                    return;
-                }
-                Err(_) => return,
             };
             let cmd: ScriptCommand = match serde_json::from_slice(&body) {
                 Ok(cmd) => cmd,
@@ -940,6 +1400,97 @@ async fn handle_connection(
             let ok_body = serde_json::to_vec(&json!({ "ok": true })).unwrap_or_default();
             write_http_response(&mut s, 200, "OK", origin, false, Some(&ok_body)).await;
         }
+        ("POST", "/api/v1/commands") => {
+            let Some(body) = read_request_body_or_reply(&mut reader, &head.headers, origin).await
+            else {
+                return;
+            };
+            let items = match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(serde_json::Value::Array(items)) => items,
+                _ => {
+                    let mut s = reader.into_inner();
+                    send_json_error(
+                        &mut s,
+                        400,
+                        "Bad Request",
+                        origin,
+                        false,
+                        "expected JSON array of commands",
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if items.len() > MAX_BATCH_COMMANDS {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    400,
+                    "Bad Request",
+                    origin,
+                    false,
+                    "batch exceeds maximum of 16 commands",
+                )
+                .await;
+                return;
+            }
+            if !ctx.rate_limiter.allow_n(items.len()) {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    origin,
+                    false,
+                    "rate limit exceeded",
+                )
+                .await;
+                return;
+            }
+            let mut results = Vec::with_capacity(items.len());
+            for item in items {
+                let mut map = match item {
+                    serde_json::Value::Object(map) => map,
+                    _ => {
+                        results.push(batch_item_error(None, "command entry must be a JSON object"));
+                        continue;
+                    }
+                };
+                let req_id = match extract_optional_id(&mut map) {
+                    Ok(id) => id,
+                    Err(msg) => {
+                        results.push(batch_item_error(None, msg));
+                        continue;
+                    }
+                };
+                let cmd: ScriptCommand =
+                    match serde_json::from_value(serde_json::Value::Object(map)) {
+                        Ok(cmd) => cmd,
+                        Err(_) => {
+                            results.push(batch_item_error(
+                                req_id.as_deref(),
+                                "invalid command payload",
+                            ));
+                            continue;
+                        }
+                    };
+                if ctx.cmd_tx.send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
+                    results.push(batch_item_error(
+                        req_id.as_deref(),
+                        "command receiver unavailable",
+                    ));
+                    continue;
+                }
+                results.push(batch_item_ok(req_id.as_deref()));
+            }
+            let ok_body = serde_json::to_vec(&json!({
+                "ok": true,
+                "results": results,
+            }))
+            .unwrap_or_default();
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, 200, "OK", origin, false, Some(&ok_body)).await;
+        }
         (_, path)
             if matches!(
                 path,
@@ -948,8 +1499,15 @@ async fn handle_connection(
                     | "/api/v1/queue"
                     | "/api/v1/library"
                     | "/api/v1/stats"
+                    | "/api/v1/waveform"
+                    | "/api/v1/levels"
+                    | "/api/v1/artwork/current"
+                    | "/api/v1/now-playing.txt"
+                    | "/api/v1/search"
+                    | "/api/v1/diagnostics"
                     | "/api/v1/spec"
                     | "/api/v1/command"
+                    | "/api/v1/commands"
                     | "/api/v1/ws"
             ) =>
         {
@@ -968,6 +1526,56 @@ async fn handle_connection(
             let mut s = reader.into_inner();
             send_json_error(&mut s, 404, "Not Found", origin, false, "not found").await;
         }
+    }
+}
+
+enum WsEventFilter {
+    /// Default on connect: forward all events except `"audio_levels"` (prevents 5Hz flood).
+    DefaultNoLevels,
+    /// Explicit `"*"` subscription: forward all events including `"audio_levels"`.
+    All,
+    /// Explicit event name allowlist.
+    Selected(HashSet<String>),
+}
+
+impl WsEventFilter {
+    fn matches(&self, event: &ScriptEvent) -> bool {
+        let name = event.event_name();
+        match self {
+            Self::DefaultNoLevels => name != "audio_levels",
+            Self::All => true,
+            Self::Selected(set) => set.contains(name),
+        }
+    }
+}
+
+fn is_valid_event_filter_name(name: &str) -> bool {
+    name == "*"
+        || (!name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+}
+
+fn ws_ack_frame(id: Option<&str>) -> serde_json::Value {
+    match id {
+        Some(id) => json!({ "type": "ack", "id": id, "ok": true }),
+        None => json!({ "type": "ack", "ok": true }),
+    }
+}
+
+fn ws_error_frame(id: Option<&str>, error: &str) -> serde_json::Value {
+    match id {
+        Some(id) => json!({ "type": "error", "id": id, "error": error, "message": error }),
+        None => json!({ "type": "error", "error": error, "message": error }),
+    }
+}
+
+fn ws_subscribed_frame(id: Option<&str>, events: &[String]) -> serde_json::Value {
+    match id {
+        Some(id) => json!({ "type": "subscribed", "id": id, "events": events }),
+        None => json!({ "type": "subscribed", "events": events }),
     }
 }
 
@@ -991,6 +1599,7 @@ async fn handle_ws(
     ws_config.max_frame_size = Some(MAX_WS_FRAME_BYTES);
 
     let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_config)).await;
+    let mut event_filter = WsEventFilter::DefaultNoLevels;
 
     // Subscribe before snapshotting state so no event between snapshot and subscribe is missed.
     let mut event_rx = ctx.event_tx.subscribe();
@@ -1016,6 +1625,9 @@ async fn handle_ws(
             ev = event_rx.recv() => {
                 match ev {
                     Ok(event) => {
+                        if !event_filter.matches(&event) {
+                            continue;
+                        }
                         let msg = json!({
                             "type": "event",
                             "payload": event,
@@ -1032,58 +1644,143 @@ async fn handle_ws(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if text.len() > MAX_WS_FRAME_BYTES {
-                            let err = json!({
-                                "type": "error",
-                                "message": "frame exceeds size limit",
-                            });
+                            let err = ws_error_frame(None, "frame exceeds size limit");
                             let _ = ws_send_json(&mut ws, &err).await;
                             let _ = timeout(HTTP_WRITE_TIMEOUT, ws.close(None)).await;
                             break;
                         }
-                        let cmd: ScriptCommand = match serde_json::from_str(text.as_str()) {
-                            Ok(cmd) => cmd,
-                            Err(_) => {
-                                let err = json!({
-                                    "type": "error",
-                                    "message": "invalid command payload",
-                                });
+                        let mut map = match serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                            Ok(serde_json::Value::Object(map)) => map,
+                            _ => {
+                                let err = ws_error_frame(None, "invalid command payload");
                                 if !ws_send_json(&mut ws, &err).await {
                                     break;
                                 }
                                 continue;
                             }
                         };
+                        let req_id = match extract_optional_id(&mut map) {
+                            Ok(id) => id,
+                            Err(msg) => {
+                                let err = ws_error_frame(None, msg);
+                                if !ws_send_json(&mut ws, &err).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+
+                        if let Some(frame_type) = map.get("type").and_then(|v| v.as_str()) {
+                            if frame_type == "subscribe" {
+                                let Some(events_val) = map.get("events").and_then(|v| v.as_array()) else {
+                                    let err = ws_error_frame(
+                                        req_id.as_deref(),
+                                        "subscribe requires an 'events' array",
+                                    );
+                                    if !ws_send_json(&mut ws, &err).await {
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                if events_val.len() > MAX_WS_SUBSCRIBE_EVENTS {
+                                    let err = ws_error_frame(
+                                        req_id.as_deref(),
+                                        "too many events in subscribe request",
+                                    );
+                                    if !ws_send_json(&mut ws, &err).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let mut seen = HashSet::new();
+                                let mut ordered = Vec::with_capacity(events_val.len());
+                                let mut has_wildcard = false;
+                                let mut invalid = false;
+                                for entry in events_val {
+                                    let Some(name) = entry.as_str() else {
+                                        invalid = true;
+                                        break;
+                                    };
+                                    if !is_valid_event_filter_name(name) {
+                                        invalid = true;
+                                        break;
+                                    }
+                                    if name == "*" {
+                                        has_wildcard = true;
+                                    }
+                                    if seen.insert(name.to_string()) {
+                                        ordered.push(name.to_string());
+                                    }
+                                }
+                                if invalid {
+                                    let err = ws_error_frame(
+                                        req_id.as_deref(),
+                                        "invalid event name in subscribe request",
+                                    );
+                                    if !ws_send_json(&mut ws, &err).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let reply_events = if has_wildcard {
+                                    event_filter = WsEventFilter::All;
+                                    vec!["*".to_string()]
+                                } else {
+                                    event_filter = WsEventFilter::Selected(seen);
+                                    ordered
+                                };
+                                let ack = ws_subscribed_frame(req_id.as_deref(), &reply_events);
+                                if !ws_send_json(&mut ws, &ack).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let err = ws_error_frame(
+                                req_id.as_deref(),
+                                "unsupported control frame type",
+                            );
+                            if !ws_send_json(&mut ws, &err).await {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        let cmd: ScriptCommand =
+                            match serde_json::from_value(serde_json::Value::Object(map)) {
+                                Ok(cmd) => cmd,
+                                Err(_) => {
+                                    let err = ws_error_frame(
+                                        req_id.as_deref(),
+                                        "invalid command payload",
+                                    );
+                                    if !ws_send_json(&mut ws, &err).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
                         if !ctx.rate_limiter.allow() {
-                            let err = json!({
-                                "type": "error",
-                                "message": "rate limit exceeded",
-                            });
+                            let err = ws_error_frame(req_id.as_deref(), "rate limit exceeded");
                             if !ws_send_json(&mut ws, &err).await {
                                 break;
                             }
                             continue;
                         }
                         if ctx.cmd_tx.send((COMMAND_SOURCE.to_string(), cmd)).is_err() {
-                            let err = json!({
-                                "type": "error",
-                                "message": "command receiver unavailable",
-                            });
+                            let err = ws_error_frame(
+                                req_id.as_deref(),
+                                "command receiver unavailable",
+                            );
                             let _ = ws_send_json(&mut ws, &err).await;
                             continue;
                         }
-                        let ack = json!({
-                            "type": "ack",
-                            "ok": true,
-                        });
+                        let ack = ws_ack_frame(req_id.as_deref());
                         if !ws_send_json(&mut ws, &ack).await {
                             break;
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {
-                        let err = json!({
-                            "type": "error",
-                            "message": "expected JSON text frame",
-                        });
+                        let err = ws_error_frame(None, "expected JSON text frame");
                         if !ws_send_json(&mut ws, &err).await {
                             break;
                         }
@@ -1109,7 +1806,9 @@ mod tests {
     use tokio_tungstenite::tungstenite::http;
 
     use super::*;
-    use crate::protocol::{ScriptPlaylistInfo, ScriptStatsInfo, ScriptTrackInfo};
+    use crate::protocol::{
+        ScriptAudioLevels, ScriptPlaylistInfo, ScriptStatsInfo, ScriptTrackInfo,
+    };
 
     fn sample_state() -> ScriptStateSnapshot {
         let track = ScriptTrackInfo {
@@ -1124,6 +1823,7 @@ mod tests {
             playback_count: Some(1234),
             likes_count: Some(56),
             is_drm_only: false,
+            ..Default::default()
         };
         ScriptStateSnapshot {
             playing: true,
@@ -1151,11 +1851,20 @@ mod tests {
                 total_played_ms: 12_345_000,
                 unique_tracks: 44,
             },
+            waveform: vec![0.1, 0.5, 0.9, 0.4],
+            audio_levels: ScriptAudioLevels {
+                peak_left: 0.72,
+                peak_right: 0.68,
+                rms_left: 0.31,
+                rms_right: 0.29,
+                integrated_lufs: Some(-14.2),
+                auto_level_gain_db: Some(-1.5),
+            },
             ..Default::default()
         }
     }
 
-    async fn send_raw_http(addr: SocketAddr, request: &str) -> (u16, String, String) {
+    async fn send_raw_http_bytes(addr: SocketAddr, request: &str) -> (u16, String, Vec<u8>) {
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         stream
             .write_all(request.as_bytes())
@@ -1165,8 +1874,12 @@ mod tests {
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.expect("read response");
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let (head, body) = text.split_once("\r\n\r\n").expect("http separator");
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http separator");
+        let head = String::from_utf8_lossy(&raw[..sep]).into_owned();
+        let body = raw[sep + 4..].to_vec();
         let status_line = head.lines().next().expect("status line");
         let status: u16 = status_line
             .split_whitespace()
@@ -1174,7 +1887,12 @@ mod tests {
             .expect("status code")
             .parse()
             .expect("status integer");
-        (status, head.to_string(), body.to_string())
+        (status, head, body)
+    }
+
+    async fn send_raw_http(addr: SocketAddr, request: &str) -> (u16, String, String) {
+        let (status, head, body) = send_raw_http_bytes(addr, request).await;
+        (status, head, String::from_utf8_lossy(&body).into_owned())
     }
 
     #[test]
@@ -1581,5 +2299,954 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(released, "listener port was not released after shutdown");
+    }
+
+    #[tokio::test]
+    async fn v2_http_endpoints_enforce_bearer_auth_host_origin_and_methods() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        let mut server = CompanionServerHandle::start_with_extras(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx,
+            CompanionServerExtras::default(),
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        let routes = [
+            ("GET", "/api/v1/waveform"),
+            ("GET", "/api/v1/levels"),
+            ("GET", "/api/v1/artwork/current"),
+            ("GET", "/api/v1/now-playing.txt"),
+            ("GET", "/api/v1/search?q=lofi"),
+            ("GET", "/api/v1/diagnostics"),
+            ("POST", "/api/v1/commands"),
+        ];
+
+        for (method, path) in routes {
+            // Missing Bearer -> 401
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(status, 401, "expected 401 without auth on {method} {path}");
+
+            // Query ?token= MUST be rejected on HTTP routes -> 401
+            let sep = if path.contains('?') { '&' } else { '?' };
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!(
+                    "{method} {path}{sep}token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 401, "expected 401 with ?token= on {method} {path}");
+
+            // Evil Host -> 403
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: evil.example:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 403, "expected 403 for bad Host on {method} {path}");
+
+            // Evil Origin -> 403
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 403, "expected 403 for bad Origin on {method} {path}");
+
+            // Wrong method -> 405
+            let wrong_method = if method == "GET" { "POST" } else { "GET" };
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!(
+                    "{wrong_method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(
+                status, 405,
+                "expected 405 for {wrong_method} on {path}"
+            );
+        }
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn waveform_levels_and_diagnostics_endpoints_return_expected_json() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let diagnostics = Arc::new(RwLock::new(CompanionDiagnosticsSnapshot {
+            app_version: "2.0.0".to_string(),
+            active_backend: "wasapi".to_string(),
+            sample_rate: 48_000,
+            underruns: 2,
+            stream_errors: 1,
+            crossfades_completed: 7,
+            warn_count: 3,
+            error_count: 0,
+        }));
+
+        let mut server = CompanionServerHandle::start_with_extras(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state.clone(),
+            cmd_tx,
+            event_tx,
+            CompanionServerExtras {
+                artwork: Arc::new(RwLock::new(None)),
+                diagnostics,
+                search_tx: None,
+            },
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        // GET /api/v1/waveform
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/waveform HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let wf: serde_json::Value = serde_json::from_str(&body).expect("waveform json");
+        assert_eq!(wf["track_id"], 101);
+        assert_eq!(wf["samples"].as_array().unwrap().len(), 4);
+
+        // GET /api/v1/levels
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/levels HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let levels: ScriptAudioLevels = serde_json::from_str(&body).expect("levels json");
+        assert!((levels.peak_left - 0.72).abs() < 1e-6);
+        assert!((levels.rms_right - 0.29).abs() < 1e-6);
+        assert_eq!(levels.integrated_lufs, Some(-14.2));
+        assert_eq!(levels.auto_level_gain_db, Some(-1.5));
+
+        // GET /api/v1/diagnostics
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!body.contains(&token));
+        let diag: CompanionDiagnosticsSnapshot =
+            serde_json::from_str(&body).expect("diagnostics json");
+        assert_eq!(diag.app_version, "2.0.0");
+        assert_eq!(diag.active_backend, "wasapi");
+        assert_eq!(diag.sample_rate, 48_000);
+        assert_eq!(diag.underruns, 2);
+        assert_eq!(diag.crossfades_completed, 7);
+
+        // Idle waveform returns track_id: null
+        {
+            let mut guard = state.write().unwrap();
+            guard.current_track = None;
+            guard.waveform.clear();
+        }
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/waveform HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let wf: serde_json::Value = serde_json::from_str(&body).expect("idle waveform json");
+        assert!(wf["track_id"].is_null());
+        assert_eq!(wf["samples"], json!([]));
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn artwork_current_serves_allowed_images_and_rejects_unsafe_types() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let artwork = Arc::new(RwLock::new(None));
+
+        let mut server = CompanionServerHandle::start_with_extras(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx,
+            CompanionServerExtras {
+                artwork: artwork.clone(),
+                diagnostics: Arc::new(RwLock::new(CompanionDiagnosticsSnapshot::default())),
+                search_tx: None,
+            },
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+        let req = format!(
+            "GET /api/v1/artwork/current HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+
+        // None -> 404 JSON
+        let (status, head, body) = send_raw_http_bytes(addr, &req).await;
+        assert_eq!(status, 404);
+        assert!(head.contains("Content-Type: application/json; charset=utf-8\r\n"));
+        let err: serde_json::Value = serde_json::from_slice(&body).expect("404 json");
+        assert_eq!(err["ok"], false);
+
+        // Empty bytes -> 404 JSON
+        *artwork.write().unwrap() = Some(CompanionArtwork {
+            track_id: Some(101),
+            content_type: "image/png".to_string(),
+            bytes: vec![],
+        });
+        let (status, _, _) = send_raw_http_bytes(addr, &req).await;
+        assert_eq!(status, 404);
+
+        // Allowed types: image/jpeg, image/png, image/webp
+        for (raw_ct, expected_ct, payload) in [
+            ("image/jpeg", "image/jpeg", vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
+            ("IMAGE/PNG", "image/png", vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]),
+            (" image/webp ", "image/webp", b"RIFF\x00\x00\x00\x00WEBP".to_vec()),
+        ] {
+            *artwork.write().unwrap() = Some(CompanionArtwork {
+                track_id: Some(101),
+                content_type: raw_ct.to_string(),
+                bytes: payload.clone(),
+            });
+            let (status, head, body) = send_raw_http_bytes(addr, &req).await;
+            assert_eq!(status, 200, "failed for {raw_ct}");
+            assert!(head.contains(&format!("Content-Type: {expected_ct}\r\n")));
+            assert!(head.contains("Cache-Control: no-store\r\n"));
+            assert!(head.contains("X-Content-Type-Options: nosniff\r\n"));
+            assert_eq!(body, payload);
+        }
+
+        // Unsafe / disallowed types MUST be rejected with 404 JSON
+        for bad_ct in [
+            "image/svg+xml",
+            "text/html",
+            "application/javascript",
+            "image/gif",
+            "image/jpeg\r\nX-Injected: yes",
+            "image/png; charset=utf-8",
+        ] {
+            *artwork.write().unwrap() = Some(CompanionArtwork {
+                track_id: Some(101),
+                content_type: bad_ct.to_string(),
+                bytes: b"<script>alert(1)</script>".to_vec(),
+            });
+            let (status, head, body) = send_raw_http_bytes(addr, &req).await;
+            assert_eq!(status, 404, "expected reject for unsafe content-type {bad_ct:?}");
+            assert!(!head.contains("X-Injected"));
+            assert!(head.contains("Content-Type: application/json; charset=utf-8\r\n"));
+            let body_str = String::from_utf8_lossy(&body);
+            assert!(!body_str.contains("<script>"));
+        }
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn now_playing_txt_formats_placeholders_handles_idle_and_strips_crlf() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        let mut server = CompanionServerHandle::start(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state.clone(),
+            cmd_tx,
+            event_tx,
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        // Default format when playing
+        let (status, head, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(head.contains("Cache-Control: no-store\r\n"));
+        assert!(head.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert_eq!(body, "Loop Artist \u{2014} Midnight Loop");
+
+        // Custom ?fmt= with all placeholders + CRLF stripped
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt?fmt=%5B%7Bstatus%7D%5D%20%7Bartist%7D%0D%0A%20-%20%7Btitle%7D%20(%7Bgenre%7D) HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!body.contains('\r') && !body.contains('\n'));
+        assert_eq!(body, "[playing] Loop Artist - Midnight Loop (Electronic)");
+
+        // Paused state + CRLF inside track metadata + placeholder-looking artist (no double-expand)
+        {
+            let mut guard = state.write().unwrap();
+            guard.playing = false;
+            if let Some(track) = guard.current_track.as_mut() {
+                track.artist = "{title}\r\nArtist".to_string();
+                track.title = "Song\nName".to_string();
+            }
+        }
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt?fmt=%7Bstatus%7D:%7Bartist%7D/%7Btitle%7D HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!body.contains('\r') && !body.contains('\n'));
+        assert_eq!(body, "paused:{title}Artist/SongName");
+
+        // Idle state: default returns empty body "", custom fmt gets status=idle
+        {
+            let mut guard = state.write().unwrap();
+            guard.current_track = None;
+            guard.playing = false;
+        }
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "");
+
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt?fmt=state=%7Bstatus%7D HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "state=idle");
+
+        // Exact 160-char fmt allowed; 161-char fmt rejected with 400
+        let fmt_160 = "a".repeat(160);
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt?fmt={fmt_160} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 160);
+
+        let fmt_161 = "a".repeat(161);
+        let (status, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/now-playing.txt?fmt={fmt_161} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn search_endpoint_validates_clamps_handles_503_504_and_rate_limits() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        // 1. Without search_tx -> 503
+        let mut server_no_search = CompanionServerHandle::start(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state.clone(),
+            cmd_tx.clone(),
+            event_tx.clone(),
+        )
+        .expect("start server without search");
+        let addr_no_search = server_no_search.bound_addr();
+        let port_no_search = addr_no_search.port();
+        let (status, _, _) = send_raw_http(
+            addr_no_search,
+            &format!(
+                "GET /api/v1/search?q=lofi HTTP/1.1\r\nHost: 127.0.0.1:{port_no_search}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 503);
+        server_no_search.shutdown();
+
+        // 2. With live search bridge and short test timeout (120ms)
+        let (search_tx, mut search_rx) = mpsc::unbounded_channel::<CompanionSearchRequest>();
+        let mut server = CompanionServerHandle::start_internal(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx,
+            CompanionServerExtras {
+                artwork: Arc::new(RwLock::new(None)),
+                diagnostics: Arc::new(RwLock::new(CompanionDiagnosticsSnapshot::default())),
+                search_tx: Some(search_tx),
+            },
+            Duration::from_millis(120),
+        )
+        .expect("start search server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        let bridge = tokio::spawn(async move {
+            while let Some(req) = search_rx.recv().await {
+                if req.query == "hang" {
+                    // Spawn so subsequent requests are not blocked behind the simulated hang.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = req.reply_tx.send(Ok(vec![]));
+                    });
+                } else if req.query == "fail" {
+                    let _ = req
+                        .reply_tx
+                        .send(Err("secret internal upstream detail".to_string()));
+                } else {
+                    let track = ScriptTrackInfo {
+                        id: req.limit as u64,
+                        title: format!("Result for {}", req.query),
+                        artist: "Search Artist".to_string(),
+                        duration_ms: 120_000,
+                        permalink_url: "https://soundcloud.com/a/b".to_string(),
+                        ..Default::default()
+                    };
+                    let _ = req.reply_tx.send(Ok(vec![track]));
+                }
+            }
+        });
+
+        // Validation edge cases -> 400
+        let long_q = "x".repeat(201);
+        for bad_path in [
+            "/api/v1/search",
+            "/api/v1/search?q=",
+            "/api/v1/search?q=%20%20",
+            &format!("/api/v1/search?q={long_q}"),
+            "/api/v1/search?q=lofi&limit=abc",
+        ] {
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!(
+                    "GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 400, "expected 400 for {bad_path}");
+        }
+
+        // Default limit = 10
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/search?q=synth%20wave HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["query"], "synth wave");
+        assert_eq!(parsed["tracks"][0]["id"], 10);
+
+        // limit clamped: 0 -> 1, 999 -> 25
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/search?q=low&limit=0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["tracks"][0]["id"], 1);
+
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/search?q=high&limit=999 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["tracks"][0]["id"], 25);
+
+        // Upstream Err -> 502 with redacted error (no secret detail leaked)
+        let (status, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/search?q=fail HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 502);
+        assert!(!body.contains("secret internal"));
+
+        // Timeout -> 504
+        let (status, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/search?q=hang HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 504);
+
+        // Rate limit enforced on search (5 searches already executed above; burn the rest)
+        let mut saw_429 = false;
+        for _ in 0..(MAX_CMDS_PER_SEC + 5) {
+            let (status, _, _) = send_raw_http(
+                addr,
+                &format!(
+                    "GET /api/v1/search?q=burst HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                ),
+            )
+            .await;
+            if status == 429 {
+                saw_429 = true;
+                break;
+            }
+            assert_eq!(status, 200);
+        }
+        assert!(saw_429, "expected 429 rate limit on /api/v1/search");
+
+        server.shutdown();
+        bridge.abort();
+    }
+
+    #[tokio::test]
+    async fn batch_commands_validates_limit_per_item_results_and_rate_limit() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        let mut server = CompanionServerHandle::start(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx,
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        let post_batch = |body: &str| {
+            format!(
+                "POST /api/v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // Non-array rejected -> 400
+        let (status, _, _) = send_raw_http(addr, &post_batch(r#"{"cmd":"next"}"#)).await;
+        assert_eq!(status, 400);
+
+        // >16 commands rejected -> 400
+        let too_many = serde_json::to_string(&vec![json!({"cmd": "next"}); 17]).unwrap();
+        let (status, _, _) = send_raw_http(addr, &post_batch(&too_many)).await;
+        assert_eq!(status, 400);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Empty batch -> 200 with empty results
+        let (status, _, body) = send_raw_http(addr, &post_batch("[]")).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({ "ok": true, "results": [] })
+        );
+
+        // Mixed valid + invalid + id handling (4 commands -> consumes 4 rate-limit tokens)
+        let long_id = "z".repeat(65);
+        let mixed = serde_json::to_string(&json!([
+            { "id": "c1", "cmd": "play" },
+            { "id": "c2", "cmd": "does_not_exist" },
+            { "cmd": "next" },
+            { "id": long_id, "cmd": "pause" }
+        ]))
+        .unwrap();
+        let (status, _, body) = send_raw_http(addr, &post_batch(&mixed)).await;
+        assert_eq!(status, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], true);
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0], json!({ "id": "c1", "ok": true }));
+        assert_eq!(results[1]["id"], "c2");
+        assert_eq!(results[1]["ok"], false);
+        assert!(results[1]["error"].is_string());
+        assert_eq!(results[2], json!({ "ok": true }));
+        assert_eq!(results[3]["ok"], false);
+        assert!(results[3].get("id").is_none());
+
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            ("companion-api".to_string(), ScriptCommand::Play)
+        );
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            ("companion-api".to_string(), ScriptCommand::Next)
+        );
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Rate limiting per command in batch: 4 tokens used above; 3 batches of 16 = 48 (total 52)
+        let batch_16 = serde_json::to_string(&vec![json!({"cmd": "next"}); 16]).unwrap();
+        for batch_idx in 0..3 {
+            let (status, _, _) = send_raw_http(addr, &post_batch(&batch_16)).await;
+            assert_eq!(status, 200, "batch #{batch_idx} should succeed");
+        }
+        // Only 8 tokens left -> batch of 16 MUST fail with 429
+        let (status, _, _) = send_raw_http(addr, &post_batch(&batch_16)).await;
+        assert_eq!(status, 429);
+
+        // Batch of 8 fits remaining budget (52 + 8 = 60) -> 200
+        let batch_8 = serde_json::to_string(&vec![json!({"cmd": "next"}); 8]).unwrap();
+        let (status, _, _) = send_raw_http(addr, &post_batch(&batch_8)).await;
+        assert_eq!(status, 200);
+
+        // 1 more command exceeds 60/sec -> 429
+        let batch_1 = r#"[{"cmd":"next"}]"#;
+        let (status, _, _) = send_raw_http(addr, &post_batch(batch_1)).await;
+        assert_eq!(status, 429);
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn websocket_subscribe_filter_audio_levels_opt_in_and_request_ids() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(32);
+
+        let mut server = CompanionServerHandle::start(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx.clone(),
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+
+        let tcp = TcpStream::connect(addr).await.expect("connect ws");
+        let req = http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{port}/api/v1/ws?token={token}"))
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Key", ws_key)
+            .header("Sec-WebSocket-Version", "13")
+            .body(())
+            .expect("build ws request");
+        let (mut ws, resp) = tokio_tungstenite::client_async(req, tcp)
+            .await
+            .expect("ws handshake");
+        assert_eq!(resp.status(), 101);
+
+        // Consume initial hello frame
+        let hello = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let hello_val: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+        assert_eq!(hello_val["type"], "hello");
+
+        // 1. Default filter MUST drop `audio_levels` while forwarding other events
+        event_tx
+            .send(ScriptEvent::AudioLevels {
+                levels: ScriptAudioLevels {
+                    peak_left: 0.9,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        event_tx
+            .send(ScriptEvent::DjSpoke {
+                text: "Up next!".to_string(),
+                voice: "af_heart".to_string(),
+                track_id: Some(101),
+            })
+            .unwrap();
+
+        let next_msg = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let next_val: serde_json::Value =
+            serde_json::from_str(next_msg.to_text().unwrap()).unwrap();
+        assert_eq!(next_val["type"], "event");
+        assert_eq!(next_val["payload"]["event"], "dj_spoke");
+
+        // 2. Opt in to `audio_levels` only via subscribe frame
+        ws.send(Message::text(
+            r#"{"type":"subscribe","events":["audio_levels","audio_levels"]}"#,
+        ))
+        .await
+        .unwrap();
+        let sub_msg = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sub_val: serde_json::Value = serde_json::from_str(sub_msg.to_text().unwrap()).unwrap();
+        assert_eq!(
+            sub_val,
+            json!({ "type": "subscribed", "events": ["audio_levels"] })
+        );
+
+        // Now `theme_changed` is filtered out, while `audio_levels` arrives!
+        event_tx
+            .send(ScriptEvent::ThemeChanged {
+                theme: "light".to_string(),
+            })
+            .unwrap();
+        event_tx
+            .send(ScriptEvent::AudioLevels {
+                levels: ScriptAudioLevels {
+                    peak_left: 0.55,
+                    peak_right: 0.45,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let ev_msg = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ev_val: serde_json::Value = serde_json::from_str(ev_msg.to_text().unwrap()).unwrap();
+        assert_eq!(ev_val["type"], "event");
+        assert_eq!(ev_val["payload"]["event"], "audio_levels");
+
+        // 3. Wildcard `["*"]` forwards everything including `audio_levels`
+        ws.send(Message::text(r#"{"type":"subscribe","events":["*"]}"#))
+            .await
+            .unwrap();
+        let sub_all = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(sub_all.to_text().unwrap()).unwrap(),
+            json!({ "type": "subscribed", "events": ["*"] })
+        );
+
+        event_tx
+            .send(ScriptEvent::ThemeChanged {
+                theme: "mocha".to_string(),
+            })
+            .unwrap();
+        event_tx
+            .send(ScriptEvent::AudioLevels {
+                levels: ScriptAudioLevels::default(),
+            })
+            .unwrap();
+
+        let e1: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        let e2: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(e1["payload"]["event"], "theme_changed");
+        assert_eq!(e2["payload"]["event"], "audio_levels");
+
+        // 4. Command with `id` echoes `id` in ack
+        ws.send(Message::text(r#"{"id":"req-1","cmd":"next"}"#))
+            .await
+            .unwrap();
+        let ack_val: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ack_val, json!({ "type": "ack", "id": "req-1", "ok": true }));
+        let (src, cmd) = timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, "companion-api");
+        assert_eq!(cmd, ScriptCommand::Next);
+
+        // 5. Invalid command with `id` echoes `id` in error frame
+        ws.send(Message::text(r#"{"id":"req-err","cmd":"bogus"}"#))
+            .await
+            .unwrap();
+        let err_val: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_val["type"], "error");
+        assert_eq!(err_val["id"], "req-err");
+        assert!(err_val["error"].is_string());
+
+        // 6. Oversized `id` (>64 chars) rejected cleanly without echoing id
+        let too_long_id = "x".repeat(65);
+        ws.send(Message::text(
+            serde_json::to_string(&json!({ "id": too_long_id, "cmd": "play" })).unwrap(),
+        ))
+        .await
+        .unwrap();
+        let long_err: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(long_err["type"], "error");
+        assert!(long_err.get("id").is_none());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 7. Invalid subscribe frame returns error with echoed id; empty subscribe mutes events
+        ws.send(Message::text(
+            r#"{"id":"sub-bad","type":"subscribe","events":["BAD EVENT!"]}"#,
+        ))
+        .await
+        .unwrap();
+        let sub_err: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sub_err["type"], "error");
+        assert_eq!(sub_err["id"], "sub-bad");
+
+        ws.send(Message::text(r#"{"type":"subscribe","events":[]}"#))
+            .await
+            .unwrap();
+        let sub_empty: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sub_empty, json!({ "type": "subscribed", "events": [] }));
+
+        // Events should now be suppressed; a command ack arrives next without any event ahead of it
+        event_tx
+            .send(ScriptEvent::ThemeChanged {
+                theme: "nord".to_string(),
+            })
+            .unwrap();
+        ws.send(Message::text(r#"{"cmd":"pause"}"#)).await.unwrap();
+        let pause_ack: serde_json::Value = serde_json::from_str(
+            timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pause_ack, json!({ "type": "ack", "ok": true }));
+        let (_, cmd) = timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd, ScriptCommand::Pause);
+
+        server.shutdown();
     }
 }

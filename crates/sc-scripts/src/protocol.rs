@@ -1,10 +1,12 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+
+pub const SCRIPT_API_VERSION: &str = "2.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ScriptPermission {
@@ -17,6 +19,7 @@ pub enum ScriptPermission {
     DjSpeak,
     ThemeWrite,
     UiActions,
+    UiClipboard,
     Storage,
     NetFetch,
 }
@@ -60,6 +63,7 @@ impl ScriptPermission {
             "dj:speak" => Some(Self::DjSpeak),
             "theme:write" => Some(Self::ThemeWrite),
             "ui:actions" => Some(Self::UiActions),
+            "ui:clipboard" => Some(Self::UiClipboard),
             "storage" => Some(Self::Storage),
             "net:fetch" => Some(Self::NetFetch),
             _ => None,
@@ -77,6 +81,7 @@ impl ScriptPermission {
             Self::DjSpeak => "dj:speak",
             Self::ThemeWrite => "theme:write",
             Self::UiActions => "ui:actions",
+            Self::UiClipboard => "ui:clipboard",
             Self::Storage => "storage",
             Self::NetFetch => "net:fetch",
         }
@@ -93,6 +98,7 @@ impl ScriptPermission {
             Self::DjSpeak => "Control True DJ and trigger DJ voice speech",
             Self::ThemeWrite => "Change theme and custom palette colors",
             Self::UiActions => "Register UI actions, settings, toasts, and badge",
+            Self::UiClipboard => "Copy text to the system clipboard (write-only)",
             Self::Storage => "Store persistent per-script key/value data",
             Self::NetFetch => "Make HTTPS requests to approved domains",
         }
@@ -311,6 +317,123 @@ pub fn parse_manifest(id: &str, source: &str, file_path: PathBuf) -> ScriptManif
     }
 }
 
+/// Validates and canonicalizes an in-app keyboard shortcut for a script action.
+///
+/// Requires at least `Ctrl` or `Alt` plus a single `A-Z`, `0-9`, or `F1`-`F12` key
+/// (with optional `Shift`), canonicalizes modifier order to `Ctrl+Alt+Shift+<Key>`,
+/// and rejects reserved OS/application shortcuts.
+pub fn validate_script_shortcut(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut key: Option<String> = None;
+
+    for part in parts {
+        let token = part.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => {
+                if has_ctrl {
+                    return None;
+                }
+                has_ctrl = true;
+            }
+            "alt" => {
+                if has_alt {
+                    return None;
+                }
+                has_alt = true;
+            }
+            "shift" => {
+                if has_shift {
+                    return None;
+                }
+                has_shift = true;
+            }
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                let canonical_key = if token.len() == 1 {
+                    let b = token.as_bytes()[0];
+                    if b.is_ascii_alphabetic() {
+                        (b.to_ascii_uppercase() as char).to_string()
+                    } else if b.is_ascii_digit() {
+                        (b as char).to_string()
+                    } else {
+                        return None;
+                    }
+                } else if let Some(rest) = lower.strip_prefix('f') {
+                    if rest.is_empty()
+                        || rest.starts_with('0')
+                        || !rest.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    let num: u8 = rest.parse().ok()?;
+                    if !(1..=12).contains(&num) {
+                        return None;
+                    }
+                    format!("F{num}")
+                } else {
+                    return None;
+                };
+                key = Some(canonical_key);
+            }
+        }
+    }
+
+    if !has_ctrl && !has_alt {
+        return None;
+    }
+    let key = key?;
+
+    let mut canonical = String::with_capacity(20);
+    if has_ctrl {
+        canonical.push_str("Ctrl+");
+    }
+    if has_alt {
+        canonical.push_str("Alt+");
+    }
+    if has_shift {
+        canonical.push_str("Shift+");
+    }
+    canonical.push_str(&key);
+
+    const RESERVED_SHORTCUTS: &[&str] = &[
+        "Ctrl+A",
+        "Ctrl+B",
+        "Ctrl+C",
+        "Ctrl+F",
+        "Ctrl+K",
+        "Ctrl+Q",
+        "Ctrl+V",
+        "Ctrl+W",
+        "Ctrl+X",
+        "Ctrl+Y",
+        "Ctrl+Z",
+        "Alt+F4",
+    ];
+    if RESERVED_SHORTCUTS.contains(&canonical.as_str()) {
+        return None;
+    }
+
+    Some(canonical)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ScriptTrackInfo {
     pub id: u64,
@@ -324,6 +447,12 @@ pub struct ScriptTrackInfo {
     pub playback_count: Option<u64>,
     pub likes_count: Option<u64>,
     pub is_drm_only: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub waveform_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -343,6 +472,67 @@ pub struct ScriptStatsInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScriptTopTrackStat {
+    pub track_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub play_count: u64,
+    pub total_played_ms: u64,
+    pub permalink_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScriptAudioLevels {
+    pub peak_left: f32,
+    pub peak_right: f32,
+    pub rms_left: f32,
+    pub rms_right: f32,
+    pub integrated_lufs: Option<f32>,
+    pub auto_level_gain_db: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScriptEqPresetInfo {
+    pub name: String,
+    pub bands_db: [f32; 5],
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CompanionArtwork {
+    pub track_id: Option<u64>,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CompanionDiagnosticsSnapshot {
+    pub app_version: String,
+    pub active_backend: String,
+    pub sample_rate: u32,
+    pub underruns: u64,
+    pub stream_errors: u64,
+    pub crossfades_completed: u64,
+    pub warn_count: u64,
+    pub error_count: u64,
+}
+
+pub struct CompanionSearchRequest {
+    pub query: String,
+    pub limit: usize,
+    pub reply_tx: tokio::sync::oneshot::Sender<Result<Vec<ScriptTrackInfo>, String>>,
+}
+
+impl std::fmt::Debug for CompanionSearchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanionSearchRequest")
+            .field("query", &self.query)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ScriptEqInfo {
     pub enabled: bool,
     pub bands_db: [f32; 5],
@@ -353,6 +543,14 @@ pub struct ScriptEqInfo {
 pub struct ScriptCrossfadeInfo {
     pub enabled: bool,
     pub duration_secs: f32,
+    #[serde(default)]
+    pub curve: String,
+    #[serde(default)]
+    pub fade_in_secs: f32,
+    #[serde(default)]
+    pub fade_out_secs: f32,
+    #[serde(default)]
+    pub split_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -381,6 +579,28 @@ pub struct ScriptStateSnapshot {
     pub dj_voice_enabled: bool,
     pub dj_archetype: String,
     pub sleep_timer_minutes_left: Option<u32>,
+    #[serde(default)]
+    pub waveform: Vec<f32>,
+    #[serde(default)]
+    pub audio_levels: ScriptAudioLevels,
+    #[serde(default)]
+    pub eq_presets: Vec<ScriptEqPresetInfo>,
+    #[serde(default)]
+    pub top_tracks: Vec<ScriptTopTrackStat>,
+    #[serde(default)]
+    pub playlist_tracks: HashMap<u64, Vec<ScriptTrackInfo>>,
+    #[serde(default)]
+    pub dj_talk_frequency: String,
+    #[serde(default)]
+    pub dj_voice_volume: f32,
+    #[serde(default)]
+    pub dj_voices: Vec<String>,
+    #[serde(default)]
+    pub active_nav: String,
+    #[serde(default)]
+    pub mini_player_open: bool,
+    #[serde(default)]
+    pub queue_panel_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -388,6 +608,12 @@ pub struct ScriptStateSnapshot {
 pub enum ScriptEvent {
     TrackChanged {
         track: Option<ScriptTrackInfo>,
+    },
+    TrackEnded {
+        track: ScriptTrackInfo,
+        completed: bool,
+        skipped: bool,
+        listened_secs: f64,
     },
     PlaybackStateChanged {
         playing: bool,
@@ -409,6 +635,20 @@ pub enum ScriptEvent {
         crossfade: ScriptCrossfadeInfo,
         auto_level_enabled: bool,
     },
+    AudioLevels {
+        levels: ScriptAudioLevels,
+    },
+    DjSpoke {
+        text: String,
+        voice: String,
+        track_id: Option<u64>,
+    },
+    SearchResults {
+        request_id: String,
+        query: String,
+        tracks: Vec<ScriptTrackInfo>,
+        error: Option<String>,
+    },
     ThemeChanged {
         theme: String,
     },
@@ -417,11 +657,37 @@ pub enum ScriptEvent {
         action_id: String,
         track_id: Option<u64>,
     },
+    HotkeyTriggered {
+        script_id: String,
+        action_id: String,
+        shortcut: String,
+    },
     SettingChanged {
         script_id: String,
         key: String,
         value: ScriptSettingValue,
     },
+}
+
+impl ScriptEvent {
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::TrackChanged { .. } => "track_changed",
+            Self::TrackEnded { .. } => "track_ended",
+            Self::PlaybackStateChanged { .. } => "playback_state_changed",
+            Self::TrackProgress { .. } => "track_progress",
+            Self::QueueChanged { .. } => "queue_changed",
+            Self::VolumeChanged { .. } => "volume_changed",
+            Self::AudioSettingsChanged { .. } => "audio_settings_changed",
+            Self::AudioLevels { .. } => "audio_levels",
+            Self::DjSpoke { .. } => "dj_spoke",
+            Self::SearchResults { .. } => "search_results",
+            Self::ThemeChanged { .. } => "theme_changed",
+            Self::ActionTriggered { .. } => "action_triggered",
+            Self::HotkeyTriggered { .. } => "hotkey_triggered",
+            Self::SettingChanged { .. } => "setting_changed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -470,6 +736,15 @@ pub enum ScriptCommand {
     QueuePlayNext {
         track_id: u64,
     },
+    QueueAppend {
+        track_ids: Vec<u64>,
+    },
+    QueueMergePlaylist {
+        playlist_id: u64,
+    },
+    QueueJumpTo {
+        index: usize,
+    },
     QueueMove {
         from: usize,
         to: usize,
@@ -483,6 +758,16 @@ pub enum ScriptCommand {
     },
     QueueOptimizeForDj,
 
+    // Library
+    LibrarySearch {
+        request_id: String,
+        query: String,
+        limit: Option<usize>,
+    },
+    LibraryLoadPlaylist {
+        playlist_id: u64,
+    },
+
     // Audio
     SetEqEnabled {
         enabled: bool,
@@ -493,9 +778,21 @@ pub enum ScriptCommand {
     SetEqPreset {
         name: String,
     },
+    SaveEqPreset {
+        name: String,
+        bands_db: [f32; 5],
+    },
     SetCrossfade {
         enabled: bool,
         duration_secs: Option<f32>,
+    },
+    SetCrossfadeAdvanced {
+        enabled: Option<bool>,
+        duration_secs: Option<f32>,
+        curve: Option<String>,
+        split_enabled: Option<bool>,
+        fade_in_secs: Option<f32>,
+        fade_out_secs: Option<f32>,
     },
     SetAutoLevel {
         enabled: bool,
@@ -517,6 +814,16 @@ pub enum ScriptCommand {
     DjSpeak {
         text: String,
         voice: Option<String>,
+    },
+    DjExpandQueue,
+    SetDjVoiceEnabled {
+        enabled: bool,
+    },
+    SetDjTalkFrequency {
+        frequency: String,
+    },
+    SetDjVoiceVolume {
+        volume: f32,
     },
 
     // Theme
@@ -541,6 +848,20 @@ pub enum ScriptCommand {
     SetStatusBadge {
         text: Option<String>,
     },
+    CopyToClipboard {
+        text: String,
+    },
+    Navigate {
+        target: String,
+    },
+    ToggleMiniPlayer,
+    SetMiniPlayer {
+        open: bool,
+    },
+    ToggleQueuePanel,
+    SetQueuePanel {
+        open: bool,
+    },
 }
 
 impl ScriptCommand {
@@ -564,29 +885,50 @@ impl ScriptCommand {
             | Self::PlayUrl { .. } => ScriptPermission::PlaybackControl,
 
             Self::QueuePlayNext { .. }
+            | Self::QueueAppend { .. }
+            | Self::QueueMergePlaylist { .. }
+            | Self::QueueJumpTo { .. }
             | Self::QueueMove { .. }
             | Self::QueueRemove { .. }
             | Self::QueueClear
             | Self::QueueSetOrder { .. }
             | Self::QueueOptimizeForDj => ScriptPermission::QueueWrite,
 
+            Self::LibrarySearch { .. } | Self::LibraryLoadPlaylist { .. } => {
+                ScriptPermission::LibraryRead
+            }
+
             Self::SetEqEnabled { .. }
             | Self::SetEqBands { .. }
             | Self::SetEqPreset { .. }
+            | Self::SaveEqPreset { .. }
             | Self::SetCrossfade { .. }
+            | Self::SetCrossfadeAdvanced { .. }
             | Self::SetAutoLevel { .. }
             | Self::SetSleepTimer { .. }
             | Self::SelectOutputDevice { .. } => ScriptPermission::AudioWrite,
 
             Self::SetDjEnabled { .. }
             | Self::SetDjArchetype { .. }
-            | Self::DjSpeak { .. } => ScriptPermission::DjSpeak,
+            | Self::DjSpeak { .. }
+            | Self::DjExpandQueue
+            | Self::SetDjVoiceEnabled { .. }
+            | Self::SetDjTalkFrequency { .. }
+            | Self::SetDjVoiceVolume { .. } => ScriptPermission::DjSpeak,
 
             Self::SetTheme { .. }
             | Self::SetCustomPalette { .. }
             | Self::ResetPalette => ScriptPermission::ThemeWrite,
 
-            Self::ShowToast { .. } | Self::SetStatusBadge { .. } => ScriptPermission::UiActions,
+            Self::CopyToClipboard { .. } => ScriptPermission::UiClipboard,
+
+            Self::ShowToast { .. }
+            | Self::SetStatusBadge { .. }
+            | Self::Navigate { .. }
+            | Self::ToggleMiniPlayer
+            | Self::SetMiniPlayer { .. }
+            | Self::ToggleQueuePanel
+            | Self::SetQueuePanel { .. } => ScriptPermission::UiActions,
         }
     }
 }
@@ -604,6 +946,8 @@ pub struct ScriptActionSpec {
     pub action_id: String,
     pub label: String,
     pub location: ActionLocation,
+    #[serde(default)]
+    pub shortcut: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -857,6 +1201,7 @@ sc.log("loaded");
             ScriptPermission::DjSpeak,
             ScriptPermission::ThemeWrite,
             ScriptPermission::UiActions,
+            ScriptPermission::UiClipboard,
             ScriptPermission::Storage,
             ScriptPermission::NetFetch,
         ];
@@ -870,5 +1215,268 @@ sc.log("loaded");
         }
         assert_eq!(ScriptPermission::parse_key("invalid"), None);
         assert!(serde_json::from_str::<ScriptPermission>("\"invalid\"").is_err());
+    }
+
+    #[test]
+    fn validate_script_shortcut_canonicalizes_and_rejects_reserved_or_invalid() {
+        assert_eq!(
+            validate_script_shortcut("ctrl+shift+d"),
+            Some("Ctrl+Shift+D".to_string())
+        );
+        assert_eq!(
+            validate_script_shortcut("  shift + ALT + f9 "),
+            Some("Alt+Shift+F9".to_string())
+        );
+        assert_eq!(
+            validate_script_shortcut("control+0"),
+            Some("Ctrl+0".to_string())
+        );
+        assert_eq!(
+            validate_script_shortcut("ctrl+shift+c"),
+            Some("Ctrl+Shift+C".to_string())
+        );
+        assert_eq!(
+            validate_script_shortcut("ctrl+alt+shift+f12"),
+            Some("Ctrl+Alt+Shift+F12".to_string())
+        );
+
+        for bad in [
+            "",
+            "d",
+            "F5",
+            "shift+d",
+            "shift+f1",
+            "ctrl+",
+            "+d",
+            "ctrl+ctrl+d",
+            "alt+alt+a",
+            "ctrl+d+e",
+            "meta+d",
+            "super+d",
+            "ctrl+space",
+            "ctrl+f0",
+            "ctrl+f01",
+            "ctrl+f13",
+            "ctrl+c",
+            "CTRL+V",
+            "ctrl+x",
+            "ctrl+a",
+            "ctrl+k",
+            "ctrl+f",
+            "ctrl+b",
+            "ctrl+z",
+            "ctrl+y",
+            "ctrl+w",
+            "ctrl+q",
+            "alt+f4",
+        ] {
+            assert_eq!(
+                validate_script_shortcut(bad),
+                None,
+                "expected reject for shortcut: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_commands_events_and_snapshot_roundtrip() {
+        let cmds = [
+            (
+                ScriptCommand::QueueAppend {
+                    track_ids: vec![1, 2, 3],
+                },
+                ScriptPermission::QueueWrite,
+            ),
+            (
+                ScriptCommand::QueueMergePlaylist { playlist_id: 9 },
+                ScriptPermission::QueueWrite,
+            ),
+            (
+                ScriptCommand::QueueJumpTo { index: 4 },
+                ScriptPermission::QueueWrite,
+            ),
+            (
+                ScriptCommand::LibrarySearch {
+                    request_id: "req-1".to_string(),
+                    query: "synthwave".to_string(),
+                    limit: Some(10),
+                },
+                ScriptPermission::LibraryRead,
+            ),
+            (
+                ScriptCommand::LibraryLoadPlaylist { playlist_id: 77 },
+                ScriptPermission::LibraryRead,
+            ),
+            (
+                ScriptCommand::SaveEqPreset {
+                    name: "Club".to_string(),
+                    bands_db: [3.0, 1.5, 0.0, 1.0, 2.5],
+                },
+                ScriptPermission::AudioWrite,
+            ),
+            (
+                ScriptCommand::SetCrossfadeAdvanced {
+                    enabled: Some(true),
+                    duration_secs: Some(6.0),
+                    curve: Some("equal_power".to_string()),
+                    split_enabled: Some(true),
+                    fade_in_secs: Some(4.0),
+                    fade_out_secs: Some(6.0),
+                },
+                ScriptPermission::AudioWrite,
+            ),
+            (ScriptCommand::DjExpandQueue, ScriptPermission::DjSpeak),
+            (
+                ScriptCommand::SetDjVoiceEnabled { enabled: true },
+                ScriptPermission::DjSpeak,
+            ),
+            (
+                ScriptCommand::SetDjTalkFrequency {
+                    frequency: "often".to_string(),
+                },
+                ScriptPermission::DjSpeak,
+            ),
+            (
+                ScriptCommand::SetDjVoiceVolume { volume: 0.85 },
+                ScriptPermission::DjSpeak,
+            ),
+            (
+                ScriptCommand::CopyToClipboard {
+                    text: "Artist - Title".to_string(),
+                },
+                ScriptPermission::UiClipboard,
+            ),
+            (
+                ScriptCommand::Navigate {
+                    target: "studio".to_string(),
+                },
+                ScriptPermission::UiActions,
+            ),
+            (ScriptCommand::ToggleMiniPlayer, ScriptPermission::UiActions),
+            (
+                ScriptCommand::SetMiniPlayer { open: true },
+                ScriptPermission::UiActions,
+            ),
+            (ScriptCommand::ToggleQueuePanel, ScriptPermission::UiActions),
+            (
+                ScriptCommand::SetQueuePanel { open: false },
+                ScriptPermission::UiActions,
+            ),
+        ];
+
+        for (cmd, perm) in cmds {
+            assert_eq!(cmd.required_permission(), perm);
+            let json = serde_json::to_string(&cmd).unwrap();
+            let decoded: ScriptCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, cmd);
+        }
+
+        let sample_track = ScriptTrackInfo {
+            id: 55,
+            title: "Wave".to_string(),
+            artist: "DJ".to_string(),
+            tags: vec!["ambient".to_string(), "deep house".to_string()],
+            created_at: Some("2026-01-01T00:00:00Z".to_string()),
+            waveform_url: Some("https://wave.sndcdn.com/abc.json".to_string()),
+            ..Default::default()
+        };
+        let events = [
+            ScriptEvent::TrackChanged {
+                track: Some(sample_track.clone()),
+            },
+            ScriptEvent::TrackEnded {
+                track: sample_track.clone(),
+                completed: true,
+                skipped: false,
+                listened_secs: 182.4,
+            },
+            ScriptEvent::PlaybackStateChanged { playing: true },
+            ScriptEvent::TrackProgress {
+                position_secs: 10.0,
+                duration_secs: 100.0,
+            },
+            ScriptEvent::QueueChanged {
+                len: 3,
+                current_index: Some(1),
+            },
+            ScriptEvent::VolumeChanged {
+                volume: 0.8,
+                muted: false,
+            },
+            ScriptEvent::AudioSettingsChanged {
+                eq: ScriptEqInfo::default(),
+                crossfade: ScriptCrossfadeInfo {
+                    enabled: true,
+                    duration_secs: 5.0,
+                    curve: "equal_power".to_string(),
+                    fade_in_secs: 4.0,
+                    fade_out_secs: 5.0,
+                    split_enabled: true,
+                },
+                auto_level_enabled: true,
+            },
+            ScriptEvent::AudioLevels {
+                levels: ScriptAudioLevels {
+                    peak_left: 0.7,
+                    peak_right: 0.65,
+                    rms_left: 0.3,
+                    rms_right: 0.28,
+                    integrated_lufs: Some(-14.2),
+                    auto_level_gain_db: Some(0.2),
+                },
+            },
+            ScriptEvent::DjSpoke {
+                text: "Next track!".to_string(),
+                voice: "alloy".to_string(),
+                track_id: Some(55),
+            },
+            ScriptEvent::SearchResults {
+                request_id: "req-42".to_string(),
+                query: "wave".to_string(),
+                tracks: vec![sample_track.clone()],
+                error: None,
+            },
+            ScriptEvent::ThemeChanged {
+                theme: "midnight".to_string(),
+            },
+            ScriptEvent::ActionTriggered {
+                script_id: "s".to_string(),
+                action_id: "a".to_string(),
+                track_id: None,
+            },
+            ScriptEvent::HotkeyTriggered {
+                script_id: "s".to_string(),
+                action_id: "a".to_string(),
+                shortcut: "Ctrl+Shift+C".to_string(),
+            },
+            ScriptEvent::SettingChanged {
+                script_id: "s".to_string(),
+                key: "k".to_string(),
+                value: ScriptSettingValue::Bool(true),
+            },
+        ];
+
+        for evt in events {
+            let val = serde_json::to_value(&evt).unwrap();
+            assert_eq!(val.get("event").and_then(|v| v.as_str()), Some(evt.event_name()));
+            let decoded: ScriptEvent = serde_json::from_value(val).unwrap();
+            assert_eq!(decoded, evt);
+        }
+
+        let mut snap = ScriptStateSnapshot::default();
+        snap.waveform = vec![0.1, 0.5, 0.9];
+        snap.playlist_tracks.insert(7, vec![sample_track]);
+        snap.top_tracks.push(ScriptTopTrackStat {
+            track_id: 55,
+            title: "Wave".to_string(),
+            artist: "DJ".to_string(),
+            play_count: 10,
+            total_played_ms: 600_000,
+            permalink_url: Some("https://soundcloud.com/dj/wave".to_string()),
+        });
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        let snap_decoded: ScriptStateSnapshot = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_decoded, snap);
+        assert_eq!(SCRIPT_API_VERSION, "2.0");
     }
 }

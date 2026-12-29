@@ -234,6 +234,37 @@ impl TrueShuffleQueue {
         added
     }
 
+    /// Appends tracks to the end of the play order, deduplicating by track ID against
+    /// existing queue items (and duplicates within `tracks`) and registering them in the
+    /// queue's track map, without disturbing the currently playing index. Returns count added.
+    pub fn append_tracks(&mut self, tracks: Vec<Track>) -> usize {
+        let mut existing_ids: HashSet<u64> = self.order.iter().copied().collect();
+        let mut added = 0usize;
+
+        for track in tracks {
+            if track.id == 0 {
+                continue;
+            }
+            let id = track.id;
+            if existing_ids.insert(id) {
+                self.tracks.insert(id, track);
+                self.source_membership
+                    .entry(id)
+                    .or_default()
+                    .insert(SourceId::SingleTrack(id));
+                self.order.push(id);
+                added += 1;
+            } else if self.tracks.get(&id).is_some_and(Track::is_stub) && !track.is_stub() {
+                self.tracks.insert(id, track);
+            }
+        }
+
+        if self.current_index.is_none() && !self.order.is_empty() {
+            self.current_index = Some(0);
+        }
+        added
+    }
+
     pub fn remove_source(&mut self, source_id: &SourceId) -> usize {
         self.active_sources.retain(|(s, _)| s != source_id);
         let mut to_remove = HashSet::new();
@@ -1020,5 +1051,82 @@ mod tests {
         empty.reorder_by_ids(&[1, 2]);
         assert!(empty.is_empty());
         assert_eq!(empty.current_index(), None);
+    }
+
+    #[test]
+    fn append_tracks_deduplicates_preserves_current_index_and_handles_empty_queue() {
+        let mut q = TrueShuffleQueue::new(true);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "T1", "A"),
+                make_track(2, "T2", "A"),
+                make_track(3, "T3", "A"),
+            ],
+            Some(1),
+        );
+        let _ = q.advance_next(DrmPolicy::SkipInShuffle);
+        let cur_idx_before = q.current_index();
+        let cur_id_before = q.current_track().unwrap().id;
+        let order_before = q.order().to_vec();
+
+        // Appends new unique tracks to end, ignores id == 0, existing IDs, and intra-batch duplicates.
+        let added = q.append_tracks(vec![
+            Track { id: 0, ..Default::default() },
+            make_track(2, "Dup Existing", "A"),
+            make_track(4, "T4", "B"),
+            make_track(5, "T5", "C"),
+            make_track(4, "Dup In Batch", "B"),
+        ]);
+        assert_eq!(added, 2);
+        assert_eq!(q.current_index(), cur_idx_before);
+        assert_eq!(q.current_track().unwrap().id, cur_id_before);
+        let mut expected_order = order_before;
+        expected_order.extend([4, 5]);
+        assert_eq!(q.order(), expected_order.as_slice());
+        assert_eq!(q.track_by_id(4).unwrap().title, "T4");
+        assert_eq!(q.track_by_id(5).unwrap().title, "T5");
+        // Existing non-stub track metadata is preserved.
+        assert_eq!(q.track_by_id(2).unwrap().title, "T2");
+
+        // Appending into an empty queue initializes current_index to Some(0).
+        let mut empty_q = TrueShuffleQueue::new(false);
+        assert_eq!(empty_q.append_tracks(vec![Track { id: 0, ..Default::default() }]), 0);
+        assert_eq!(empty_q.current_index(), None);
+        assert_eq!(
+            empty_q.append_tracks(vec![make_track(10, "First", "X"), make_track(11, "Second", "Y")]),
+            2
+        );
+        assert_eq!(empty_q.order(), &[10, 11]);
+        assert_eq!(empty_q.current_index(), Some(0));
+        assert_eq!(empty_q.current_track().unwrap().id, 10);
+    }
+
+    #[test]
+    fn jump_to_selects_valid_index_pushes_history_and_rejects_oob() {
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "T1", "A"),
+                make_track(2, "T2", "A"),
+                make_track(3, "T3", "A"),
+            ],
+            Some(1),
+        );
+        assert!(q.play_next(make_track(9, "PN", "A")));
+        assert_eq!(q.play_next_count, 1);
+
+        assert!(q.jump_to(99).is_none());
+        assert_eq!(q.current_index(), Some(0));
+        assert!(q.history().is_empty());
+
+        let jumped = q.jump_to(3).unwrap();
+        assert_eq!(jumped.id, 3);
+        assert_eq!(q.current_index(), Some(3));
+        assert_eq!(q.play_next_count, 0);
+        assert_eq!(q.history(), &[1]);
     }
 }

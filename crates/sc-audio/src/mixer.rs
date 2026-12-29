@@ -73,6 +73,10 @@ pub struct MixerSharedTelemetry {
     pub stream_errors: AtomicU64,
     pub crossfades_completed: AtomicU64,
     pub preempt_swaps: AtomicU64,
+    pub peak_left_bits: AtomicU32,
+    pub peak_right_bits: AtomicU32,
+    pub rms_left_bits: AtomicU32,
+    pub rms_right_bits: AtomicU32,
 }
 
 impl MixerSharedTelemetry {
@@ -90,6 +94,10 @@ impl MixerSharedTelemetry {
             stream_errors: AtomicU64::new(0),
             crossfades_completed: AtomicU64::new(0),
             preempt_swaps: AtomicU64::new(0),
+            peak_left_bits: AtomicU32::new(0.0_f32.to_bits()),
+            peak_right_bits: AtomicU32::new(0.0_f32.to_bits()),
+            rms_left_bits: AtomicU32::new(0.0_f32.to_bits()),
+            rms_right_bits: AtomicU32::new(0.0_f32.to_bits()),
         })
     }
 }
@@ -153,6 +161,28 @@ struct RenderBatch {
     active_frames_reset: Option<u64>,
     active_deck_drained: Option<bool>,
     crossfade_progress_bits: Option<u32>,
+    peak_left: f32,
+    peak_right: f32,
+    sum_sq_left: f64,
+    sum_sq_right: f64,
+    meter_frames: u64,
+}
+
+impl RenderBatch {
+    #[inline]
+    fn observe_output(&mut self, l: f32, r: f32) {
+        let al = if l.is_finite() { l.abs() } else { 0.0 };
+        let ar = if r.is_finite() { r.abs() } else { 0.0 };
+        if al > self.peak_left {
+            self.peak_left = al;
+        }
+        if ar > self.peak_right {
+            self.peak_right = ar;
+        }
+        self.sum_sq_left += (al as f64) * (al as f64);
+        self.sum_sq_right += (ar as f64) * (ar as f64);
+        self.meter_frames += 1;
+    }
 }
 
 enum SoloFade {
@@ -581,6 +611,31 @@ impl DualDeckMixer {
                 .crossfade_progress_bits
                 .store(bits, Ordering::Relaxed);
         }
+        if !self.playing && self.voice_consumer.is_none() {
+            let zero = 0.0_f32.to_bits();
+            self.telemetry.peak_left_bits.store(zero, Ordering::Relaxed);
+            self.telemetry.peak_right_bits.store(zero, Ordering::Relaxed);
+            self.telemetry.rms_left_bits.store(zero, Ordering::Relaxed);
+            self.telemetry.rms_right_bits.store(zero, Ordering::Relaxed);
+        } else if batch.meter_frames > 0 {
+            let inv_n = 1.0 / (batch.meter_frames as f64);
+            let peak_l = clamp_finite(batch.peak_left, 0.0, 1.0, 0.0);
+            let peak_r = clamp_finite(batch.peak_right, 0.0, 1.0, 0.0);
+            let rms_l = clamp_finite((batch.sum_sq_left * inv_n).sqrt() as f32, 0.0, 1.0, 0.0);
+            let rms_r = clamp_finite((batch.sum_sq_right * inv_n).sqrt() as f32, 0.0, 1.0, 0.0);
+            self.telemetry
+                .peak_left_bits
+                .store(peak_l.to_bits(), Ordering::Relaxed);
+            self.telemetry
+                .peak_right_bits
+                .store(peak_r.to_bits(), Ordering::Relaxed);
+            self.telemetry
+                .rms_left_bits
+                .store(rms_l.to_bits(), Ordering::Relaxed);
+            self.telemetry
+                .rms_right_bits
+                .store(rms_r.to_bits(), Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -615,9 +670,11 @@ impl DualDeckMixer {
         if !self.playing && master <= 1e-6 {
             batch.output_frames += 1;
             if self.voice_consumer.is_none() && voice_sample == 0.0 {
+                batch.observe_output(0.0, 0.0);
                 return (0.0, 0.0);
             }
             let v_out = soft_clip(voice_sample * vol);
+            batch.observe_output(v_out, v_out);
             return (v_out, v_out);
         }
 
@@ -730,10 +787,10 @@ impl DualDeckMixer {
         (l, r) = self.eq.process_stereo(l, r);
         let music_gain = master * duck;
         batch.output_frames += 1;
-        (
-            soft_clip((l * music_gain + voice_sample) * vol),
-            soft_clip((r * music_gain + voice_sample) * vol),
-        )
+        let out_l = soft_clip((l * music_gain + voice_sample) * vol);
+        let out_r = soft_clip((r * music_gain + voice_sample) * vol);
+        batch.observe_output(out_l, out_r);
+        (out_l, out_r)
     }
 
     /// Render interleaved stereo `f32` frames (`interleaved_out.len()` must be even).
@@ -874,5 +931,123 @@ mod tests {
         drop(prod);
         mixer.render_stereo_f32(&mut out);
         assert!(telemetry.active_deck_drained.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn peak_and_rms_telemetry_tracks_rendered_audio_and_resets_when_paused_or_silent() {
+        let sr = 48_000_u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(32);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(32);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(sr, 2, 1.0, false, cmd_rx, garbage_tx, Arc::clone(&telemetry));
+
+        let read_levels = |tel: &MixerSharedTelemetry| -> (f32, f32, f32, f32) {
+            (
+                f32::from_bits(tel.peak_left_bits.load(Ordering::Relaxed)),
+                f32::from_bits(tel.peak_right_bits.load(Ordering::Relaxed)),
+                f32::from_bits(tel.rms_left_bits.load(Ordering::Relaxed)),
+                f32::from_bits(tel.rms_right_bits.load(Ordering::Relaxed)),
+            )
+        };
+
+        // Initially paused -> levels are 0.0.
+        assert_eq!(read_levels(&telemetry), (0.0, 0.0, 0.0, 0.0));
+
+        // Feed stereo sine wave: 480 Hz (100 samples/cycle at 48 kHz), L amp = 0.8, R amp = 0.4.
+        let frames = 2_000;
+        let (mut prod, cons) = RingBuffer::<f32>::new(frames * 4);
+        for i in 0..frames {
+            let phase = std::f32::consts::TAU * 480.0 * (i as f32) / (sr as f32);
+            prod.push(phase.sin() * 0.8).unwrap();
+            prod.push(phase.sin() * 0.4).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+            })
+            .unwrap();
+
+        // Warm past the 5 ms (240 frame) anti-click micro-fade.
+        let mut warmup = vec![0.0_f32; 500 * 2];
+        mixer.render_stereo_f32(&mut warmup);
+
+        // Render 1000 frames (exact 10 cycles of 480 Hz) at unity volume.
+        let mut out = vec![0.0_f32; 1_000 * 2];
+        mixer.render_stereo_f32(&mut out);
+        let (pl, pr, rl, rr) = read_levels(&telemetry);
+        let expected_rms_l = 0.8 / std::f32::consts::SQRT_2;
+        let expected_rms_r = 0.4 / std::f32::consts::SQRT_2;
+        assert!((pl - 0.8).abs() < 0.01, "peak_left={pl}");
+        assert!((pr - 0.4).abs() < 0.01, "peak_right={pr}");
+        assert!((rl - expected_rms_l).abs() < 0.01, "rms_left={rl}");
+        assert!((rr - expected_rms_r).abs() < 0.01, "rms_right={rr}");
+
+        // Volume scaling affects metered levels (post-volume).
+        for i in 0..1_500 {
+            let phase = std::f32::consts::TAU * 480.0 * (i as f32) / (sr as f32);
+            prod.push(phase.sin() * 0.8).unwrap();
+            prod.push(phase.sin() * 0.4).unwrap();
+        }
+        cmd_tx.push(MixerCommand::SetVolume(0.5)).unwrap();
+        mixer.render_stereo_f32(&mut warmup);
+        mixer.render_stereo_f32(&mut out);
+        let (pl2, pr2, rl2, rr2) = read_levels(&telemetry);
+        assert!((pl2 - 0.4).abs() < 0.01, "post-volume peak_left={pl2}");
+        assert!((pr2 - 0.2).abs() < 0.01, "post-volume peak_right={pr2}");
+        assert!((rl2 - expected_rms_l * 0.5).abs() < 0.01, "post-volume rms_left={rl2}");
+        assert!((rr2 - expected_rms_r * 0.5).abs() < 0.01, "post-volume rms_right={rr2}");
+
+        // EQ boost affects metered levels (post-EQ) and fill_output_f32 updates telemetry too.
+        for i in 0..1_500 {
+            let phase = std::f32::consts::TAU * 1000.0 * (i as f32) / (sr as f32);
+            prod.push(phase.sin() * 0.4).unwrap();
+            prod.push(phase.sin() * 0.2).unwrap();
+        }
+        cmd_tx.push(MixerCommand::SetVolume(1.0)).unwrap();
+        cmd_tx
+            .push(MixerCommand::SetEq {
+                enabled: true,
+                bands_db: [0.0, 0.0, 6.0, 0.0, 0.0],
+            })
+            .unwrap();
+        mixer.fill_output_f32(&mut warmup);
+        mixer.fill_output_f32(&mut out);
+        let (pl_eq, pr_eq, rl_eq, rr_eq) = read_levels(&telemetry);
+        // +6 dB (~2x) at 1 kHz boosts 0.4 -> ~0.8 and 0.2 -> ~0.4.
+        assert!(pl_eq > 0.7 && pl_eq <= 1.0, "post-EQ peak_left={pl_eq}");
+        assert!(pr_eq > 0.35 && pr_eq <= 1.0, "post-EQ peak_right={pr_eq}");
+        assert!(rl_eq > 0.45 && rl_eq <= 1.0, "post-EQ rms_left={rl_eq}");
+        assert!(rr_eq > 0.22 && rr_eq <= 1.0, "post-EQ rms_right={rr_eq}");
+
+        // Pause immediately resets all four level meters to 0.0.
+        cmd_tx.push(MixerCommand::Pause).unwrap();
+        mixer.render_stereo_f32(&mut warmup);
+        assert_eq!(read_levels(&telemetry), (0.0, 0.0, 0.0, 0.0));
+
+        // Resume with flat EQ and silent (zero) samples keeps all four level meters at 0.0.
+        let (mut silent_prod, silent_cons) = RingBuffer::<f32>::new(2_048);
+        for _ in 0..1_024 {
+            silent_prod.push(0.0).unwrap();
+            silent_prod.push(0.0).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::SetEq {
+                enabled: false,
+                bands_db: [0.0; 5],
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: silent_cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+            })
+            .unwrap();
+        mixer.render_stereo_f32(&mut warmup);
+        assert_eq!(read_levels(&telemetry), (0.0, 0.0, 0.0, 0.0));
     }
 }

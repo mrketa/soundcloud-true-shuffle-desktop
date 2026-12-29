@@ -20,16 +20,16 @@ hero:
       link: https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases
 
 features:
-  - title: Pure-Rust JS Sandbox
+  - title: Pure-Rust JS Sandbox (API v2.0)
     details: Drop-in ES2022 scripts powered by boa_engine on a dedicated background thread — 0 threads and 0 MB RAM when disabled.
   - title: Hard Security Boundary
-    details: 11 granular permissions with SHA-256 auto-reapproval. Zero access to SoundCloud tokens, cookies, Keyring, shell, or filesystem.
-  - title: Full Player Control
-    details: Playback, queue reordering, 5-band EQ, crossfade, auto-level, sleep timer, AI DJ voice announcements, themes, and custom hex palettes.
+    details: 12 granular permissions (including write-only ui:clipboard) with SHA-256 auto-reapproval. Zero access to SoundCloud tokens, cookies, Keyring, shell, or filesystem.
+  - title: Full Player & Studio Control
+    details: Playback, waveforms, live audio levels, queue merging, custom EQ presets, split crossfade curves, AI DJ voice & subtitles, hotkeys, and custom hex palettes.
   - title: Localhost Companion API
-    details: Opt-in 127.0.0.1 HTTP & WebSocket API with constant-time 256-bit Bearer auth for OBS overlays, Twitch bots, and Stream Deck.
+    details: Opt-in 127.0.0.1 HTTP & WebSocket API with Bearer auth, live cover art, plaintext now-playing, search, batch commands, and WS event filtering for OBS, bots, and Stream Deck.
   - title: Built for Vibecoding
-    details: One-click Copy AI Spec inside Settings plus hosted llms-full.txt and sc-api.d.ts so LLMs generate working scripts on the first try.
+    details: One-click Copy AI Spec inside Settings plus hosted llms-full.txt and sc-api.d.ts so LLMs generate working v2.0 scripts on the first try.
   - title: Ready-to-Use Recipes
-    details: Copy-paste scripts for Night Mode EQ, auto-skip, artist blocking, custom DJ hosts, standalone OBS browser overlays, and Python bots.
+    details: Copy-paste scripts for scrobbling, hotkey clipboard copying, Night Mode EQ, OBS waveform & AI DJ subtitle overlays, and Python bots.
 ---

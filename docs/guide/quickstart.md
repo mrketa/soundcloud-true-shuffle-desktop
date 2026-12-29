@@ -25,11 +25,12 @@ Only top-level `*.js` files up to **512 KB** are loaded. Dotfiles and subdirecto
 
 ## 3. Install the Starter Scripts
 
-Click **Examples** inside **Settings → Scripts & API** to write 3 ready-made starter scripts into your scripts folder (existing files are never overwritten):
+Click **Examples** inside **Settings → Scripts & API** to write 4 ready-made starter scripts into your scripts folder (existing files are never overwritten):
 
 - `night-mode-eq.js` — Automatically enables the **Late Night** EQ preset after your chosen hour.
 - `auto-skip-short-tracks.js` — Skips intros/skits shorter than a configurable threshold in seconds.
 - `custom-dj-announcer.js` — Adds a **Sidebar** button that makes the local AI DJ voice announce the current track.
+- `smart-scrobble-and-copy.js` — Logs scrobble-ready listens on `track_ended` and binds `Ctrl+Shift+C` to copy the active track using write-only `ui:clipboard`.
 
 ## 4. Review Permissions & Enable
 
@@ -45,7 +46,7 @@ If you edit a script file on disk and change its `// @permissions` or `// @conne
 
 ## 5. Reload & Inspect Logs
 
-After editing a `.js` file, click **Reload**. Any `sc.log(...)` output or runtime errors appear inline beneath the script row with a **Copy Logs** button.
+After editing a `.js` file, click **Reload**. Any `sc.log(...)`, `sc.warn(...)`, `sc.error(...)` output or runtime errors appear inline beneath the script row with a **Copy Logs** button.
 
 Next steps:
 - Let an LLM write custom plugins with the [Vibecoding Guide](/guide/vibecoding).
