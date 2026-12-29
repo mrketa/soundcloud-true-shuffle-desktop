@@ -984,7 +984,7 @@ impl App {
             || self.drm_fade_out_deadline.is_some();
         let updating = matches!(self.update_stage, UpdateStage::Downloading);
         let scripts_active =
-            self.settings.scripts_enabled || self.settings.script_api_server_enabled;
+            self.settings.scripts_enabled || self.companion_server.is_some();
         let has_active_timers = is_playing
             || self.toast.is_some()
             || self.sleep_deadline.is_some()
@@ -3841,7 +3841,7 @@ impl App {
             }),
         };
 
-        let queue = self
+        let queue: Vec<ScriptTrackInfo> = self
             .queue
             .order()
             .iter()
@@ -3849,6 +3849,7 @@ impl App {
             .filter_map(|id| self.queue.track_by_id(*id))
             .map(track_to_script_info)
             .collect();
+        let current_index = bound_snapshot_index(self.queue.current_index(), queue.len());
 
         let history = self
             .queue
@@ -3891,7 +3892,7 @@ impl App {
             theme: format!("{:?}", self.settings.theme),
             current_track: self.current_track.as_ref().map(track_to_script_info),
             queue,
-            current_index: self.queue.current_index(),
+            current_index,
             history,
             likes,
             playlists,
@@ -4373,12 +4374,14 @@ impl App {
                 text_muted,
                 accent,
             } => {
-                let parse_opt = |field: &str, raw: Option<String>| -> Option<iced::Color> {
+                let mut had_non_empty = false;
+                let mut parse_opt = |field: &str, raw: Option<String>| -> Option<iced::Color> {
                     let s = raw?;
                     let trimmed = s.trim();
                     if trimmed.is_empty() {
                         return None;
                     }
+                    had_non_empty = true;
                     let parsed = theme::parse_hex_color(trimmed);
                     if parsed.is_none() {
                         crate::diagnostics::warn(
@@ -4388,19 +4391,31 @@ impl App {
                     }
                     parsed
                 };
+                let bg_base = parse_opt("bg_base", bg_base);
+                let bg_island = parse_opt("bg_island", bg_island);
+                let bg_surface = parse_opt("bg_surface", bg_surface);
+                let bg_elevated = parse_opt("bg_elevated", bg_elevated);
+                let text_primary = parse_opt("text_primary", text_primary);
+                let text_muted = parse_opt("text_muted", text_muted);
+                let accent = parse_opt("accent", accent);
                 let ov = theme::PaletteOverride {
-                    bg_base: parse_opt("bg_base", bg_base),
-                    bg_island: parse_opt("bg_island", bg_island),
-                    bg_surface: parse_opt("bg_surface", bg_surface),
-                    bg_elevated: parse_opt("bg_elevated", bg_elevated),
-                    text_primary: parse_opt("text_primary", text_primary),
-                    text_muted: parse_opt("text_muted", text_muted),
-                    accent: parse_opt("accent", accent),
+                    bg_base,
+                    bg_island,
+                    bg_surface,
+                    bg_elevated,
+                    text_primary,
+                    text_muted,
+                    accent,
                 };
-                if ov == theme::PaletteOverride::default() {
+                if ov != theme::PaletteOverride::default() {
+                    theme::set_palette_override(Some(ov));
+                } else if !had_non_empty {
                     theme::set_palette_override(None);
                 } else {
-                    theme::set_palette_override(Some(ov));
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] set_custom_palette had only invalid colors; keeping active override"),
+                    );
                 }
                 Task::none()
             }
@@ -11228,6 +11243,10 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+fn bound_snapshot_index(current_index: Option<usize>, queue_len: usize) -> Option<usize> {
+    current_index.filter(|&i| i < queue_len)
+}
+
 fn sanitize_public_url(raw: &str) -> String {
     let clean = raw
         .trim()
@@ -11235,9 +11254,7 @@ fn sanitize_public_url(raw: &str) -> String {
         .next()
         .unwrap_or("")
         .trim();
-    if clean.starts_with("https://soundcloud.com")
-        || clean.starts_with("https://www.soundcloud.com")
-    {
+    if is_valid_soundcloud_https_url(clean) {
         clean.to_string()
     } else {
         String::new()
@@ -11250,11 +11267,9 @@ fn is_valid_soundcloud_https_url(raw: &str) -> bool {
         return false;
     }
     let Some(rest) = s
-        .strip_prefix("https://")
-        .or_else(|| s.strip_prefix("HTTPS://"))
-        .or_else(|| {
-            (s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://")).then(|| &s[8..])
-        })
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .and_then(|_| s.get(8..))
     else {
         return false;
     };
@@ -11533,6 +11548,21 @@ mod tests {
         assert!(!is_valid_soundcloud_https_url("https://soundcloud.com@evil.example/a"));
         assert!(!is_valid_soundcloud_https_url("https://soundcloud.com:443/a"));
         assert!(!is_valid_soundcloud_https_url("https://soundcloud.com/a\nb"));
+        assert!(!is_valid_soundcloud_https_url("aaaaaaaé"));
+        assert!(!is_valid_soundcloud_https_url("https://soundcloud.com.evil.example/x"));
+
+        assert_eq!(sanitize_public_url("https://soundcloud.com.evil.example/x"), "");
+        assert_eq!(
+            sanitize_public_url("https://soundcloud.com/u/track?secret_token=s-x"),
+            "https://soundcloud.com/u/track"
+        );
+
+        assert_eq!(bound_snapshot_index(Some(0), 500), Some(0));
+        assert_eq!(bound_snapshot_index(Some(499), 500), Some(499));
+        assert_eq!(bound_snapshot_index(Some(500), 500), None);
+        assert_eq!(bound_snapshot_index(Some(750), 500), None);
+        assert_eq!(bound_snapshot_index(Some(0), 0), None);
+        assert_eq!(bound_snapshot_index(None, 10), None);
 
         let track = Track {
             id: 42,
