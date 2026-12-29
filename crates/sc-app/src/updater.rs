@@ -1,4 +1,10 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str =
@@ -7,7 +13,33 @@ pub const RELEASES_PAGE_URL: &str =
     "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases";
 const ALLOWED_REPO_URL_PREFIX: &str =
     "https://github.com/mrketa/soundcloud-true-shuffle-desktop/";
+const ALLOWED_DOWNLOAD_URL_PREFIX: &str =
+    "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/";
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 86_400;
+
+pub const UPDATE_PROGRESS_UNKNOWN: u8 = 254;
+pub const UPDATE_PROGRESS_VERIFYING: u8 = 255;
+
+const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
+const STAGE_DIR_NAME: &str = "sc-desktop-player-updates";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallKind {
+    WindowsInstaller,
+    WindowsPortable,
+    MacosDmg,
+    LinuxAppImage,
+    LinuxDeb,
+    LinuxTarGz,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+    pub size: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -15,6 +47,24 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub body_preview: String,
     pub published_at: Option<String>,
+    pub install_kind: Option<InstallKind>,
+    pub install_asset: Option<ReleaseAsset>,
+    pub checksums_asset: Option<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub tag_name: String,
+    pub install_kind: InstallKind,
+    pub file_path: PathBuf,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    ExitNow,
+    #[allow(dead_code)]
+    OpenedExternal(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,9 +156,160 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+fn is_valid_download_url(raw: &str) -> bool {
+    raw.starts_with(ALLOWED_DOWNLOAD_URL_PREFIX)
+        && !raw.contains("..")
+        && !raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(|c| c.is_control())
+}
+
+pub fn select_platform_asset(
+    assets: &[ReleaseAsset],
+    os: &str,
+    arch: &str,
+    portable: bool,
+    in_appimage: bool,
+    prefer_deb: bool,
+) -> Option<(InstallKind, ReleaseAsset)> {
+    let find_suffix = |suffix: &str| {
+        assets
+            .iter()
+            .find(|a| a.name.ends_with(suffix))
+            .cloned()
+    };
+
+    match os {
+        "windows" => {
+            if portable {
+                if let Some(a) = find_suffix("-win64-portable.zip")
+                    .or_else(|| find_suffix("-win64.zip"))
+                {
+                    return Some((InstallKind::WindowsPortable, a));
+                }
+                None
+            } else {
+                find_suffix("-win64-setup.exe").map(|a| (InstallKind::WindowsInstaller, a))
+            }
+        }
+        "macos" => {
+            let suffix = if arch == "aarch64" { "arm64" } else { "x86_64" };
+            find_suffix(&format!("-macos-{suffix}.dmg")).map(|a| (InstallKind::MacosDmg, a))
+        }
+        "linux" => {
+            let suffix = if arch == "aarch64" { "arm64" } else { "x86_64" };
+            let appimage = || {
+                find_suffix(&format!("-linux-{suffix}.AppImage"))
+                    .map(|a| (InstallKind::LinuxAppImage, a))
+            };
+            let deb = || {
+                find_suffix(&format!("-linux-{suffix}.deb")).map(|a| (InstallKind::LinuxDeb, a))
+            };
+            let tar = || {
+                find_suffix(&format!("-linux-{suffix}.tar.gz"))
+                    .map(|a| (InstallKind::LinuxTarGz, a))
+            };
+            if in_appimage {
+                appimage().or_else(tar).or_else(deb)
+            } else if prefer_deb {
+                deb().or_else(appimage).or_else(tar)
+            } else {
+                tar().or_else(appimage).or_else(deb)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_sha256sums(contents: &str, target_filename: &str) -> Option<String> {
+    let target = target_filename.trim().strip_prefix("./").unwrap_or(target_filename.trim());
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
+        let hash = parts.next()?.trim();
+        let rest = parts.next()?.trim();
+        let raw_name = rest.strip_prefix('*').unwrap_or(rest).trim();
+        let name = raw_name.strip_prefix("./").unwrap_or(raw_name);
+        if name == target
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn parse_release_assets(val: &Value) -> Vec<ReleaseAsset> {
+    let Some(arr) = val.get("assets").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(url) = item
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !is_safe_asset_filename(name) || !is_valid_download_url(url) {
+            continue;
+        }
+        let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+        out.push(ReleaseAsset {
+            name: name.to_string(),
+            download_url: url.to_string(),
+            size,
+        });
+    }
+    out
+}
+
 pub fn parse_github_release_json(
     body: &str,
     current_version: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    let portable = sc_storage::is_portable_mode();
+    let in_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+    let prefer_deb = cfg!(target_os = "linux")
+        && (Path::new("/usr/lib/soundcloud-true-shuffle-desktop").is_dir()
+            || Path::new("/usr/bin/dpkg").exists());
+    parse_github_release_json_for(
+        body,
+        current_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        portable,
+        in_appimage,
+        prefer_deb,
+    )
+}
+
+pub(crate) fn parse_github_release_json_for(
+    body: &str,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+    portable: bool,
+    in_appimage: bool,
+    prefer_deb: bool,
 ) -> Result<UpdateCheckOutcome, String> {
     let val: Value = serde_json::from_str(body).map_err(|e| format!("invalid release JSON: {e}"))?;
     let tag_name = val
@@ -150,11 +351,31 @@ pub fn parse_github_release_json(
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    let assets = parse_release_assets(&val);
+    let checksums_asset = assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .cloned();
+    let (install_kind, install_asset) = match select_platform_asset(
+        &assets,
+        os,
+        arch,
+        portable,
+        in_appimage,
+        prefer_deb,
+    ) {
+        Some((k, a)) => (Some(k), Some(a)),
+        None => (None, None),
+    };
+
     Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
         tag_name,
         html_url,
         body_preview,
         published_at,
+        install_kind,
+        install_asset,
+        checksums_asset,
     }))
 }
 
@@ -185,9 +406,483 @@ pub async fn check_latest_release(http: &reqwest::Client) -> Result<UpdateCheckO
     parse_github_release_json(&body, APP_VERSION)
 }
 
+pub async fn download_and_verify_update(
+    http: reqwest::Client,
+    info: ReleaseInfo,
+    progress: Arc<AtomicU8>,
+) -> Result<StagedUpdate, String> {
+    let install_kind = info
+        .install_kind
+        .ok_or_else(|| "no supported release asset for this platform".to_string())?;
+    let asset = info
+        .install_asset
+        .ok_or_else(|| "no install asset found in release".to_string())?;
+    let checksums = info
+        .checksums_asset
+        .ok_or_else(|| "SHA256SUMS.txt missing from release".to_string())?;
+
+    if !is_safe_asset_filename(&asset.name) {
+        return Err("invalid release asset filename".to_string());
+    }
+    if !is_valid_download_url(&asset.download_url) || !is_valid_download_url(&checksums.download_url)
+    {
+        return Err("untrusted release download URL".to_string());
+    }
+
+    progress.store(0, Ordering::Relaxed);
+
+    // 1) Fetch SHA256SUMS.txt first so missing checksums fail fast before downloading ~35 MB.
+    let mut sum_resp = http
+        .get(&checksums.download_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("SoundCloudTrueShuffleDesktop/{APP_VERSION}"),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch SHA256SUMS.txt: {e}"))?;
+    if !sum_resp.status().is_success() {
+        return Err(format!(
+            "SHA256SUMS.txt returned HTTP {}",
+            sum_resp.status()
+        ));
+    }
+    let mut sum_bytes = Vec::new();
+    while let Some(chunk) = sum_resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading SHA256SUMS.txt: {e}"))?
+    {
+        if sum_bytes.len().saturating_add(chunk.len()) > MAX_CHECKSUMS_BYTES {
+            return Err("SHA256SUMS.txt exceeded 64 KB limit".to_string());
+        }
+        sum_bytes.extend_from_slice(&chunk);
+    }
+    let sum_text = String::from_utf8_lossy(&sum_bytes);
+    let expected_sha256 = parse_sha256sums(&sum_text, &asset.name)
+        .ok_or_else(|| format!("checksum entry for '{}' not found in SHA256SUMS.txt", asset.name))?;
+
+    // 2) Prepare clean staging directory in OS temp folder.
+    let stage_dir = std::env::temp_dir().join(STAGE_DIR_NAME);
+    if stage_dir.exists() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("failed to create update staging directory: {e}"))?;
+    let dest_path = stage_dir.join(&asset.name);
+
+    // 3) Stream asset download while computing SHA-256 incrementally.
+    let mut resp = http
+        .get(&asset.download_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("SoundCloudTrueShuffleDesktop/{APP_VERSION}"),
+        )
+        .send()
+        .await
+        .map_err(|e| format!("failed to download update: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("update download returned HTTP {}", resp.status()));
+    }
+
+    let total_size = resp
+        .content_length()
+        .filter(|&n| n > 0)
+        .or((asset.size > 0).then_some(asset.size));
+
+    let mut file = tokio::fs::File::create(&dest_path)
+        .await
+        .map_err(|e| format!("failed to create staged update file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    let stream_res: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("download interrupted: {e}"))?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_UPDATE_BYTES {
+                return Err("update package exceeded 256 MB safety limit".to_string());
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("failed writing update file: {e}"))?;
+            hasher.update(&chunk);
+            if let Some(total) = total_size {
+                let pct = ((written.saturating_mul(100)) / total).min(100) as u8;
+                progress.store(pct, Ordering::Relaxed);
+            } else {
+                progress.store(UPDATE_PROGRESS_UNKNOWN, Ordering::Relaxed);
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("failed flushing update file: {e}"))?;
+        Ok(())
+    }
+    .await;
+
+    drop(file);
+    if let Err(err) = stream_res {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(err);
+    }
+
+    // 4) Verify SHA-256 digest before accepting the staged file.
+    progress.store(UPDATE_PROGRESS_VERIFYING, Ordering::Relaxed);
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!(
+            "SHA-256 mismatch (expected {}..., got {}...)",
+            &expected_sha256[..12],
+            &actual_sha256[..12]
+        ));
+    }
+
+    Ok(StagedUpdate {
+        tag_name: info.tag_name,
+        install_kind,
+        file_path: dest_path,
+        sha256: actual_sha256,
+    })
+}
+
+pub fn apply_staged_update(staged: &StagedUpdate) -> Result<ApplyOutcome, String> {
+    if !staged.file_path.is_file() {
+        return Err("staged update file no longer exists".to_string());
+    }
+    apply_staged_update_platform(staged)
+}
+
+#[cfg(target_os = "windows")]
+fn apply_staged_update_platform(staged: &StagedUpdate) -> Result<ApplyOutcome, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let stage_dir = staged
+        .file_path
+        .parent()
+        .ok_or_else(|| "staged update has no parent directory".to_string())?;
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("failed to resolve current exe: {e}"))?;
+    let install_dir = current_exe
+        .parent()
+        .ok_or_else(|| "current exe has no parent directory".to_string())?;
+    let pid = std::process::id().to_string();
+
+    let (script_name, script_body) = match staged.install_kind {
+        InstallKind::WindowsInstaller => (
+            "apply-installer.ps1",
+            r#"
+$ErrorActionPreference = 'Stop'
+$pidToWait = [int]$env:SC_UPDATER_PID
+for ($i = 0; $i -lt 180; $i++) {
+    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 500
+try {
+    $proc = Start-Process -FilePath $env:SC_UPDATER_FILE -ArgumentList '/SILENT','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru
+    if ($proc.ExitCode -eq 0) {
+        $target = $null
+        $regKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D6B5E3F-2D7E-4D6A-9E3B-45F6C2B8D104}_is1'
+        if (Test-Path -LiteralPath $regKey) {
+            $loc = (Get-ItemProperty -LiteralPath $regKey -ErrorAction SilentlyContinue).InstallLocation
+            if ($loc) {
+                $cand = Join-Path $loc 'sc-desktop-player.exe'
+                if (Test-Path -LiteralPath $cand) { $target = $cand }
+            }
+        }
+        if (-not $target) {
+            $cand = Join-Path $env:LOCALAPPDATA 'Programs\SoundCloud True Shuffle Desktop\sc-desktop-player.exe'
+            if (Test-Path -LiteralPath $cand) { $target = $cand }
+        }
+        if (-not $target -and $env:SC_UPDATER_ORIG_EXE -and (Test-Path -LiteralPath $env:SC_UPDATER_ORIG_EXE)) {
+            $target = $env:SC_UPDATER_ORIG_EXE
+        }
+        if ($target) {
+            Start-Process -FilePath $target | Out-Null
+        }
+    }
+} finally {
+    Start-Sleep -Milliseconds 1000
+    if ($env:SC_UPDATER_STAGE_DIR -and (Test-Path -LiteralPath $env:SC_UPDATER_STAGE_DIR)) {
+        Remove-Item -LiteralPath $env:SC_UPDATER_STAGE_DIR -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+"#,
+        ),
+        InstallKind::WindowsPortable => (
+            "apply-portable.ps1",
+            r#"
+$ErrorActionPreference = 'Stop'
+$pidToWait = [int]$env:SC_UPDATER_PID
+for ($i = 0; $i -lt 180; $i++) {
+    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 500
+$stageDir = $env:SC_UPDATER_STAGE_DIR
+$installDir = $env:SC_UPDATER_INSTALL_DIR
+$extractDir = Join-Path $stageDir 'extracted'
+try {
+    if (Test-Path -LiteralPath $extractDir) {
+        Remove-Item -LiteralPath $extractDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+    $extractRoot = [System.IO.Path]::GetFullPath($extractDir).TrimEnd('\') + '\'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($env:SC_UPDATER_FILE)
+    try {
+        foreach ($entry in $zip.Entries) {
+            if ([string]::IsNullOrEmpty($entry.FullName)) { continue }
+            $normalized = $entry.FullName -replace '/', '\'
+            if ([System.IO.Path]::IsPathRooted($normalized)) {
+                throw "Refusing rooted ZIP entry: $($entry.FullName)"
+            }
+            $segments = $normalized.Split('\')
+            if ($segments -contains '..') {
+                throw "Refusing traversal ZIP entry: $($entry.FullName)"
+            }
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $extractDir $normalized))
+            if (-not $destPath.StartsWith($extractRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing ZIP slip entry: $($entry.FullName)"
+            }
+            if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) {
+                New-Item -ItemType Directory -Path $destPath -Force | Out-Null
+            } else {
+                $parent = Split-Path -Parent $destPath
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    $srcRoot = $null
+    if (Test-Path -LiteralPath (Join-Path $extractDir 'sc-desktop-player.exe')) {
+        $srcRoot = $extractDir
+    } else {
+        $dirs = @(Get-ChildItem -LiteralPath $extractDir -Directory)
+        if ($dirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $dirs[0].FullName 'sc-desktop-player.exe'))) {
+            $srcRoot = $dirs[0].FullName
+        }
+    }
+    if (-not $srcRoot) {
+        throw 'Extracted archive does not contain sc-desktop-player.exe'
+    }
+    $preserve = @('data', 'portable.mode', 'portable.txt')
+    foreach ($item in Get-ChildItem -LiteralPath $srcRoot -Force) {
+        if ($preserve -contains $item.Name.ToLowerInvariant()) { continue }
+        $dest = Join-Path $installDir $item.Name
+        Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
+    }
+    $exe = Join-Path $installDir 'sc-desktop-player.exe'
+    if (Test-Path -LiteralPath $exe) {
+        Start-Process -FilePath $exe -WorkingDirectory $installDir | Out-Null
+    }
+} finally {
+    Start-Sleep -Milliseconds 1000
+    if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+"#,
+        ),
+        _ => {
+            return Err("unsupported update package kind on Windows".to_string());
+        }
+    };
+
+    let script_path = stage_dir.join(script_name);
+    std::fs::write(&script_path, script_body)
+        .map_err(|e| format!("failed to write update helper script: {e}"))?;
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .env("SC_UPDATER_PID", pid)
+        .env("SC_UPDATER_FILE", &staged.file_path)
+        .env("SC_UPDATER_ORIG_EXE", &current_exe)
+        .env("SC_UPDATER_INSTALL_DIR", install_dir)
+        .env("SC_UPDATER_STAGE_DIR", stage_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("failed to launch update helper: {e}"))?;
+
+    Ok(ApplyOutcome::ExitNow)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_staged_update_platform(staged: &StagedUpdate) -> Result<ApplyOutcome, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if staged.install_kind == InstallKind::LinuxAppImage
+        && let Some(appimage_target) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())
+    {
+        let target_path = PathBuf::from(&appimage_target);
+        if let Some(target_dir) = target_path.parent()
+            && is_dir_writable(target_dir)
+        {
+            let stage_dir = staged
+                .file_path
+                .parent()
+                .ok_or_else(|| "staged update has no parent directory".to_string())?;
+            let mut perms = std::fs::metadata(&staged.file_path)
+                .map_err(|e| format!("failed to stat staged AppImage: {e}"))?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&staged.file_path, perms)
+                .map_err(|e| format!("failed to chmod staged AppImage: {e}"))?;
+
+            let script_path = stage_dir.join("apply-appimage.sh");
+            let script = r#"#!/bin/sh
+set -e
+i=0
+while [ "$i" -lt 120 ]; do
+    if ! kill -0 "$SC_UPDATER_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.25
+    i=$((i + 1))
+done
+cp -f "$SC_UPDATER_NEW" "$SC_UPDATER_TARGET.new"
+chmod 0755 "$SC_UPDATER_TARGET.new"
+mv -f "$SC_UPDATER_TARGET.new" "$SC_UPDATER_TARGET"
+nohup "$SC_UPDATER_TARGET" >/dev/null 2>&1 &
+sleep 1
+rm -rf "$SC_UPDATER_STAGE_DIR"
+"#;
+            std::fs::write(&script_path, script)
+                .map_err(|e| format!("failed to write AppImage update script: {e}"))?;
+            let mut sp = std::fs::metadata(&script_path)
+                .map_err(|e| format!("failed to stat AppImage update script: {e}"))?
+                .permissions();
+            sp.set_mode(0o755);
+            let _ = std::fs::set_permissions(&script_path, sp);
+
+            std::process::Command::new("/bin/sh")
+                .arg(&script_path)
+                .env("SC_UPDATER_PID", std::process::id().to_string())
+                .env("SC_UPDATER_NEW", &staged.file_path)
+                .env("SC_UPDATER_TARGET", &target_path)
+                .env("SC_UPDATER_STAGE_DIR", stage_dir)
+                .spawn()
+                .map_err(|e| format!("failed to spawn AppImage updater: {e}"))?;
+            return Ok(ApplyOutcome::ExitNow);
+        }
+    }
+
+    let open_target = if staged.install_kind == InstallKind::LinuxDeb {
+        staged.file_path.as_path()
+    } else {
+        staged.file_path.parent().unwrap_or(staged.file_path.as_path())
+    };
+    std::process::Command::new("xdg-open")
+        .arg(open_target)
+        .spawn()
+        .map_err(|e| format!("failed to open verified update package: {e}"))?;
+    Ok(ApplyOutcome::OpenedExternal(format!(
+        "Verified {} — opened package",
+        staged.tag_name
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sc-update-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_staged_update_platform(staged: &StagedUpdate) -> Result<ApplyOutcome, String> {
+    std::process::Command::new("open")
+        .arg(&staged.file_path)
+        .spawn()
+        .map_err(|e| format!("failed to open verified DMG: {e}"))?;
+    Ok(ApplyOutcome::OpenedExternal(format!(
+        "Verified {} — opened DMG",
+        staged.tag_name
+    )))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn apply_staged_update_platform(_staged: &StagedUpdate) -> Result<ApplyOutcome, String> {
+    Err("automatic update handoff not supported on this OS".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_assets() -> Vec<ReleaseAsset> {
+        let base = "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/v0.2.0";
+        vec![
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-win64-setup.exe".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-win64-setup.exe"),
+                size: 30_000_000,
+            },
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-win64-portable.zip".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-win64-portable.zip"),
+                size: 40_000_000,
+            },
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-macos-arm64.dmg".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-macos-arm64.dmg"),
+                size: 33_000_000,
+            },
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-macos-x86_64.dmg".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-macos-x86_64.dmg"),
+                size: 14_000_000,
+            },
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-linux-x86_64.AppImage".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-linux-x86_64.AppImage"),
+                size: 35_000_000,
+            },
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-linux-x86_64.deb".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-linux-x86_64.deb"),
+                size: 29_000_000,
+            },
+            ReleaseAsset {
+                name: "SoundCloud-True-Shuffle-Desktop-v0.2.0-linux-x86_64.tar.gz".to_string(),
+                download_url: format!("{base}/SoundCloud-True-Shuffle-Desktop-v0.2.0-linux-x86_64.tar.gz"),
+                size: 37_000_000,
+            },
+            ReleaseAsset {
+                name: "SHA256SUMS.txt".to_string(),
+                download_url: format!("{base}/SHA256SUMS.txt"),
+                size: 900,
+            },
+        ]
+    }
 
     #[test]
     fn semver_parsing_and_comparison_handles_v_prefix_and_prerelease() {
@@ -232,20 +927,104 @@ mod tests {
     }
 
     #[test]
-    fn parses_github_release_json_and_validates_url_prefix() {
+    fn parses_sha256sums_formats_and_rejects_bad_hex() {
+        let hex_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let hex_b = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        let content = format!(
+            "{hex_a}  app-win64-setup.exe\n\
+             {hex_b} *./app-linux-x86_64.AppImage\n\
+             nothex  bad-file.bin\n\
+             1234  short.bin\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&content, "app-win64-setup.exe").as_deref(),
+            Some(hex_a)
+        );
+        assert_eq!(
+            parse_sha256sums(&content, "app-linux-x86_64.AppImage"),
+            Some(hex_b.to_ascii_lowercase())
+        );
+        assert_eq!(parse_sha256sums(&content, "bad-file.bin"), None);
+        assert_eq!(parse_sha256sums(&content, "short.bin"), None);
+        assert_eq!(parse_sha256sums(&content, "missing.bin"), None);
+    }
+
+    #[test]
+    fn selects_expected_asset_per_platform_and_mode() {
+        let assets = sample_assets();
+        let (k, a) = select_platform_asset(&assets, "windows", "x86_64", false, false, false).unwrap();
+        assert_eq!(k, InstallKind::WindowsInstaller);
+        assert!(a.name.ends_with("-win64-setup.exe"));
+
+        let (k, a) = select_platform_asset(&assets, "windows", "x86_64", true, false, false).unwrap();
+        assert_eq!(k, InstallKind::WindowsPortable);
+        assert!(a.name.ends_with("-win64-portable.zip"));
+
+        let (k, a) = select_platform_asset(&assets, "macos", "aarch64", false, false, false).unwrap();
+        assert_eq!(k, InstallKind::MacosDmg);
+        assert!(a.name.ends_with("-macos-arm64.dmg"));
+
+        let (k, a) = select_platform_asset(&assets, "macos", "x86_64", false, false, false).unwrap();
+        assert_eq!(k, InstallKind::MacosDmg);
+        assert!(a.name.ends_with("-macos-x86_64.dmg"));
+
+        let (k, a) = select_platform_asset(&assets, "linux", "x86_64", false, true, true).unwrap();
+        assert_eq!(k, InstallKind::LinuxAppImage);
+        assert!(a.name.ends_with(".AppImage"));
+
+        let (k, a) = select_platform_asset(&assets, "linux", "x86_64", false, false, true).unwrap();
+        assert_eq!(k, InstallKind::LinuxDeb);
+        assert!(a.name.ends_with(".deb"));
+
+        let (k, a) = select_platform_asset(&assets, "linux", "x86_64", false, false, false).unwrap();
+        assert_eq!(k, InstallKind::LinuxTarGz);
+        assert!(a.name.ends_with(".tar.gz"));
+    }
+
+    #[test]
+    fn parses_github_release_json_and_validates_asset_urls() {
         let newer = r#"{
             "tag_name": "v0.2.0",
             "html_url": "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/tag/v0.2.0",
             "body": "Added installer and UI polish.",
-            "published_at": "2026-12-28T10:00:00Z"
+            "published_at": "2026-12-28T10:00:00Z",
+            "assets": [
+                {
+                    "name": "SoundCloud-True-Shuffle-Desktop-v0.2.0-win64-setup.exe",
+                    "browser_download_url": "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/v0.2.0/SoundCloud-True-Shuffle-Desktop-v0.2.0-win64-setup.exe",
+                    "size": 31820101
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "size": 977
+                },
+                {
+                    "name": "evil-win64-portable.zip",
+                    "browser_download_url": "https://evil.example/evil-win64-portable.zip",
+                    "size": 100
+                }
+            ]
         }"#;
-        match parse_github_release_json(newer, "0.1.0").unwrap() {
+        match parse_github_release_json_for(newer, "0.1.0", "windows", "x86_64", false, false, false).unwrap() {
             UpdateCheckOutcome::UpdateAvailable(info) => {
                 assert_eq!(info.tag_name, "v0.2.0");
                 assert!(info.html_url.ends_with("/tag/v0.2.0"));
                 assert_eq!(info.body_preview, "Added installer and UI polish.");
+                assert_eq!(info.install_kind, Some(InstallKind::WindowsInstaller));
+                assert!(info.install_asset.is_some());
+                assert!(info.checksums_asset.is_some());
             }
             UpdateCheckOutcome::UpToDate { .. } => panic!("expected update available"),
+        }
+
+        // Untrusted portable asset must be dropped.
+        match parse_github_release_json_for(newer, "0.1.0", "windows", "x86_64", true, false, false).unwrap() {
+            UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert_eq!(info.install_kind, None);
+                assert_eq!(info.install_asset, None);
+            }
+            _ => panic!("expected update available"),
         }
 
         let untrusted = r#"{
@@ -253,7 +1032,7 @@ mod tests {
             "html_url": "https://evil.example/download.exe",
             "body": "notes"
         }"#;
-        match parse_github_release_json(untrusted, "0.1.0").unwrap() {
+        match parse_github_release_json_for(untrusted, "0.1.0", "windows", "x86_64", false, false, false).unwrap() {
             UpdateCheckOutcome::UpdateAvailable(info) => {
                 assert_eq!(info.html_url, RELEASES_PAGE_URL);
             }
@@ -262,7 +1041,7 @@ mod tests {
 
         let same = r#"{"tag_name": "v0.1.0", "body": ""}"#;
         assert_eq!(
-            parse_github_release_json(same, "0.1.0").unwrap(),
+            parse_github_release_json_for(same, "0.1.0", "windows", "x86_64", false, false, false).unwrap(),
             UpdateCheckOutcome::UpToDate {
                 current: "0.1.0".to_string()
             }

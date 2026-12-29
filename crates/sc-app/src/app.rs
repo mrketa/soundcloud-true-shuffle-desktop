@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,8 +43,9 @@ use crate::icons::{
 };
 use crate::theme::{self, FONT_BOLD, FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD};
 use crate::updater::{
-    APP_VERSION, RELEASES_PAGE_URL, ReleaseInfo, UPDATE_CHECK_INTERVAL_SECS, UpdateCheckOutcome,
-    check_latest_release,
+    APP_VERSION, ApplyOutcome, RELEASES_PAGE_URL, ReleaseInfo, StagedUpdate,
+    UPDATE_CHECK_INTERVAL_SECS, UPDATE_PROGRESS_UNKNOWN, UPDATE_PROGRESS_VERIFYING,
+    UpdateCheckOutcome, apply_staged_update, check_latest_release, download_and_verify_update,
 };
 use crate::waveform::{
     WAVEFORM_BARS, WaveformScrubber, default_waveform, parse_and_downsample_waveform,
@@ -57,6 +58,13 @@ const OVERSCAN_ROWS: usize = 6;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 620.0;
 const MAX_CUSTOM_PRESETS: usize = 20;
 const LIVE_SYNC_INTERVAL_SECS: u64 = 300;
+
+enum UpdateStage {
+    Idle,
+    Downloading,
+    ReadyToInstall(StagedUpdate),
+    Installing,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveNav {
@@ -347,6 +355,9 @@ pub enum Message {
     ToggleUpdateCheck,
     CheckUpdatesNow,
     UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
+    StartUpdateDownload,
+    UpdateDownloadFinished(Result<StagedUpdate, String>),
+    ApplyStagedUpdate,
     OpenExternalUrl(String),
     CopyDiagnosticReport,
     OpenLogsFolder,
@@ -654,6 +665,8 @@ pub struct App {
     update_info: Option<ReleaseInfo>,
     update_status: String,
     update_checking: bool,
+    update_stage: UpdateStage,
+    update_download_progress: Arc<AtomicU8>,
 
     // Easing Animations (on-demand 60 fps)
     dock_anim: EasedValue,
@@ -838,6 +851,8 @@ impl App {
             update_info: None,
             update_status: format!("Running v{APP_VERSION}"),
             update_checking: false,
+            update_stage: UpdateStage::Idle,
+            update_download_progress: Arc::new(AtomicU8::new(0)),
             dock_anim: EasedValue::new(0.0, 220),
             sidebar_anim: EasedValue::new(initial_sidebar, 180),
             right_panel_anim: EasedValue::new(1.0, 200),
@@ -910,12 +925,14 @@ impl App {
         let drm_active = self.active_backend == ActiveBackend::DrmWebView
             || self.drm_standby_track_id.is_some()
             || self.drm_fade_out_deadline.is_some();
+        let updating = matches!(self.update_stage, UpdateStage::Downloading);
         let has_active_timers = is_playing
             || self.toast.is_some()
             || self.sleep_deadline.is_some()
             || self.settings_dirty_at.is_some()
             || drm_active
             || self.dj_voice_client.is_running()
+            || updating
             || self.settings.live_sync_enabled;
         let tick_ms = if is_playing
             || self.toast.is_some()
@@ -923,6 +940,7 @@ impl App {
             || self.settings_dirty_at.is_some()
             || drm_active
             || self.dj_voice_client.is_running()
+            || updating
         {
             250
         } else if self.main_window.is_some() || self.mini_window.is_some() {
@@ -3081,19 +3099,131 @@ impl App {
                     Ok(UpdateCheckOutcome::UpToDate { current }) => {
                         self.settings.last_update_check_unix = now_unix();
                         self.persist_settings();
-                        self.update_info = None;
-                        self.update_status = format!("Up to date (v{current})");
+                        if matches!(self.update_stage, UpdateStage::Idle) {
+                            self.update_info = None;
+                            self.update_status = format!("Up to date (v{current})");
+                        }
                     }
                     Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
                         self.settings.last_update_check_unix = now_unix();
                         self.persist_settings();
-                        self.update_status = format!("Update available: {}", info.tag_name);
-                        self.status_line = format!("New release available: {}", info.tag_name);
-                        self.update_info = Some(info);
+                        crate::diagnostics::info(
+                            "updater",
+                            format!("update available: {}", info.tag_name),
+                        );
+                        if matches!(self.update_stage, UpdateStage::Idle) {
+                            self.update_status = format!("Update available: {}", info.tag_name);
+                            self.status_line = format!("New release available: {}", info.tag_name);
+                            self.update_info = Some(info);
+                        }
                     }
                     Err(err) => {
                         crate::diagnostics::warn("updater", format!("update check failed: {err}"));
-                        self.update_status = format!("Update check failed: {err}");
+                        if matches!(self.update_stage, UpdateStage::Idle) {
+                            self.update_status = format!("Update check failed: {err}");
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::StartUpdateDownload => {
+                if matches!(
+                    self.update_stage,
+                    UpdateStage::Downloading | UpdateStage::Installing
+                ) {
+                    return Task::none();
+                }
+                let Some(info) = self.update_info.clone() else {
+                    return Task::none();
+                };
+                if info.install_asset.is_none() || info.checksums_asset.is_none() {
+                    if let Err(err) = sc_platform::open_external_url(&info.html_url) {
+                        crate::diagnostics::warn(
+                            "updater",
+                            format!("fallback open_external_url failed: {err}"),
+                        );
+                        self.status_line = format!("Could not open URL: {err}");
+                    }
+                    return Task::none();
+                }
+                self.update_stage = UpdateStage::Downloading;
+                self.update_download_progress.store(0, Ordering::Relaxed);
+                self.update_status =
+                    format!("{} {}...", self.tr().btn_downloading_update, info.tag_name);
+                crate::diagnostics::record_breadcrumb(format!(
+                    "update download started ({})",
+                    info.tag_name
+                ));
+                crate::diagnostics::info(
+                    "updater",
+                    format!("starting download for {}", info.tag_name),
+                );
+                let http = self.http.clone();
+                let progress = Arc::clone(&self.update_download_progress);
+                Task::perform(
+                    download_and_verify_update(http, info, progress),
+                    Message::UpdateDownloadFinished,
+                )
+            }
+            Message::UpdateDownloadFinished(res) => {
+                match res {
+                    Ok(staged) => {
+                        let hash_prefix = &staged.sha256[..staged.sha256.len().min(12)];
+                        crate::diagnostics::info(
+                            "updater",
+                            format!("verified {} sha256={hash_prefix}", staged.tag_name),
+                        );
+                        self.update_status = format!(
+                            "{} ({})",
+                            self.tr().toast_update_ready,
+                            staged.tag_name
+                        );
+                        self.show_toast(self.tr().toast_update_ready.to_string());
+                        self.update_stage = UpdateStage::ReadyToInstall(staged);
+                    }
+                    Err(err) => {
+                        crate::diagnostics::error(
+                            "updater",
+                            format!("download/verify failed: {err}"),
+                        );
+                        self.update_stage = UpdateStage::Idle;
+                        self.update_status = format!("Update failed: {err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::ApplyStagedUpdate => {
+                let UpdateStage::ReadyToInstall(staged) =
+                    std::mem::replace(&mut self.update_stage, UpdateStage::Idle)
+                else {
+                    return Task::none();
+                };
+                crate::diagnostics::record_breadcrumb(format!(
+                    "applying staged update ({})",
+                    staged.tag_name
+                ));
+                crate::diagnostics::info(
+                    "updater",
+                    format!(
+                        "applying {} ({:?})",
+                        staged.tag_name, staged.install_kind
+                    ),
+                );
+                match apply_staged_update(&staged) {
+                    Ok(ApplyOutcome::ExitNow) => {
+                        self.update_stage = UpdateStage::Installing;
+                        crate::diagnostics::flush();
+                        return self.shutdown_and_exit();
+                    }
+                    Ok(ApplyOutcome::OpenedExternal(msg)) => {
+                        self.update_status = msg.clone();
+                        self.show_toast(msg);
+                        self.update_stage = UpdateStage::Idle;
+                    }
+                    Err(err) => {
+                        crate::diagnostics::error("updater", format!("apply failed: {err}"));
+                        self.update_status = format!("Install failed: {err}");
+                        self.update_stage = UpdateStage::ReadyToInstall(staged);
                     }
                 }
                 Task::none()
@@ -6458,17 +6588,53 @@ impl App {
             },
             tooltip::Position::Left,
         ));
-        if let Some(info) = &self.update_info {
-            update_actions = update_actions.push(
-                button(
-                    text(format!("{} {}", t.btn_download, info.tag_name))
+        match &self.update_stage {
+            UpdateStage::ReadyToInstall(_) => {
+                update_actions = update_actions.push(
+                    button(text(t.btn_restart_to_update).size(11).font(FONT_SEMIBOLD))
+                        .on_press(Message::ApplyStagedUpdate)
+                        .style(theme::btn_pill_accent)
+                        .padding([6, 12]),
+                );
+            }
+            UpdateStage::Downloading => {
+                update_actions = update_actions.push(
+                    text(self.format_update_download_label())
                         .size(11)
-                        .font(FONT_SEMIBOLD),
-                )
-                    .on_press(Message::OpenExternalUrl(info.html_url.clone()))
-                    .style(theme::btn_pill_accent)
-                    .padding([6, 12]),
-            );
+                        .font(FONT_MEDIUM)
+                        .color(accent),
+                );
+            }
+            UpdateStage::Installing => {
+                update_actions = update_actions.push(
+                    text("...").size(11).font(FONT_MEDIUM).color(p.text_muted),
+                );
+            }
+            UpdateStage::Idle => {
+                if let Some(info) = &self.update_info {
+                    let can_auto = info.install_asset.is_some() && info.checksums_asset.is_some();
+                    let label = if can_auto {
+                        t.btn_install_update
+                    } else {
+                        t.btn_download
+                    };
+                    let msg = if can_auto {
+                        Message::StartUpdateDownload
+                    } else {
+                        Message::OpenExternalUrl(info.html_url.clone())
+                    };
+                    update_actions = update_actions.push(
+                        button(
+                            text(format!("{label} {}", info.tag_name))
+                                .size(11)
+                                .font(FONT_SEMIBOLD),
+                        )
+                        .on_press(msg)
+                        .style(theme::btn_pill_accent)
+                        .padding([6, 12]),
+                    );
+                }
+            }
         }
 
         let about_sub = if sc_storage::is_portable_mode() {
@@ -6963,15 +7129,63 @@ impl App {
             );
         }
 
-        let update_footer: Element<'_, Message> = if let Some(info) = &self.update_info {
-            button(text(format!("Update {}", info.tag_name)).size(10).font(FONT_MEDIUM))
-                .on_press(Message::OpenExternalUrl(info.html_url.clone()))
-                .style(theme::btn_subtle)
-                .width(Length::Fill)
-                .padding([5, 10])
-                .into()
-        } else {
-            Space::new().height(0).into()
+        let update_footer: Element<'_, Message> = match &self.update_stage {
+            UpdateStage::ReadyToInstall(_) => button(
+                text(t.btn_restart_to_update)
+                    .size(10)
+                    .font(FONT_SEMIBOLD),
+            )
+            .on_press(Message::ApplyStagedUpdate)
+            .style(theme::btn_pill_accent)
+            .width(Length::Fill)
+            .padding([5, 10])
+            .into(),
+            UpdateStage::Downloading => container(
+                text(self.format_update_download_label())
+                    .size(10)
+                    .font(FONT_MEDIUM)
+                    .color(accent)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .into(),
+            UpdateStage::Installing => container(
+                text("...")
+                    .size(10)
+                    .font(FONT_MEDIUM)
+                    .color(p.text_muted),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .into(),
+            UpdateStage::Idle => {
+                if let Some(info) = &self.update_info {
+                    let can_auto = info.install_asset.is_some() && info.checksums_asset.is_some();
+                    let label = if can_auto {
+                        t.btn_install_update
+                    } else {
+                        t.btn_download
+                    };
+                    let msg = if can_auto {
+                        Message::StartUpdateDownload
+                    } else {
+                        Message::OpenExternalUrl(info.html_url.clone())
+                    };
+                    button(
+                        text(format!("{label} {}", info.tag_name))
+                            .size(10)
+                            .font(FONT_MEDIUM),
+                    )
+                    .on_press(msg)
+                    .style(theme::btn_subtle)
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .into()
+                } else {
+                    Space::new().height(0).into()
+                }
+            }
         };
 
         let status_lower = self.status_line.to_ascii_lowercase();
@@ -9806,6 +10020,15 @@ impl App {
                 })
                 .into(),
         )
+    }
+
+    fn format_update_download_label(&self) -> String {
+        let t = self.tr();
+        match self.update_download_progress.load(Ordering::Relaxed) {
+            UPDATE_PROGRESS_VERIFYING => t.btn_verifying_update.to_string(),
+            UPDATE_PROGRESS_UNKNOWN => format!("{}...", t.btn_downloading_update),
+            pct => format!("{} {}%", t.btn_downloading_update, pct.min(100)),
+        }
     }
 
     fn diagnostic_snapshot(&self) -> crate::diagnostics::AppDiagnosticSnapshot {
