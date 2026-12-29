@@ -69,7 +69,13 @@ jobs:
           $tmpDml = Join-Path $env:RUNNER_TEMP "sc-ci-directml"
           New-Item -ItemType Directory -Path $tmpDml -Force | Out-Null
           try {
-            $isccArgs = @("/DMyAppVersion=0.1.0")
+            $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              throw "Could not parse workspace version from Cargo.toml"
+            }
+            $isccArgs = @("/DMyAppVersion=$ver")
             $dml = "target/release/DirectML.dll"
             if (Test-Path -LiteralPath $dml) {
               $item = Get-Item -LiteralPath $dml -Force
@@ -86,7 +92,7 @@ jobs:
             $isccArgs += "packaging/installer.iss"
             & $iscc @isccArgs
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
-            $setup = "dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-win64-setup.exe"
+            $setup = "dist/SoundCloud-True-Shuffle-Desktop-v$ver-win64-setup.exe"
             if (-not (Test-Path -LiteralPath $setup) -or (Get-Item -LiteralPath $setup).Length -le 1MB) {
               throw "Setup EXE missing or too small: $setup"
             }
@@ -122,8 +128,10 @@ jobs:
       - name: Verify Linux .deb and .tar.gz packages
         run: |
           bash packaging/build-linux.sh --skip-build
-          test -s dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-linux-x86_64.deb
-          test -s dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-linux-x86_64.tar.gz
+          VER="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/{print $2; exit}' Cargo.toml)"
+          test -n "$VER"
+          test -s "dist/SoundCloud-True-Shuffle-Desktop-v${VER}-linux-x86_64.deb"
+          test -s "dist/SoundCloud-True-Shuffle-Desktop-v${VER}-linux-x86_64.tar.gz"
           rm -rf dist
 
   macos:
@@ -139,8 +147,10 @@ jobs:
       - name: Verify macOS .app and .dmg packages
         run: |
           bash packaging/build-macos.sh --skip-build
+          VER="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/{print $2; exit}' Cargo.toml)"
+          test -n "$VER"
           test -d "dist/SoundCloud True Shuffle Desktop.app"
-          dmg=$(ls dist/SoundCloud-True-Shuffle-Desktop-v0.1.0-macos-*.dmg | head -n 1)
+          dmg=$(ls "dist/SoundCloud-True-Shuffle-Desktop-v${VER}-macos-"*.dmg | head -n 1)
           test -s "$dmg"
           echo "macOS DMG verified: $dmg ($(wc -c < "$dmg" | tr -d ' ') bytes)"
           rm -rf dist

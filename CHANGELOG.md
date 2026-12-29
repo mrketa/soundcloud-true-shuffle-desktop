@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.0 (2026-12-29)
+
+Adds the sandboxed **Script API & Localhost Companion API**, a **1-click SHA-256 verified In-App Auto-Updater**, and **privacy-redacted diagnostics & crash reporting** across Windows, macOS, and Linux.
+
+### Highlights
+- **Sandboxed Script API & Localhost Companion API (`sc-scripts`):**
+  - Pure-Rust `boa_engine` JavaScript sandbox running on a lazy background thread (`0` threads / `0 MB` RAM when disabled) with `RuntimeLimits`, `BoundedJobExecutor` (blocks infinite Promise microtask loops), `IdleModuleLoader` (no filesystem module imports), sparse `JsArray` bounds checks, and `60 cmds/sec` per-script rate limiting.
+  - 11 granular permissions (`playback:read/control`, `queue:read/write`, `audio:write`, `library:read`, `dj:speak`, `theme:write`, `ui:actions`, `storage`, `net:fetch`) with deterministic SHA-256 `permissions_fingerprint` auto-reapproval when a script changes its declared permissions or `@connect` domains.
+  - Full control over playback, queue reordering, 5-band EQ, crossfade, auto-level, sleep timer, output device switching, local AI DJ voice announcements (`sc.dj.speak`), custom hex `PaletteOverride` themes (preserving active base theme slots), toasts, status badges, and declarative settings (`Toggle`, `Slider`, `Select`, `Text`, `Button`).
+  - Isolated per-script KV storage (500 keys / 1 MB max, atomic writes, Windows reserved device names blocked) and SSRF/DNS-rebinding-hardened `sc.net.fetch` (`https://` port 443, explicit `@connect` domains, resolved IPv4/IPv6 filter, pinned socket address, no redirects/cookies, shutdown cancellation, 20 req/min, 256 KB req / 1 MB resp caps).
+  - Opt-in Localhost Companion API (`127.0.0.1:38471` HTTP + WebSocket) with constant-time 256-bit Bearer authentication, strict `Host`/`Origin` validation, 32 max connections, 256 KB HTTP / 64 KB WS limits, and `?token=` WebSocket query support for OBS, Stream Deck, and bots.
+  - Studio Matte **Scripts & API** Settings section across all 10 languages with **Copy AI Spec** (`sc-api.d.ts` + vibecoding prompt), **Scripts Folder**, **Reload**, **3 starter scripts**, Track context-menu & Sidebar script actions, inline redacted logs, and masked Companion token controls.
+- **1-Click In-App Auto-Updater (`updater.rs`):**
+  - Downloads the matching platform/mode release package (`win64-setup.exe`, `win64-portable.zip`, `macos-*.dmg`, `linux-*.AppImage/.deb/.tar.gz`) with live progress percentage.
+  - Verifies `SHA256SUMS.txt` first (64 KB limit, fail-fast) and checks the streaming SHA-256 digest before accepting the file (256 MB cap, deleted immediately on mismatch).
+  - Safe handoff: silent Inno Setup upgrade + relaunch on Windows Installer, zip-slip-protected extraction preserving `data`/`portable.mode`/`portable.txt` on Windows Portable, atomic in-place swap on writable Linux `.AppImage`, and verified file reveal/open on macOS `.dmg` and Linux `.deb`/`.tar.gz`.
+- **Privacy-Redacted Error Logging, Crash Backtraces & 1-Click Bug Reports (`diagnostics.rs`):**
+  - Rolling `5 × 2 MB` logs under `<data_dir>/logs/sc-desktop-player.log`, forced-backtrace panic hook (`crash-*.log`), 400-line log ring buffer, 40 breadcrumbs, and automatic secret/PII redaction (JWTs, headers, cookies, signed URLs, `script_api_token`, and home usernames).
+  - Bounded `stderr` capture for `sc-login-helper`, DRM WebView sidecar, and `sc-dj-voice`, plus rate-limited audio underrun/stream-error telemetry.
+  - **Diagnostics & Logs** row in Settings (*Copy Report*, *Logs*, *Report Bug*), *Copy Report* action on `StreamError` banners, and `.github/ISSUE_TEMPLATE/bug_report.md`.
+
 ## v0.1.0 (2026-12-28)
 
 First public multi-platform release for **Windows (x64)**, **macOS (arm64 & x86_64)**, and **Linux (x86_64)**.
