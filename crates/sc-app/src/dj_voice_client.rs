@@ -1,7 +1,8 @@
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -65,13 +66,15 @@ enum VoiceEvent {
 #[derive(Default)]
 struct SharedVoiceState {
     status: Option<DjVoiceStatus>,
+    last_error: Option<String>,
     latest_audio: Option<DjVoiceAudioClip>,
     exited: bool,
 }
 
 pub struct DjVoiceClient {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    stdin_tx: Option<SyncSender<String>>,
+    stdin_handle: Option<JoinHandle<()>>,
     reader_handle: Option<JoinHandle<()>>,
     state: Arc<Mutex<SharedVoiceState>>,
     exited: Arc<AtomicBool>,
@@ -90,7 +93,8 @@ impl DjVoiceClient {
     pub fn new() -> Self {
         Self {
             child: None,
-            stdin: None,
+            stdin_tx: None,
+            stdin_handle: None,
             reader_handle: None,
             state: Arc::new(Mutex::new(SharedVoiceState::default())),
             exited: Arc::new(AtomicBool::new(true)),
@@ -169,21 +173,54 @@ impl DjVoiceClient {
                 .name("sc-dj-voice-stderr".to_string())
                 .spawn(move || {
                     let reader = std::io::BufReader::new(stderr);
-                    for line in reader.lines().take(200) {
+                    let mut logged = 0usize;
+                    for line in reader.lines() {
                         let Ok(line) = line else {
                             break;
                         };
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            let clipped: String = trimmed.chars().take(1024).collect();
-                            crate::diagnostics::warn("dj-voice-stderr", clipped);
+                        if logged < 200 {
+                            logged += 1;
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                let clipped: String = trimmed.chars().take(1024).collect();
+                                crate::diagnostics::warn("dj-voice-stderr", clipped);
+                            }
                         }
                     }
                 });
         }
 
+        let (stdin_tx, stdin_handle) = if let Some(mut stdin_pipe) = stdin {
+            let (tx, rx) = mpsc::sync_channel::<String>(4);
+            match std::thread::Builder::new()
+                .name("sc-dj-voice-stdin".to_string())
+                .spawn(move || {
+                    for line in rx {
+                        if writeln!(stdin_pipe, "{line}").is_err() || stdin_pipe.flush().is_err() {
+                            break;
+                        }
+                    }
+                }) {
+                Ok(h) => (Some(tx), Some(h)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.exited.store(true, Ordering::Release);
+                    self.child = None;
+                    self.stdin_tx = None;
+                    self.stdin_handle = None;
+                    self.reader_handle = None;
+                    self.active_model = None;
+                    return Err(format!("Failed to spawn AI DJ Voice stdin thread: {err}"));
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let shared = Arc::new(Mutex::new(SharedVoiceState {
             status: Some(DjVoiceStatus::Starting),
+            last_error: None,
             latest_audio: None,
             exited: false,
         }));
@@ -225,6 +262,9 @@ impl DjVoiceClient {
                                     _ => continue,
                                 };
                                 if let Ok(mut g) = shared_t.lock() {
+                                    if matches!(mapped, DjVoiceStatus::Ready { .. }) {
+                                        g.last_error = None;
+                                    }
                                     g.status = Some(mapped);
                                 }
                             }
@@ -258,6 +298,7 @@ impl DjVoiceClient {
                                 if id == 0
                                     && let Ok(mut g) = shared_t.lock()
                                 {
+                                    g.last_error = Some(message.clone());
                                     g.status = Some(DjVoiceStatus::Error(message));
                                 }
                             }
@@ -270,13 +311,17 @@ impl DjVoiceClient {
                 }) {
                 Ok(h) => Some(h),
                 Err(err) => {
-                    drop(stdin);
+                    drop(stdin_tx);
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
                     exited.store(true, Ordering::Release);
                     self.exited = exited;
                     self.child = None;
-                    self.stdin = None;
+                    self.stdin_tx = None;
+                    self.stdin_handle = None;
                     self.reader_handle = None;
                     self.active_model = None;
                     return Err(format!("Failed to spawn AI DJ Voice stdout thread: {err}"));
@@ -289,7 +334,8 @@ impl DjVoiceClient {
         self.state = shared;
         self.exited = exited;
         self.child = Some(child);
-        self.stdin = stdin;
+        self.stdin_tx = stdin_tx;
+        self.stdin_handle = stdin_handle;
         self.reader_handle = reader_handle;
         self.active_model = Some(model);
         Ok(())
@@ -306,16 +352,22 @@ impl DjVoiceClient {
         };
         let json = serde_json::to_string(&cmd).ok()?;
         let prev_wanted = self.latest_wanted_id.swap(id, Ordering::AcqRel);
-        let Some(stdin) = self.stdin.as_mut() else {
+        let Some(tx) = self.stdin_tx.as_ref() else {
             self.latest_wanted_id.store(prev_wanted, Ordering::Release);
             return None;
         };
-        if writeln!(stdin, "{json}").is_err() || stdin.flush().is_err() {
-            self.stdin = None;
-            self.latest_wanted_id.store(prev_wanted, Ordering::Release);
-            return None;
+        match tx.try_send(json) {
+            Ok(()) => Some(id),
+            Err(TrySendError::Full(_)) => {
+                self.latest_wanted_id.store(prev_wanted, Ordering::Release);
+                None
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.stdin_tx = None;
+                self.latest_wanted_id.store(prev_wanted, Ordering::Release);
+                None
+            }
         }
-        Some(id)
     }
 
     pub fn cancel_pending(&mut self) {
@@ -325,25 +377,47 @@ impl DjVoiceClient {
     }
 
     pub fn poll(&mut self) -> (Option<DjVoiceStatus>, Option<DjVoiceAudioClip>) {
-        if let Some(child) = self.child.as_mut()
-            && let Ok(Some(_)) = child.try_wait()
-        {
-            self.child = None;
-            self.stdin = None;
-            self.active_model = None;
-            self.wait_briefly_for_reader();
-            self.exited.store(true, Ordering::Release);
-            let status = if let Ok(mut g) = self.state.lock() {
-                g.exited = true;
-                g.latest_audio = None;
-                match g.status.take() {
-                    Some(DjVoiceStatus::Error(e)) => Some(DjVoiceStatus::Error(e)),
-                    _ => Some(DjVoiceStatus::Off),
-                }
+        let observed_exit = if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(exit_status)) => Some(Some(exit_status)),
+                Ok(None) if self.exited.load(Ordering::Acquire) => Some(None),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(exit_status_opt) = observed_exit {
+            let (pending_status, last_error) = if let Ok(mut g) = self.state.lock() {
+                (g.status.take(), g.last_error.clone())
             } else {
-                Some(DjVoiceStatus::Off)
+                (None, None)
             };
-            return (status, None);
+            self.wait_briefly_for_reader();
+            let (post_status, post_last_error) = if let Ok(mut g) = self.state.lock() {
+                (g.status.take(), g.last_error.clone())
+            } else {
+                (None, None)
+            };
+            let final_err = match (post_status, pending_status, post_last_error.or(last_error)) {
+                (Some(DjVoiceStatus::Error(e)), _, _) => Some(e),
+                (_, Some(DjVoiceStatus::Error(e)), _) => Some(e),
+                (_, _, Some(e)) => Some(e),
+                _ => None,
+            };
+            self.shutdown();
+            let status = if let Some(err) = final_err {
+                DjVoiceStatus::Error(err)
+            } else if let Some(exit_status) = exit_status_opt
+                && !exit_status.success()
+            {
+                DjVoiceStatus::Error(format!(
+                    "AI DJ Voice sidecar exited unexpectedly ({exit_status})"
+                ))
+            } else {
+                DjVoiceStatus::Off
+            };
+            return (Some(status), None);
         }
 
         let wanted = self.latest_wanted_id.load(Ordering::Acquire);
@@ -374,16 +448,16 @@ impl DjVoiceClient {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(mut stdin) = self.stdin.take() {
+        if let Some(tx) = self.stdin_tx.take() {
             if let Ok(json) = serde_json::to_string(&VoiceCmd::Quit) {
-                let _ = writeln!(stdin, "{json}");
-                let _ = stdin.flush();
+                let _ = tx.try_send(json);
             }
-            drop(stdin);
+            drop(tx);
         }
         let child = self.child.take();
         let reader = self.reader_handle.take();
-        if child.is_some() || reader.is_some() {
+        let stdin_handle = self.stdin_handle.take();
+        if child.is_some() || reader.is_some() || stdin_handle.is_some() {
             let _ = std::thread::Builder::new()
                 .name("sc-dj-voice-reaper".to_string())
                 .spawn(move || {
@@ -403,6 +477,9 @@ impl DjVoiceClient {
                             }
                         }
                     }
+                    if let Some(handle) = stdin_handle {
+                        let _ = handle.join();
+                    }
                     if let Some(handle) = reader {
                         let _ = handle.join();
                     }
@@ -415,6 +492,7 @@ impl DjVoiceClient {
         self.latest_wanted_id.store(cancel_id, Ordering::Release);
         if let Ok(mut g) = self.state.lock() {
             g.status = None;
+            g.last_error = None;
             g.latest_audio = None;
             g.exited = true;
         }
@@ -456,4 +534,141 @@ fn resolve_voice_helper_exe() -> Result<std::path::PathBuf, String> {
     Err(format!(
         "AI DJ Voice helper '{exe_name}' was not found next to the player binary."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_hung_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn hung child")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn hung child")
+        }
+    }
+
+    fn spawn_exit_child(code: i32) -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", &format!("exit {code}")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn exit child")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn exit child")
+        }
+    }
+
+    #[test]
+    fn request_synthesis_and_shutdown_are_non_blocking_on_hung_child() {
+        let mut child = spawn_hung_child();
+        let mut stdin_pipe = child.stdin.take().expect("stdin pipe");
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        let stdin_handle = std::thread::Builder::new()
+            .name("sc-dj-voice-stdin-test".to_string())
+            .spawn(move || {
+                for line in rx {
+                    if writeln!(stdin_pipe, "{line}").is_err() || stdin_pipe.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn stdin worker");
+
+        let mut client = DjVoiceClient::new();
+        client.child = Some(child);
+        client.stdin_tx = Some(tx);
+        client.stdin_handle = Some(stdin_handle);
+        client.exited.store(false, Ordering::Release);
+
+        let text = "x".repeat(2048);
+        let started = Instant::now();
+        let mut dropped = 0usize;
+        for _ in 0..500 {
+            if client.request_synthesis(&text, DjVoiceId::default()).is_none() {
+                dropped += 1;
+            }
+        }
+        client.shutdown();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "expected non-blocking synthesis+shutdown < 100ms, got {elapsed:?}"
+        );
+        assert!(
+            dropped > 0,
+            "expected bounded channel to drop overflowing requests on hung child"
+        );
+        assert!(!client.is_running());
+    }
+
+    #[test]
+    fn poll_preserves_error_when_child_exits() {
+        let mut child = spawn_exit_child(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+
+        let mut client = DjVoiceClient::new();
+        client.child = Some(child);
+        client.exited.store(false, Ordering::Release);
+        if let Ok(mut g) = client.state.lock() {
+            // Simulate Error already drained by an earlier poll, leaving only last_error.
+            g.status = None;
+            g.last_error = Some("model load failed".to_string());
+        }
+
+        let (status, clip) = client.poll();
+        assert!(clip.is_none());
+        assert_eq!(status, Some(DjVoiceStatus::Error("model load failed".to_string())));
+        assert!(!client.is_running());
+    }
+
+    #[test]
+    fn poll_observes_exited_flag_before_try_wait_reports_exit() {
+        let child = spawn_hung_child();
+        let mut client = DjVoiceClient::new();
+        client.child = Some(child);
+        client.exited.store(true, Ordering::Release);
+        if let Ok(mut g) = client.state.lock() {
+            g.status = None;
+            g.last_error = None;
+        }
+
+        let (status, clip) = client.poll();
+        assert!(clip.is_none());
+        assert_eq!(status, Some(DjVoiceStatus::Off));
+        assert!(!client.is_running());
+        assert!(client.child.is_none());
+    }
 }

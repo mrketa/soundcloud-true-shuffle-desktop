@@ -93,11 +93,15 @@ pub enum DrmCmd<'a> {
         playback_gen: u64,
         volume: f32,
         muted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_duration_ms: Option<u64>,
     },
     Cue {
         url: &'a str,
         #[serde(rename = "gen")]
         playback_gen: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_duration_ms: Option<u64>,
     },
     PlayFromCue {
         #[serde(rename = "gen")]
@@ -125,6 +129,8 @@ pub enum DrmCmd<'a> {
         muted: bool,
     },
     Stop,
+    #[allow(dead_code)] // Wired from app.rs in Task 4.
+    RefreshCookies,
     Quit,
 }
 
@@ -192,6 +198,7 @@ pub struct DrmDeck {
     user_data_dir: Option<PathBuf>,
     state: Arc<Mutex<SharedDrmState>>,
     last_gen: u64,
+    unexpected_exit: bool,
 }
 
 impl Default for DrmDeck {
@@ -209,6 +216,7 @@ impl DrmDeck {
             user_data_dir: None,
             state: Arc::new(Mutex::new(SharedDrmState::default())),
             last_gen: 0,
+            unexpected_exit: false,
         }
     }
 
@@ -221,8 +229,17 @@ impl DrmDeck {
             return false;
         };
         match child.try_wait() {
-            Ok(None) => true,
+            Ok(None) => {
+                if self.stdin.is_none() {
+                    self.shutdown();
+                    return false;
+                }
+                true
+            }
             _ => {
+                if self.last_gen > 0 {
+                    self.unexpected_exit = true;
+                }
                 self.child = None;
                 self.stdin = None;
                 self.wait_briefly_for_reader();
@@ -395,6 +412,7 @@ impl DrmDeck {
         self.stdin = stdin;
         self.reader_handle = reader_handle;
         self.user_data_dir = Some(temp_dir);
+        self.unexpected_exit = false;
         Ok(())
     }
 
@@ -405,14 +423,28 @@ impl DrmDeck {
         volume: f32,
         muted: bool,
     ) -> Result<(), String> {
+        self.load_track_with_duration(url, playback_gen, volume, muted, None)
+    }
+
+    pub fn load_track_with_duration(
+        &mut self,
+        url: &str,
+        playback_gen: u64,
+        volume: f32,
+        muted: bool,
+        expected_duration_ms: Option<u64>,
+    ) -> Result<(), String> {
         self.ensure_warm()?;
         self.last_gen = playback_gen;
+        self.unexpected_exit = false;
         if let Ok(mut guard) = self.state.lock() {
             guard.telemetry = DrmTelemetry {
                 playback_gen,
                 playing: false,
                 position_secs: 0.0,
-                duration_secs: 0.0,
+                duration_secs: expected_duration_ms
+                    .map(|ms| (ms as f64) / 1000.0)
+                    .unwrap_or(0.0),
                 buffering: true,
             };
             guard.active_cue_gen = 0;
@@ -427,12 +459,23 @@ impl DrmDeck {
             playback_gen,
             volume: volume.clamp(0.0, 1.0),
             muted,
+            expected_duration_ms,
         })
     }
 
     pub fn cue_track(&mut self, url: &str, playback_gen: u64) -> Result<(), String> {
+        self.cue_track_with_duration(url, playback_gen, None)
+    }
+
+    pub fn cue_track_with_duration(
+        &mut self,
+        url: &str,
+        playback_gen: u64,
+        expected_duration_ms: Option<u64>,
+    ) -> Result<(), String> {
         self.ensure_warm()?;
         self.last_gen = playback_gen;
+        self.unexpected_exit = false;
         if let Ok(mut guard) = self.state.lock() {
             guard.active_cue_gen = playback_gen;
             guard.cued = None;
@@ -440,7 +483,19 @@ impl DrmDeck {
             guard.fade_out_done_gen = None;
             guard.error = None;
         }
-        self.send_cmd(&DrmCmd::Cue { url, playback_gen })
+        self.send_cmd(&DrmCmd::Cue {
+            url,
+            playback_gen,
+            expected_duration_ms,
+        })
+    }
+
+    #[allow(dead_code)] // Wired from app.rs in Task 4.
+    pub fn refresh_cookies(&mut self) -> Result<(), String> {
+        if !self.is_running() {
+            return Ok(());
+        }
+        self.send_cmd(&DrmCmd::RefreshCookies)
     }
 
     pub fn play_from_cue(
@@ -519,6 +574,7 @@ impl DrmDeck {
 
     pub fn stop_idle(&mut self) {
         self.last_gen = 0;
+        self.unexpected_exit = false;
         if let Ok(mut guard) = self.state.lock() {
             guard.telemetry = DrmTelemetry::default();
             guard.active_cue_gen = 0;
@@ -534,8 +590,8 @@ impl DrmDeck {
     }
 
     pub fn shutdown(&mut self) {
-        let active_gen = self.last_gen;
         self.last_gen = 0;
+        self.unexpected_exit = false;
         if let Some(mut stdin) = self.stdin.take() {
             if let Ok(json) = serialize_drm_cmd(&DrmCmd::Quit) {
                 let _ = writeln!(stdin, "{json}");
@@ -543,6 +599,68 @@ impl DrmDeck {
             }
             drop(stdin);
         }
+        self.reap_resources_async();
+        // Swap state so a dying helper's reader EOF never taints a subsequent idle poll.
+        self.state = Arc::new(Mutex::new(SharedDrmState::default()));
+    }
+
+    pub fn poll(&mut self) -> DrmPollResult {
+        let was_running = self.child.is_some();
+        let still_running = self.is_running();
+
+        if was_running && !still_running {
+            self.wait_briefly_for_reader();
+        }
+
+        let (mut out, stdout_closed) = if let Ok(mut guard) = self.state.lock() {
+            let cued = guard.cued.take();
+            let ended_gen = guard.ended_gen.take();
+            let fade_out_done_gen = guard.fade_out_done_gen.take();
+            let error = guard.error.take();
+            let stdout_closed = guard.stdout_closed;
+            (
+                DrmPollResult {
+                    telemetry: guard.telemetry,
+                    cued,
+                    ended_gen,
+                    fade_out_done_gen,
+                    error,
+                },
+                stdout_closed,
+            )
+        } else {
+            (DrmPollResult::default(), false)
+        };
+
+        let detected_exit = self.unexpected_exit
+            || (stdout_closed && (self.child.is_some() || self.last_gen > 0))
+            || (self.last_gen > 0 && !still_running);
+
+        if detected_exit {
+            self.unexpected_exit = false;
+            if let Ok(mut guard) = self.state.lock() {
+                guard.telemetry.playing = false;
+                guard.telemetry.buffering = false;
+            }
+            out.telemetry.playing = false;
+            out.telemetry.buffering = false;
+            let err_gen = self.last_gen;
+            self.last_gen = 0;
+            if stdout_closed && (self.child.is_some() || self.stdin.is_some()) {
+                drop(self.stdin.take());
+                self.reap_resources_async();
+            }
+            if out.error.is_none() {
+                let msg = "DRM helper exited unexpectedly".to_string();
+                crate::diagnostics::error("drm", format!("gen={err_gen}: {msg}"));
+                out.error = Some((err_gen, msg));
+            }
+        }
+
+        out
+    }
+
+    fn reap_resources_async(&mut self) {
         let child = self.child.take();
         let reader = self.reader_handle.take();
         let dir = self.user_data_dir.take();
@@ -576,63 +694,18 @@ impl DrmDeck {
                     }
                 });
         }
-        if active_gen > 0
-            && let Ok(mut guard) = self.state.lock()
-        {
-            guard.telemetry = DrmTelemetry::default();
-            guard.active_cue_gen = 0;
-            guard.active_fade_out_gen = 0;
-            guard.cued = None;
-            guard.ended_gen = None;
-            guard.fade_out_done_gen = None;
-            guard.error = None;
-        }
-    }
-
-    pub fn poll(&mut self) -> DrmPollResult {
-        let was_running = self.child.is_some();
-        let still_running = self.is_running();
-
-        if was_running && !still_running {
-            self.wait_briefly_for_reader();
-        }
-
-        let mut out = if let Ok(mut guard) = self.state.lock() {
-            let cued = guard.cued.take();
-            let ended_gen = guard.ended_gen.take();
-            let fade_out_done_gen = guard.fade_out_done_gen.take();
-            let error = guard.error.take();
-            DrmPollResult {
-                telemetry: guard.telemetry,
-                cued,
-                ended_gen,
-                fade_out_done_gen,
-                error,
-            }
-        } else {
-            DrmPollResult::default()
-        };
-
-        if was_running && !still_running && self.last_gen > 0 && out.error.is_none() {
-            let playback_gen = self.last_gen;
-            self.last_gen = 0;
-            out.telemetry.playing = false;
-            out.telemetry.buffering = false;
-            let msg = "DRM helper exited unexpectedly".to_string();
-            crate::diagnostics::error("drm", format!("gen={playback_gen}: {msg}"));
-            out.error = Some((playback_gen, msg));
-        }
-
-        out
     }
 
     fn send_cmd(&mut self, cmd: &DrmCmd<'_>) -> Result<(), String> {
         let json = serialize_drm_cmd(cmd)?;
         let Some(stdin) = self.stdin.as_mut() else {
+            if self.child.is_some() {
+                self.shutdown();
+            }
             return Err("DRM helper stdin is not open".to_string());
         };
         if let Err(err) = writeln!(stdin, "{json}").and_then(|_| stdin.flush()) {
-            self.stdin = None;
+            self.shutdown();
             return Err(format!("failed to send DRM command: {err}"));
         }
         Ok(())
@@ -762,6 +835,7 @@ mod tests {
             playback_gen: 3,
             volume: 0.4,
             muted: false,
+            expected_duration_ms: None,
         })
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&load).unwrap();
@@ -769,15 +843,43 @@ mod tests {
         assert_eq!(v["gen"], 3);
         assert_eq!(v["muted"], false);
         assert_eq!(v["url"], "https://soundcloud.com/djtorke/weck-die-nachbarn-auf");
+        assert!(v.get("expected_duration_ms").is_none());
+
+        let load_dur = serialize_drm_cmd(&DrmCmd::Load {
+            url: "https://soundcloud.com/djtorke/weck-die-nachbarn-auf",
+            playback_gen: 3,
+            volume: 0.4,
+            muted: false,
+            expected_duration_ms: Some(185_000),
+        })
+        .unwrap();
+        let ld: serde_json::Value = serde_json::from_str(&load_dur).unwrap();
+        assert_eq!(ld["expected_duration_ms"], 185_000);
 
         let cue = serialize_drm_cmd(&DrmCmd::Cue {
             url: "https://w.soundcloud.com/player/?url=x",
             playback_gen: 4,
+            expected_duration_ms: None,
         })
         .unwrap();
         let cv: serde_json::Value = serde_json::from_str(&cue).unwrap();
         assert_eq!(cv["cmd"], "cue");
         assert_eq!(cv["gen"], 4);
+        assert!(cv.get("expected_duration_ms").is_none());
+
+        let cue_dur = serialize_drm_cmd(&DrmCmd::Cue {
+            url: "https://w.soundcloud.com/player/?url=x",
+            playback_gen: 4,
+            expected_duration_ms: Some(92_500),
+        })
+        .unwrap();
+        let cd: serde_json::Value = serde_json::from_str(&cue_dur).unwrap();
+        assert_eq!(cd["expected_duration_ms"], 92_500);
+
+        assert_eq!(
+            serialize_drm_cmd(&DrmCmd::RefreshCookies).unwrap(),
+            r#"{"cmd":"refresh_cookies"}"#
+        );
 
         let pfc = serialize_drm_cmd(&DrmCmd::PlayFromCue {
             playback_gen: 4,
@@ -812,5 +914,126 @@ mod tests {
             serialize_drm_cmd(&DrmCmd::Mute { muted: true }).unwrap(),
             r#"{"cmd":"mute","muted":true}"#
         );
+    }
+
+    fn spawn_fast_exit_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "exit 1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn fast-exit child")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", "exit 1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn fast-exit child")
+        }
+    }
+
+    fn spawn_sleeping_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleeping child")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleeping child")
+        }
+    }
+
+    #[test]
+    fn is_running_preserves_crash_for_poll_after_exit() {
+        let mut child = spawn_fast_exit_child();
+        let stdin = child.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+
+        let mut deck = DrmDeck::new();
+        deck.child = Some(child);
+        deck.stdin = stdin;
+        deck.last_gen = 7;
+        if let Ok(mut g) = deck.state.lock() {
+            g.telemetry.playback_gen = 7;
+            g.telemetry.playing = true;
+            g.telemetry.buffering = true;
+        }
+
+        assert!(!deck.is_running());
+        let res = deck.poll();
+        assert!(!res.telemetry.playing);
+        assert!(!res.telemetry.buffering);
+        assert!(matches!(res.error, Some((7, _))));
+        assert_eq!(deck.last_gen, 0);
+        // Subsequent polls must not repeat the error.
+        assert_eq!(deck.poll().error, None);
+    }
+
+    #[test]
+    fn poll_reports_crash_when_stdout_closed_with_active_gen() {
+        let mut deck = DrmDeck::new();
+        deck.last_gen = 7;
+        if let Ok(mut g) = deck.state.lock() {
+            g.telemetry.playback_gen = 7;
+            g.telemetry.playing = true;
+            g.stdout_closed = true;
+        }
+
+        assert!(!deck.is_running());
+        let res = deck.poll();
+        assert!(!res.telemetry.playing);
+        assert!(matches!(res.error, Some((7, _))));
+        assert_eq!(deck.last_gen, 0);
+        assert_eq!(deck.poll().error, None);
+    }
+
+    #[test]
+    fn wedged_child_without_stdin_is_reaped_on_is_running() {
+        let child = spawn_sleeping_child();
+        let mut deck = DrmDeck::new();
+        deck.child = Some(child);
+        deck.stdin = None;
+        deck.last_gen = 0;
+
+        assert!(!deck.is_running());
+        assert!(!deck.has_child());
+    }
+
+    #[test]
+    fn send_cmd_error_shuts_down_broken_child() {
+        let mut child = spawn_sleeping_child();
+        let stdin = child.stdin.take();
+        let mut deck = DrmDeck::new();
+        deck.child = Some(child);
+        deck.stdin = stdin;
+        deck.last_gen = 3;
+        // Drop stdin without using shutdown to simulate a broken stdin handle.
+        deck.stdin = None;
+        let err = deck.send_cmd(&DrmCmd::Play).unwrap_err();
+        assert!(err.contains("stdin is not open"));
+        assert!(!deck.has_child());
     }
 }

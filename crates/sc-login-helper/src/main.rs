@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -376,22 +376,23 @@ fn validate_drm_url(raw: &str) -> Result<Url> {
 }
 
 fn is_essential_cookie_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         "oauth_token"
-            | "oauth_refresh_token"
             | "datadome"
-            | "sc_anonymous_id"
-            | "sc_tracking_anonymous_id"
-            | "sc_session"
-            | "sc_session_id"
+            | "oauth_refresh_token"
             | "sc_refresh_token"
             | "refresh_token"
+            | "sc_session"
+            | "sc_session_id"
             | "session"
-            | "__Host-session"
+            | "__host-session"
             | "csrf_token"
-            | "XSRF-TOKEN"
-    ) || name.to_ascii_lowercase().starts_with("sc_auth")
+            | "xsrf-token"
+            | "sc_anonymous_id"
+            | "sc_tracking_anonymous_id"
+    ) || lower.starts_with("sc_auth")
 }
 
 fn build_compact_refresh_cookies(all_cookies: &BTreeMap<String, String>) -> (String, Vec<String>) {
@@ -765,6 +766,7 @@ fn default_user_data_dir() -> PathBuf {
 }
 
 const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
+  if (window !== window.top) return;
   if (window.__scDrmBridgeInstalled) return;
   window.__scDrmBridgeInstalled = true;
 
@@ -777,16 +779,18 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   } catch (_) {}
 
   let currentGen = 0;
-  let desiredVolume = 0.75;
-  let desiredMuted = false;
-  let activeVolumeMultiplier = 1.0;
+  let configuredGen = 0;
+  let desiredVolume = 0.0;
+  let desiredMuted = true;
+  let activeVolumeMultiplier = 0.0;
   let cueMode = false;
   let cueReady = false;
   let pendingFadeIn = null;
-  let suppressAutoplay = false;
+  let suppressAutoplay = true;
   let manualPause = false;
   let lastObservedPos = 0;
   let lastObservedDur = 0;
+  let expectedDurationSecs = 0;
   let applyingVolume = false;
   let activeAudio = null;
   let watchdogTimer = null;
@@ -795,7 +799,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   let lastClickAt = 0;
   let lastEndedGen = 0;
   let trimmedForGen = 0;
-  let pageReadySent = false;
+  let lastPageReadyHref = "";
   const audioElements = new Set();
   const hookedElements = new WeakSet();
 
@@ -923,6 +927,13 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     postIpc({ type: "ended", gen: currentGen });
   }
 
+  function getEffectiveDuration(el) {
+    if (el && Number.isFinite(el.duration) && el.duration > 0) return el.duration;
+    if (lastObservedDur > 0) return lastObservedDur;
+    if (expectedDurationSecs > 0) return expectedDurationSecs;
+    return 0;
+  }
+
   function updateProgressSnapshot(el) {
     if (!el || el !== activeAudio) return;
     if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -936,9 +947,14 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   function checkWidgetEndOfTrack(el) {
     if (!el || el !== activeAudio) return;
     if (!el.paused || manualPause || suppressAutoplay || currentGen <= 0) return;
-    if (lastObservedDur <= 3.0) return;
+    const effectiveDur = getEffectiveDuration(el);
+    if (effectiveDur <= 3.0) return;
     const cur = Number.isFinite(el.currentTime) ? el.currentTime : 0;
-    if (lastObservedPos >= lastObservedDur - 0.85 && (cur >= lastObservedDur - 0.85 || cur <= 0.5)) {
+    const nearEndTol = Math.max(2.0, 0.03 * effectiveDur);
+    const nearEnd = effectiveDur - lastObservedPos <= nearEndTol;
+    const resetToStart = lastObservedPos >= 2.0 && cur <= 0.5 && (nearEnd || lastObservedPos >= 0.85 * effectiveDur);
+    const pausedNearEnd = nearEnd && cur >= effectiveDur - nearEndTol;
+    if (resetToStart || pausedNearEnd) {
       emitEndedIfNeeded("widget_pause_reset");
     }
   }
@@ -977,7 +993,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     try { el.pause(); } catch (_) {}
     try { el.currentTime = 0; } catch (_) {}
     lastObservedPos = 0;
-    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : lastObservedDur;
+    const dur = getEffectiveDuration(el);
     if (dur > 0) lastObservedDur = dur;
     postIpc({ type: "cued", gen: currentGen, duration_secs: dur || 0 });
     return true;
@@ -988,12 +1004,13 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     const el = activeAudio;
     let playing = false;
     let pos = 0;
-    let dur = 0;
+    let dur = expectedDurationSecs > 0 ? expectedDurationSecs : 0;
     let buffering = Boolean(forceBuffering);
     if (el) {
       playing = !el.paused && !el.ended;
       pos = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
-      dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+      const effDur = getEffectiveDuration(el);
+      dur = effDur > 0 ? effDur : dur;
       if (forceBuffering === undefined) {
         buffering = !el.paused && el.readyState < 3 && !el.ended;
       }
@@ -1079,7 +1096,9 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       }
       applyAudioSettings(el);
       updateProgressSnapshot(el);
-      clearWatchdog();
+      if (Number.isFinite(el.currentTime) && el.currentTime > 0.04) {
+        clearWatchdog();
+      }
       emitState(false);
     });
     el.addEventListener("play", () => {
@@ -1140,6 +1159,15 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
         emitEndedIfNeeded("native_ended");
       }
     });
+    function handleSourceSwap() {
+      if (el !== activeAudio || currentGen <= 0 || cueMode) return;
+      if (lastObservedPos > 1.0 && !manualPause) {
+        emitEndedIfNeeded("source_swapped_at_eof");
+        suppressAutoplay = true;
+      }
+    }
+    el.addEventListener("emptied", handleSourceSwap);
+    el.addEventListener("loadstart", handleSourceSwap);
     el.addEventListener("error", () => {
       if (el === activeAudio && currentGen > 0 && !suppressAutoplay) {
         postIpc({ type: "error", gen: currentGen, message: "Audio element reported playback error" });
@@ -1293,10 +1321,39 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     window.Audio.prototype = OrigAudio.prototype;
   }
 
+  function attemptPlay(el, gen) {
+    const res = origPlay ? origPlay.call(el) : el.play();
+    if (res && typeof res.catch === "function") {
+      res.catch((err) => {
+        if (currentGen !== gen || suppressAutoplay || manualPause) return;
+        const errMsg = err && err.message ? String(err.message) : String(err || "play rejected");
+        postIpc({ type: "debug", msg: "play_rejected: " + errMsg });
+        const playBtn = findTrackPlayButton();
+        if (playBtn && Date.now() - lastClickAt >= 1000) {
+          lastClickAt = Date.now();
+          try { playBtn.click(); } catch (_) {}
+        } else if (!watchdogTimer) {
+          postIpc({ type: "error", gen: gen, message: "DRM playback failed to start: " + errMsg });
+        }
+      });
+    }
+  }
+
   window.__scDrmBridge = {
-    configure(gen, volume, muted, autoPlay, isCue) {
+    configure(gen, volume, muted, autoPlay, isCue, expectedDurationMs) {
+      const nextGen = Number(gen) || 0;
+      const expMs = Number(expectedDurationMs);
+      const nextExpSecs = Number.isFinite(expMs) && expMs > 0 ? expMs / 1000 : 0;
+      if (nextGen > 0 && nextGen === configuredGen && nextGen === currentGen) {
+        desiredVolume = Math.max(0, Math.min(1, Number(volume)));
+        desiredMuted = Boolean(muted);
+        if (nextExpSecs > 0) expectedDurationSecs = nextExpSecs;
+        for (const a of audioElements) applyAudioSettings(a);
+        return;
+      }
       clearRamp();
-      currentGen = Number(gen) || 0;
+      currentGen = nextGen;
+      configuredGen = nextGen;
       desiredVolume = Math.max(0, Math.min(1, Number(volume)));
       desiredMuted = Boolean(muted);
       cueMode = Boolean(isCue);
@@ -1307,6 +1364,8 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       manualPause = false;
       lastObservedPos = 0;
       lastObservedDur = 0;
+      expectedDurationSecs = nextExpSecs;
+      lastEndedGen = 0;
       lastClickAt = 0;
       trimmedForGen = 0;
       const el = pickBestAudio();
@@ -1317,14 +1376,20 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
         startAutoPlayWatchdog(currentGen);
       }
     },
-    playFromCue(gen, volume, muted, fadeInSecs, curveObj) {
+    playFromCue(gen, volume, muted, fadeInSecs, curveObj, expectedDurationMs) {
       if (Number(gen) && currentGen !== Number(gen)) {
         currentGen = Number(gen);
+        configuredGen = currentGen;
+      }
+      const expMs = Number(expectedDurationMs);
+      if (Number.isFinite(expMs) && expMs > 0) {
+        expectedDurationSecs = expMs / 1000;
       }
       clearRamp();
       cueMode = false;
       suppressAutoplay = false;
       manualPause = false;
+      lastEndedGen = 0;
       desiredVolume = Math.max(0, Math.min(1, Number(volume)));
       desiredMuted = Boolean(muted);
       trimmedForGen = 0;
@@ -1336,18 +1401,17 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
           lastObservedPos = 0;
         }
         cueReady = false;
-        clearWatchdog();
+        ensureStateTimer();
+        startAutoPlayWatchdog(currentGen);
         if (useFade) {
           activeVolumeMultiplier = 0.0;
           applyAudioSettings(el);
-          const res = origPlay ? origPlay.call(el) : el.play();
-          if (res && typeof res.catch === "function") res.catch(() => {});
+          attemptPlay(el, currentGen);
           startFadeInRamp(currentGen, fadeInSecs, curveObj);
         } else {
           activeVolumeMultiplier = 1.0;
           applyAudioSettings(el);
-          const res = origPlay ? origPlay.call(el) : el.play();
-          if (res && typeof res.catch === "function") res.catch(() => {});
+          attemptPlay(el, currentGen);
         }
         emitState(false);
       } else {
@@ -1374,11 +1438,18 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       activeVolumeMultiplier = 1.0;
       const el = pickBestAudio();
       if (el) {
+        if (el.ended || !Number.isFinite(el.currentTime) || el.currentTime < 1.0) {
+          lastEndedGen = 0;
+        }
         applyAudioSettings(el);
-        const res = origPlay ? origPlay.call(el) : el.play();
-        if (res && typeof res.catch === "function") res.catch(() => {});
+        ensureStateTimer();
+        if (currentGen > 0) startAutoPlayWatchdog(currentGen);
+        attemptPlay(el, currentGen);
         emitState();
       } else {
+        lastEndedGen = 0;
+        ensureStateTimer();
+        if (currentGen > 0) startAutoPlayWatchdog(currentGen);
         const playBtn = findTrackPlayButton();
         if (playBtn) {
           try { playBtn.click(); } catch (_) {}
@@ -1398,6 +1469,10 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       const el = pickBestAudio();
       if (el && Number.isFinite(secs)) {
         const target = Math.max(0, secs);
+        const effectiveDur = getEffectiveDuration(el);
+        if (effectiveDur <= 0 || target < effectiveDur - 1.0) {
+          lastEndedGen = 0;
+        }
         lastObservedPos = target;
         try {
           el.currentTime = target;
@@ -1424,6 +1499,10 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       cueReady = false;
       pendingFadeIn = null;
       currentGen = 0;
+      configuredGen = 0;
+      lastEndedGen = 0;
+      expectedDurationSecs = 0;
+      activeVolumeMultiplier = 0.0;
       clearWatchdog();
       clearRamp();
       clearStateTimer();
@@ -1435,12 +1514,15 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   };
 
   function notifyPageReady() {
-    if (pageReadySent) return;
-    pageReadySent = true;
-    if (!location.href || location.href === "about:blank") {
+    const href = location.href || "";
+    if (!href || href === "about:blank") {
+      if (lastPageReadyHref === "about:blank") return;
+      lastPageReadyHref = "about:blank";
       postIpc({ type: "blank_ready" });
     } else {
-      postIpc({ type: "page_ready", href: location.href });
+      if (lastPageReadyHref === href) return;
+      lastPageReadyHref = href;
+      postIpc({ type: "page_ready", href: href });
     }
   }
 
@@ -1477,8 +1559,11 @@ const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
     "*style.sndcdn.com*",
     "*api-v2.soundcloud.com/tracks/*/comments*",
     "*api-v2.soundcloud.com/tracks/*/related*",
+    "*api-v2.soundcloud.com/tracks/*/recommendations*",
     "*api-v2.soundcloud.com/tracks/*/reposters*",
     "*api-v2.soundcloud.com/tracks/*/likers*",
+    "*api-widget.soundcloud.com/*/related*",
+    "*api-widget.soundcloud.com/*/recommendations*",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -1490,11 +1575,15 @@ enum DrmCmd {
         playback_gen: u64,
         volume: f32,
         muted: bool,
+        #[serde(default)]
+        expected_duration_ms: Option<u64>,
     },
     Cue {
         url: String,
         #[serde(rename = "gen")]
         playback_gen: u64,
+        #[serde(default)]
+        expected_duration_ms: Option<u64>,
     },
     PlayFromCue {
         #[serde(rename = "gen")]
@@ -1522,15 +1611,85 @@ enum DrmCmd {
         muted: bool,
     },
     Stop,
+    RefreshCookies,
     Quit,
 }
 
 #[derive(Debug)]
 enum DrmUserEvent {
     Cmd(DrmCmd),
-    PageReady,
+    PageReady(String),
     BlankReady,
+    IdleSuspend(u64),
     TrimRam,
+}
+
+fn normalize_soundcloud_host(host: &str) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "www.soundcloud.com" {
+        "soundcloud.com".to_string()
+    } else {
+        lower
+    }
+}
+
+fn normalize_widget_target_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(u) = Url::parse(trimmed) {
+        let scheme = u.scheme().to_ascii_lowercase();
+        let host = u.host_str().map(normalize_soundcloud_host).unwrap_or_default();
+        let path = u.path().trim_end_matches('/');
+        let norm_path = if path.is_empty() { "/" } else { path };
+        return format!("{scheme}://{host}{norm_path}");
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn page_ready_matches_active_url(ready_href: &str, active_url: &str) -> bool {
+    if ready_href.trim().is_empty() || active_url.trim().is_empty() {
+        return false;
+    }
+    let Ok(ready) = Url::parse(ready_href.trim()) else {
+        return false;
+    };
+    let Ok(active) = Url::parse(active_url.trim()) else {
+        return false;
+    };
+    if ready.scheme() != "https" || active.scheme() != "https" {
+        return false;
+    }
+    let Some(ready_host) = ready.host_str().map(normalize_soundcloud_host) else {
+        return false;
+    };
+    let Some(active_host) = active.host_str().map(normalize_soundcloud_host) else {
+        return false;
+    };
+    if ready_host != active_host {
+        return false;
+    }
+    let ready_path = {
+        let p = ready.path().trim_end_matches('/');
+        if p.is_empty() { "/" } else { p }
+    };
+    let active_path = {
+        let p = active.path().trim_end_matches('/');
+        if p.is_empty() { "/" } else { p }
+    };
+    if ready_path != active_path {
+        return false;
+    }
+    if ready_host == "w.soundcloud.com" && ready_path == "/player" {
+        let ready_target = ready
+            .query_pairs()
+            .find(|(k, _)| k == "url")
+            .map(|(_, v)| normalize_widget_target_url(&v));
+        let active_target = active
+            .query_pairs()
+            .find(|(k, _)| k == "url")
+            .map(|(_, v)| normalize_widget_target_url(&v));
+        return ready_target.is_some() && ready_target == active_target;
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -1597,29 +1756,43 @@ fn trim_own_process_tree_working_set() {
 fn trim_own_process_tree_working_set() {}
 
 #[cfg(windows)]
-fn suspend_drm_webview(wv: &WebView) {
+fn suspend_drm_webview(wv: &WebView, suspend_wanted: &Arc<AtomicBool>) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
     use wry::{MemoryUsageLevel, WebViewExtWindows};
 
+    if !suspend_wanted.load(Ordering::Acquire) {
+        return;
+    }
     let _ = wv.set_memory_usage_level(MemoryUsageLevel::Low);
     if let Ok(wv3) = wv.webview().cast::<ICoreWebView2_3>() {
+        let wv3_cb = wv3.clone();
+        let wanted_cb = Arc::clone(suspend_wanted);
         unsafe {
-            let _ = wv3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+            let _ = wv3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(
+                move |hr, is_successful| {
+                    if hr.is_ok() && is_successful && !wanted_cb.load(Ordering::Acquire) {
+                        let _ = wv3_cb.Resume();
+                    }
+                    Ok(())
+                },
+            )));
         }
     }
 }
 
 #[cfg(not(windows))]
-fn suspend_drm_webview(_wv: &WebView) {}
+fn suspend_drm_webview(_wv: &WebView, _suspend_wanted: &Arc<AtomicBool>) {}
 
 #[cfg(windows)]
-fn resume_drm_webview(wv: &WebView) {
+fn resume_drm_webview(wv: &WebView, suspend_wanted: &AtomicBool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use windows_core::Interface;
-    use wry::WebViewExtWindows;
+    use wry::{MemoryUsageLevel, WebViewExtWindows};
 
+    suspend_wanted.store(false, Ordering::Release);
+    let _ = wv.set_memory_usage_level(MemoryUsageLevel::Normal);
     if let Ok(wv3) = wv.webview().cast::<ICoreWebView2_3>() {
         unsafe {
             let _ = wv3.Resume();
@@ -1628,7 +1801,9 @@ fn resume_drm_webview(wv: &WebView) {
 }
 
 #[cfg(not(windows))]
-fn resume_drm_webview(_wv: &WebView) {}
+fn resume_drm_webview(_wv: &WebView, suspend_wanted: &AtomicBool) {
+    suspend_wanted.store(false, Ordering::Release);
+}
 
 fn emit_drm_stdout(value: &serde_json::Value) {
     use std::io::Write;
@@ -1710,6 +1885,9 @@ fn run_drm_player(args: Args) -> Result<()> {
     let event_loop = EventLoopBuilder::<DrmUserEvent>::with_user_event().build();
     let proxy_ipc = event_loop.create_proxy();
     let proxy_stdin = event_loop.create_proxy();
+    let proxy_suspend = event_loop.create_proxy();
+    let cued_gen = Arc::new(AtomicU64::new(0));
+    let cued_gen_ipc = Arc::clone(&cued_gen);
 
     #[cfg(windows)]
     let window = {
@@ -1743,9 +1921,14 @@ fn run_drm_player(args: Args) -> Result<()> {
             };
             match val.get("type").and_then(|v| v.as_str()) {
                 Some("page_ready") => {
+                    let href = val
+                        .get("href")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     #[cfg(debug_assertions)]
-                    eprintln!("[drm-debug] page_ready href={}", val.get("href").and_then(|v| v.as_str()).unwrap_or(""));
-                    let _ = proxy_ipc.send_event(DrmUserEvent::PageReady);
+                    eprintln!("[drm-debug] page_ready href={href}");
+                    let _ = proxy_ipc.send_event(DrmUserEvent::PageReady(href));
                 }
                 Some("blank_ready") => {
                     let _ = proxy_ipc.send_event(DrmUserEvent::BlankReady);
@@ -1754,6 +1937,9 @@ fn run_drm_player(args: Args) -> Result<()> {
                     let _ = proxy_ipc.send_event(DrmUserEvent::TrimRam);
                 }
                 Some("cued") => {
+                    if let Some(gen_val) = val.get("gen").and_then(|v| v.as_u64()) {
+                        cued_gen_ipc.store(gen_val, Ordering::Release);
+                    }
                     emit_drm_stdout(&val);
                     let _ = proxy_ipc.send_event(DrmUserEvent::TrimRam);
                 }
@@ -1841,10 +2027,12 @@ fn run_drm_player(args: Args) -> Result<()> {
     let mut webview_opt = Some(webview);
     let mut active_gen: u64 = 0;
     let mut active_url = String::new();
-    let mut desired_volume: f32 = 0.75;
-    let mut desired_muted = false;
+    let mut active_expected_duration_ms: Option<u64> = None;
+    let mut desired_volume: f32 = 0.0;
+    let mut desired_muted = true;
     let mut active_is_cue = false;
-    let mut page_ready_sent = false;
+    let suspend_wanted = Arc::new(AtomicBool::new(false));
+    let idle_suspend_seq = Arc::new(AtomicU64::new(0));
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1854,21 +2042,26 @@ fn run_drm_player(args: Args) -> Result<()> {
                 trim_own_process_tree_working_set();
             }
             Event::UserEvent(DrmUserEvent::BlankReady) => {
+                // Do not eagerly TrySuspend on cold-boot or Stop before idle debounce completes.
+            }
+            Event::UserEvent(DrmUserEvent::IdleSuspend(seq)) => {
                 if active_gen == 0
+                    && suspend_wanted.load(Ordering::Acquire)
+                    && idle_suspend_seq.load(Ordering::Acquire) == seq
                     && let Some(wv) = webview_opt.as_ref()
                 {
-                    suspend_drm_webview(wv);
+                    suspend_drm_webview(wv, &suspend_wanted);
                     trim_own_process_tree_working_set();
                 }
             }
-            Event::UserEvent(DrmUserEvent::PageReady) => {
+            Event::UserEvent(DrmUserEvent::PageReady(href)) => {
                 if active_gen > 0
-                    && !page_ready_sent
+                    && page_ready_matches_active_url(&href, &active_url)
                     && let Some(wv) = webview_opt.as_ref()
                 {
-                    page_ready_sent = true;
+                    let exp_ms = active_expected_duration_ms.unwrap_or(0);
                     let js = format!(
-                        "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, {desired_volume:.4}, {desired_muted}, true, {active_is_cue});"
+                        "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, {desired_volume:.4}, {desired_muted}, true, {active_is_cue}, {exp_ms});"
                     );
                     let _ = wv.evaluate_script(&js);
                 }
@@ -1884,6 +2077,7 @@ fn run_drm_player(args: Args) -> Result<()> {
                         playback_gen,
                         volume,
                         muted,
+                        expected_duration_ms,
                     } => {
                         let validated = match validate_drm_url(&url) {
                             Ok(u) => u,
@@ -1896,26 +2090,28 @@ fn run_drm_player(args: Args) -> Result<()> {
                                 return;
                             }
                         };
-                        resume_drm_webview(wv);
+                        idle_suspend_seq.fetch_add(1, Ordering::AcqRel);
+                        resume_drm_webview(wv, &suspend_wanted);
+                        cued_gen.store(0, Ordering::Release);
                         active_gen = playback_gen;
                         active_is_cue = false;
+                        active_expected_duration_ms = expected_duration_ms;
                         desired_volume = volume.clamp(0.0, 1.0);
                         desired_muted = muted;
                         let target = validated.as_str().to_string();
-                        if active_url == target {
-                            let js = format!(
-                                "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, {desired_volume:.4}, {desired_muted}, true, false);"
-                            );
-                            let _ = wv.evaluate_script(&js);
-                        } else {
-                            active_url = target.clone();
-                            page_ready_sent = false;
-                            #[cfg(debug_assertions)]
-                            eprintln!("[drm-debug] load_url={target}");
-                            let _ = wv.load_url(&target);
-                        }
+                        active_url = target.clone();
+                        let _ = wv.evaluate_script(
+                            "window.__scDrmBridge && window.__scDrmBridge.stop();",
+                        );
+                        #[cfg(debug_assertions)]
+                        eprintln!("[drm-debug] load_url={target}");
+                        let _ = wv.load_url(&target);
                     }
-                    DrmCmd::Cue { url, playback_gen } => {
+                    DrmCmd::Cue {
+                        url,
+                        playback_gen,
+                        expected_duration_ms,
+                    } => {
                         let validated = match validate_drm_url(&url) {
                             Ok(u) => u,
                             Err(err) => {
@@ -1927,18 +2123,29 @@ fn run_drm_player(args: Args) -> Result<()> {
                                 return;
                             }
                         };
-                        resume_drm_webview(wv);
+                        idle_suspend_seq.fetch_add(1, Ordering::AcqRel);
+                        resume_drm_webview(wv, &suspend_wanted);
+                        let target = validated.as_str().to_string();
+                        let already_cued = active_is_cue
+                            && active_url == target
+                            && active_gen > 0
+                            && cued_gen.load(Ordering::Acquire) == active_gen;
                         active_gen = playback_gen;
                         active_is_cue = true;
-                        let target = validated.as_str().to_string();
-                        if active_url == target {
+                        active_expected_duration_ms = expected_duration_ms;
+                        if already_cued {
+                            cued_gen.store(playback_gen, Ordering::Release);
+                            let exp_ms = active_expected_duration_ms.unwrap_or(0);
                             let js = format!(
-                                "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, 0.0, true, true, true);"
+                                "window.__scDrmBridge && window.__scDrmBridge.configure({active_gen}, 0.0, true, true, true, {exp_ms});"
                             );
                             let _ = wv.evaluate_script(&js);
                         } else {
+                            cued_gen.store(0, Ordering::Release);
                             active_url = target.clone();
-                            page_ready_sent = false;
+                            let _ = wv.evaluate_script(
+                                "window.__scDrmBridge && window.__scDrmBridge.stop();",
+                            );
                             let _ = wv.load_url(&target);
                         }
                     }
@@ -1949,7 +2156,9 @@ fn run_drm_player(args: Args) -> Result<()> {
                         fade_in_secs,
                         curve,
                     } => {
-                        resume_drm_webview(wv);
+                        idle_suspend_seq.fetch_add(1, Ordering::AcqRel);
+                        resume_drm_webview(wv, &suspend_wanted);
+                        cued_gen.store(0, Ordering::Release);
                         active_gen = playback_gen;
                         active_is_cue = false;
                         desired_volume = volume.clamp(0.0, 1.0);
@@ -1957,8 +2166,9 @@ fn run_drm_player(args: Args) -> Result<()> {
                         let curve_json = serde_json::to_string(&curve)
                             .unwrap_or_else(|_| r#"{"kind":"smooth"}"#.to_string());
                         let fade = fade_in_secs.max(0.0);
+                        let exp_ms = active_expected_duration_ms.unwrap_or(0);
                         let js = format!(
-                            "window.__scDrmBridge && window.__scDrmBridge.playFromCue({playback_gen}, {desired_volume:.4}, {desired_muted}, {fade:.4}, {curve_json});"
+                            "window.__scDrmBridge && window.__scDrmBridge.playFromCue({playback_gen}, {desired_volume:.4}, {desired_muted}, {fade:.4}, {curve_json}, {exp_ms});"
                         );
                         let _ = wv.evaluate_script(&js);
                     }
@@ -2009,14 +2219,33 @@ fn run_drm_player(args: Args) -> Result<()> {
                     DrmCmd::Stop => {
                         active_gen = 0;
                         active_url.clear();
-                        page_ready_sent = false;
+                        active_is_cue = false;
+                        active_expected_duration_ms = None;
+                        cued_gen.store(0, Ordering::Release);
                         let _ = wv.evaluate_script(
                             "window.__scDrmBridge && window.__scDrmBridge.stop();",
                         );
-                        // Wait for `BlankReady` before suspending so `about:blank` finishes loading.
                         let _ = wv.load_url("about:blank");
+                        suspend_wanted.store(true, Ordering::Release);
+                        let seq = idle_suspend_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        let wanted_t = Arc::clone(&suspend_wanted);
+                        let seq_t = Arc::clone(&idle_suspend_seq);
+                        let proxy_t = proxy_suspend.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(4));
+                            if wanted_t.load(Ordering::Acquire)
+                                && seq_t.load(Ordering::Acquire) == seq
+                            {
+                                let _ = proxy_t.send_event(DrmUserEvent::IdleSuspend(seq));
+                            }
+                        });
+                    }
+                    DrmCmd::RefreshCookies => {
+                        seed_session_cookies(wv);
                     }
                     DrmCmd::Quit => {
+                        suspend_wanted.store(false, Ordering::Release);
+                        idle_suspend_seq.fetch_add(1, Ordering::AcqRel);
                         let _ = wv.evaluate_script(
                             "window.__scDrmBridge && window.__scDrmBridge.stop();",
                         );
@@ -2287,7 +2516,10 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_soundcloud_cookie_domain;
+    use super::{
+        DRM_BLOCKED_TRACKER_PATTERNS, DRM_BRIDGE_SCRIPT, DrmCmd, is_essential_cookie_name,
+        is_soundcloud_cookie_domain, page_ready_matches_active_url,
+    };
 
     #[test]
     fn matches_soundcloud_cookie_domains() {
@@ -2300,5 +2532,149 @@ mod tests {
         assert!(!is_soundcloud_cookie_domain("evilsoundcloud.com"));
         assert!(!is_soundcloud_cookie_domain("soundcloud.com.evil.test"));
         assert!(!is_soundcloud_cookie_domain(""));
+    }
+
+    #[test]
+    fn essential_cookie_filter_matches_refresh_set_case_insensitively() {
+        for name in [
+            "oauth_token",
+            "datadome",
+            "oauth_refresh_token",
+            "sc_refresh_token",
+            "refresh_token",
+            "sc_session",
+            "sc_session_id",
+            "session",
+            "__Host-session",
+            "__host-session",
+            "csrf_token",
+            "XSRF-TOKEN",
+            "xsrf-token",
+            "sc_anonymous_id",
+            "sc_tracking_anonymous_id",
+            "sc_auth_state",
+            "SC_AUTH_TOKEN",
+        ] {
+            assert!(is_essential_cookie_name(name), "expected match for {name}");
+        }
+        assert!(!is_essential_cookie_name("unrelated_cookie"));
+        assert!(!is_essential_cookie_name("analytics_id"));
+    }
+
+    #[test]
+    fn page_ready_url_matching_validates_target_and_ignores_stale_urls() {
+        assert!(page_ready_matches_active_url(
+            "https://soundcloud.com/artist/track",
+            "https://soundcloud.com/artist/track"
+        ));
+        assert!(page_ready_matches_active_url(
+            "https://www.soundcloud.com/artist/track/",
+            "https://soundcloud.com/artist/track?in=set"
+        ));
+        assert!(page_ready_matches_active_url(
+            "https://w.soundcloud.com/player/?auto_play=true&url=https%3A%2F%2Fapi.soundcloud.com%2Ftracks%2F123",
+            "https://w.soundcloud.com/player/?url=https%3A%2F%2Fapi.soundcloud.com%2Ftracks%2F123&auto_play=false"
+        ));
+
+        assert!(!page_ready_matches_active_url(
+            "https://w.soundcloud.com/player/?url=https%3A%2F%2Fapi.soundcloud.com%2Ftracks%2F999",
+            "https://w.soundcloud.com/player/?url=https%3A%2F%2Fapi.soundcloud.com%2Ftracks%2F123"
+        ));
+        assert!(!page_ready_matches_active_url(
+            "https://soundcloud.com/other/track",
+            "https://soundcloud.com/artist/track"
+        ));
+        assert!(!page_ready_matches_active_url(
+            "https://soundcloud.com/signin",
+            "https://soundcloud.com/artist/track"
+        ));
+        assert!(!page_ready_matches_active_url(
+            "about:blank",
+            "https://soundcloud.com/artist/track"
+        ));
+        assert!(!page_ready_matches_active_url(
+            "http://soundcloud.com/artist/track",
+            "https://soundcloud.com/artist/track"
+        ));
+        assert!(!page_ready_matches_active_url(
+            "https://evil.example/artist/track",
+            "https://soundcloud.com/artist/track"
+        ));
+    }
+
+    #[test]
+    fn drm_bridge_script_enforces_safety_invariants() {
+        assert!(DRM_BRIDGE_SCRIPT.contains("if (window !== window.top) return;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("let desiredVolume = 0.0;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("let desiredMuted = true;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("let activeVolumeMultiplier = 0.0;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("let suppressAutoplay = true;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("el.addEventListener(\"emptied\", handleSourceSwap);"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("el.addEventListener(\"loadstart\", handleSourceSwap);"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("lastEndedGen = 0;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("el.currentTime > 0.04"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("lastObservedPos >= 0.85 * effectiveDur"));
+        assert!(!DRM_BRIDGE_SCRIPT.contains(".catch(() => {})"));
+        assert!(
+            DRM_BLOCKED_TRACKER_PATTERNS.contains(&"*api-widget.soundcloud.com/*/related*")
+        );
+    }
+
+    #[test]
+    fn deserializes_drm_cmds_with_duration_defaults_and_refresh_cookies() {
+        let load_default: DrmCmd = serde_json::from_str(
+            r#"{"cmd":"load","url":"https://soundcloud.com/a/b","gen":1,"volume":0.5,"muted":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_default,
+            DrmCmd::Load {
+                playback_gen: 1,
+                expected_duration_ms: None,
+                ..
+            }
+        ));
+
+        let load_dur: DrmCmd = serde_json::from_str(
+            r#"{"cmd":"load","url":"https://soundcloud.com/a/b","gen":2,"volume":0.5,"muted":false,"expected_duration_ms":180000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_dur,
+            DrmCmd::Load {
+                playback_gen: 2,
+                expected_duration_ms: Some(180_000),
+                ..
+            }
+        ));
+
+        let cue_default: DrmCmd = serde_json::from_str(
+            r#"{"cmd":"cue","url":"https://w.soundcloud.com/player/?url=x","gen":3}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            cue_default,
+            DrmCmd::Cue {
+                playback_gen: 3,
+                expected_duration_ms: None,
+                ..
+            }
+        ));
+
+        let cue_dur: DrmCmd = serde_json::from_str(
+            r#"{"cmd":"cue","url":"https://w.soundcloud.com/player/?url=x","gen":4,"expected_duration_ms":95000}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            cue_dur,
+            DrmCmd::Cue {
+                playback_gen: 4,
+                expected_duration_ms: Some(95_000),
+                ..
+            }
+        ));
+
+        let refresh: DrmCmd = serde_json::from_str(r#"{"cmd":"refresh_cookies"}"#).unwrap();
+        assert!(matches!(refresh, DrmCmd::RefreshCookies));
     }
 }
