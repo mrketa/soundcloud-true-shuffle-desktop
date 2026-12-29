@@ -3400,6 +3400,9 @@ impl App {
                 Task::none()
             }
             Message::ToggleScriptEnabled(script_id) => {
+                if !self.settings.scripts_enabled {
+                    return Task::none();
+                }
                 if let Some(info) = self
                     .script_ui
                     .scripts
@@ -3545,8 +3548,10 @@ impl App {
                 if self.settings.script_api_server_enabled {
                     self.start_companion_server();
                 }
-                self.status_line = "Companion API token rotated".to_string();
-                self.show_toast("Companion API token rotated");
+                if !self.settings.script_api_server_enabled || self.companion_server.is_some() {
+                    self.status_line = "Companion API token rotated".to_string();
+                    self.show_toast("Companion API token rotated");
+                }
                 Task::none()
             }
             Message::CopyCompanionToken => {
@@ -6282,6 +6287,41 @@ impl App {
                 .into()
         };
 
+        fn push_script_actions<'a>(
+            mut col: iced::widget::Column<'a, Message>,
+            p: theme::ThemePalette,
+            item_h: f32,
+            actions: &[sc_scripts::protocol::ScriptActionSpec],
+            items: &mut usize,
+            divs: &mut usize,
+            track_id: u64,
+        ) -> iced::widget::Column<'a, Message> {
+            let script_actions: Vec<_> = actions
+                .iter()
+                .filter(|a| a.location == ActionLocation::TrackContextMenu)
+                .take(8)
+                .collect();
+            if !script_actions.is_empty() {
+                col = push_divider(col, divs);
+                for action in script_actions {
+                    col = col.push(make_item(
+                        p,
+                        item_h,
+                        text("›").size(12).color(p.text_muted).into(),
+                        truncate_chars(&action.label, 24),
+                        Some(Message::TriggerScriptAction {
+                            script_id: action.script_id.clone(),
+                            action_id: action.action_id.clone(),
+                            track_id: Some(track_id),
+                        }),
+                        false,
+                    ));
+                    *items += 1;
+                }
+            }
+            col
+        }
+
         let t = self.tr();
         match &cm.target {
             ContextMenuTarget::Track(track) => {
@@ -6330,31 +6370,15 @@ impl App {
                     false,
                 ));
                 items_count += 3;
-                let script_actions: Vec<_> = self
-                    .script_ui
-                    .actions
-                    .iter()
-                    .filter(|a| a.location == ActionLocation::TrackContextMenu)
-                    .take(8)
-                    .collect();
-                if !script_actions.is_empty() {
-                    menu_col = push_divider(menu_col, &mut divs_count);
-                    for action in script_actions {
-                        menu_col = menu_col.push(make_item(
-                            p,
-                            item_h,
-                            text("›").size(12).color(p.text_muted).into(),
-                            truncate_chars(&action.label, 24),
-                            Some(Message::TriggerScriptAction {
-                                script_id: action.script_id.clone(),
-                                action_id: action.action_id.clone(),
-                                track_id: Some(track.id),
-                            }),
-                            false,
-                        ));
-                        items_count += 1;
-                    }
-                }
+                menu_col = push_script_actions(
+                    menu_col,
+                    p,
+                    item_h,
+                    &self.script_ui.actions,
+                    &mut items_count,
+                    &mut divs_count,
+                    track.id,
+                );
             }
             ContextMenuTarget::QueueItem {
                 index,
@@ -6419,31 +6443,15 @@ impl App {
                     true,
                 ));
                 items_count += 1;
-                let script_actions: Vec<_> = self
-                    .script_ui
-                    .actions
-                    .iter()
-                    .filter(|a| a.location == ActionLocation::TrackContextMenu)
-                    .take(8)
-                    .collect();
-                if !script_actions.is_empty() {
-                    menu_col = push_divider(menu_col, &mut divs_count);
-                    for action in script_actions {
-                        menu_col = menu_col.push(make_item(
-                            p,
-                            item_h,
-                            text("›").size(12).color(p.text_muted).into(),
-                            truncate_chars(&action.label, 24),
-                            Some(Message::TriggerScriptAction {
-                                script_id: action.script_id.clone(),
-                                action_id: action.action_id.clone(),
-                                track_id: Some(track.id),
-                            }),
-                            false,
-                        ));
-                        items_count += 1;
-                    }
-                }
+                menu_col = push_script_actions(
+                    menu_col,
+                    p,
+                    item_h,
+                    &self.script_ui.actions,
+                    &mut items_count,
+                    &mut divs_count,
+                    track.id,
+                );
             }
             ContextMenuTarget::HistoryTrack(track) => {
                 let url = safe_track_url(track);
@@ -6483,31 +6491,15 @@ impl App {
                     false,
                 ));
                 items_count += 2;
-                let script_actions: Vec<_> = self
-                    .script_ui
-                    .actions
-                    .iter()
-                    .filter(|a| a.location == ActionLocation::TrackContextMenu)
-                    .take(8)
-                    .collect();
-                if !script_actions.is_empty() {
-                    menu_col = push_divider(menu_col, &mut divs_count);
-                    for action in script_actions {
-                        menu_col = menu_col.push(make_item(
-                            p,
-                            item_h,
-                            text("›").size(12).color(p.text_muted).into(),
-                            truncate_chars(&action.label, 24),
-                            Some(Message::TriggerScriptAction {
-                                script_id: action.script_id.clone(),
-                                action_id: action.action_id.clone(),
-                                track_id: Some(track.id),
-                            }),
-                            false,
-                        ));
-                        items_count += 1;
-                    }
-                }
+                menu_col = push_script_actions(
+                    menu_col,
+                    p,
+                    item_h,
+                    &self.script_ui.actions,
+                    &mut items_count,
+                    &mut divs_count,
+                    track.id,
+                );
             }
             ContextMenuTarget::Playlist { id, title, url } => {
                 let win_title = format!("SoundCloud — {title}");
@@ -8041,13 +8033,22 @@ impl App {
                 }
 
                 let toggle_id = info.manifest.id.clone();
-                let script_on = info.enabled && !info.needs_reapproval;
+                let script_on = self
+                    .settings
+                    .enabled_scripts
+                    .get(&toggle_id)
+                    .is_some_and(|fp| fp == &info.manifest.permissions_fingerprint)
+                    && !info.needs_reapproval;
                 scripts_col = scripts_col.push(row_divider()).push(
                     container(
                         row![
                             meta_col,
                             toggler(script_on)
-                                .on_toggle(move |_| Message::ToggleScriptEnabled(toggle_id.clone()))
+                                .on_toggle_maybe(
+                                    self.settings.scripts_enabled.then_some(move |_| {
+                                        Message::ToggleScriptEnabled(toggle_id.clone())
+                                    }),
+                                )
                                 .size(20.0)
                                 .style(theme::toggler_style),
                         ]
@@ -8058,7 +8059,7 @@ impl App {
                     .width(Length::Fill),
                 );
 
-                if script_on && !info.settings.is_empty() {
+                if self.settings.scripts_enabled && script_on && !info.settings.is_empty() {
                     let mut settings_col = column![].spacing(8);
                     for setting in &info.settings {
                         let sid = setting.script_id.clone();

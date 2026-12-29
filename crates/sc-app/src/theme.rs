@@ -683,14 +683,22 @@ pub fn btn_pill_accent(theme: &Theme, status: button::Status) -> button::Style {
 
 pub fn btn_subtle(theme: &Theme, status: button::Status) -> button::Style {
     let p = palette_of(theme);
-    let (bg, border_color) = match status {
-        button::Status::Hovered => (p.overlay(0.11), p.border_strong),
-        button::Status::Pressed => (p.overlay(0.16), p.border_strong),
-        _ => (p.overlay(0.05), p.border_subtle),
+    let (bg, border_color, text_color) = match status {
+        button::Status::Hovered => (p.overlay(0.11), p.border_strong, p.text_primary),
+        button::Status::Pressed => (p.overlay(0.16), p.border_strong, p.text_primary),
+        button::Status::Disabled => (
+            p.overlay(0.025),
+            p.border_subtle,
+            Color {
+                a: 0.45,
+                ..p.text_muted
+            },
+        ),
+        _ => (p.overlay(0.05), p.border_subtle, p.text_primary),
     };
     button::Style {
         background: Some(bg.into()),
-        text_color: p.text_primary,
+        text_color,
         border: Border {
             color: border_color,
             width: 1.0,
