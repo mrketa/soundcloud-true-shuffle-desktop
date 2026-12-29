@@ -89,6 +89,7 @@ pub struct ClientIdPool {
     active: Option<String>,
     app_version: Option<String>,
     rejected: HashSet<String>,
+    pending: Vec<(String, Option<String>)>,
 }
 
 impl ClientIdPool {
@@ -97,6 +98,7 @@ impl ClientIdPool {
             active: active.filter(|s| sc_auth::is_valid_client_id(s)),
             app_version: app_version.filter(|s| !s.trim().is_empty()),
             rejected: HashSet::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -144,6 +146,28 @@ impl ClientIdPool {
         }
         None
     }
+
+    pub fn enqueue_candidates(&mut self, candidates: Vec<DiscoveredClientId>) {
+        for disc in candidates {
+            if !sc_auth::is_valid_client_id(&disc.client_id)
+                || self.rejected.contains(&disc.client_id)
+                || self.pending.iter().any(|(c, _)| c == &disc.client_id)
+            {
+                continue;
+            }
+            self.pending.push((disc.client_id, disc.app_version));
+        }
+    }
+
+    pub fn pop_next_candidate(&mut self) -> Option<(String, Option<String>)> {
+        while !self.pending.is_empty() {
+            let (cid, av) = self.pending.remove(0);
+            if !self.rejected.contains(&cid) {
+                return Some((cid, av));
+            }
+        }
+        None
+    }
 }
 
 pub fn extract_sc_version_from_html(html: &str) -> Option<String> {
@@ -153,21 +177,95 @@ pub fn extract_sc_version_from_html(html: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+pub fn extract_client_id_candidates(
+    text: &str,
+    excluded: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    max_candidates: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for pattern in bundle_client_id_regexes() {
+        for cap in pattern.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let cid = m.as_str();
+                if sc_auth::is_valid_client_id(cid)
+                    && !excluded.contains(cid)
+                    && seen.insert(cid.to_string())
+                {
+                    out.push(cid.to_string());
+                    if out.len() >= max_candidates {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn discover_client_id_from_bundles(
     http: &Client,
     user_agent: &str,
     excluded: &HashSet<String>,
 ) -> Result<DiscoveredClientId, ApiError> {
+    let mut list = discover_client_ids_from_bundles(http, user_agent, excluded, 1).await?;
+    list.drain(..).next().ok_or(ApiError::ClientIdMissing)
+}
+
+pub async fn discover_client_ids_from_bundles(
+    http: &Client,
+    user_agent: &str,
+    excluded: &HashSet<String>,
+    max_candidates: usize,
+) -> Result<Vec<DiscoveredClientId>, ApiError> {
+    discover_client_ids_from_url_inner(
+        http,
+        "https://soundcloud.com/discover",
+        user_agent,
+        excluded,
+        max_candidates.max(1),
+        false,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn discover_client_ids_from_test_url(
+    http: &Client,
+    discover_url: &str,
+    user_agent: &str,
+    excluded: &HashSet<String>,
+    max_candidates: usize,
+) -> Result<Vec<DiscoveredClientId>, ApiError> {
+    discover_client_ids_from_url_inner(
+        http,
+        discover_url,
+        user_agent,
+        excluded,
+        max_candidates.max(1),
+        true,
+    )
+    .await
+}
+
+async fn discover_client_ids_from_url_inner(
+    http: &Client,
+    discover_url: &str,
+    user_agent: &str,
+    excluded: &HashSet<String>,
+    max_candidates: usize,
+    allow_any_script_host: bool,
+) -> Result<Vec<DiscoveredClientId>, ApiError> {
     let deadline = Instant::now() + DISCOVERY_BUDGET;
     let html_fut = http
-        .get("https://soundcloud.com/discover")
+        .get(discover_url)
         .header(ACCEPT, "text/html,application/xhtml+xml")
         .header(USER_AGENT, user_agent)
         .send();
     let html_res = tokio::time::timeout(DISCOVERY_BUDGET, html_fut)
         .await
         .map_err(|_| ApiError::Network("client_id discovery timed out".to_string()))?
-        .map_err(|e| ApiError::Network(e.to_string()))?;
+        .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
     let status = html_res.status();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let html = tokio::time::timeout(remaining, read_body_capped(html_res, MAX_BUNDLE_BYTES))
@@ -183,16 +281,31 @@ pub async fn discover_client_id_from_bundles(
     }
 
     let app_version = extract_sc_version_from_html(&html);
-    let script_re = script_src_regex();
     let high_signal_re = high_signal_regex();
 
-    let mut seen = HashSet::new();
+    let mut seen_urls = HashSet::new();
     let mut all_urls = Vec::new();
-    for cap in script_re.captures_iter(&html) {
-        if let Some(m) = cap.get(1) {
-            let u = m.as_str().to_string();
-            if seen.insert(u.clone()) {
-                all_urls.push(u);
+    if allow_any_script_host {
+        let local_re = Regex::new(
+            r#"(?i)<script\b[^>]*\bsrc=["'](https?://[^"'\s>]+\.js(?:\?[^"'\s>]*)?)["']"#,
+        )
+        .expect("valid regex");
+        for cap in local_re.captures_iter(&html) {
+            if let Some(m) = cap.get(1) {
+                let u = m.as_str().to_string();
+                if seen_urls.insert(u.clone()) {
+                    all_urls.push(u);
+                }
+            }
+        }
+    } else {
+        let script_re = script_src_regex();
+        for cap in script_re.captures_iter(&html) {
+            if let Some(m) = cap.get(1) {
+                let u = m.as_str().to_string();
+                if seen_urls.insert(u.clone()) {
+                    all_urls.push(u);
+                }
             }
         }
     }
@@ -210,12 +323,12 @@ pub async fn discover_client_id_from_bundles(
     }
     prioritized.truncate(24);
 
-    let bundle_patterns = bundle_client_id_regexes();
-
+    let mut seen_cids = HashSet::new();
+    let mut found = Vec::new();
     let mut scanned = 0usize;
     for src in &prioritized {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || found.len() >= max_candidates {
             break;
         }
         scanned += 1;
@@ -239,24 +352,22 @@ pub async fn discover_client_id_from_bundles(
         else {
             continue;
         };
-        for pattern in bundle_patterns {
-            for cap in pattern.captures_iter(&text) {
-                if let Some(m) = cap.get(1) {
-                    let cid = m.as_str();
-                    if !excluded.contains(cid) {
-                        return Ok(DiscoveredClientId {
-                            client_id: cid.to_string(),
-                            app_version,
-                            bundle_url: src.clone(),
-                            bundles_scanned: scanned,
-                        });
-                    }
-                }
-            }
+        let need = max_candidates.saturating_sub(found.len());
+        for cid in extract_client_id_candidates(&text, excluded, &mut seen_cids, need) {
+            found.push(DiscoveredClientId {
+                client_id: cid,
+                app_version: app_version.clone(),
+                bundle_url: src.clone(),
+                bundles_scanned: scanned,
+            });
         }
     }
 
-    Err(ApiError::ClientIdMissing)
+    if found.is_empty() {
+        Err(ApiError::ClientIdMissing)
+    } else {
+        Ok(found)
+    }
 }
 
 #[cfg(test)]
@@ -273,5 +384,28 @@ mod tests {
         pool.mark_global_failure("validClientId123456", true);
         assert_eq!(pool.active(), None);
         assert!(pool.rejected().contains("validClientId123456"));
+    }
+
+    #[test]
+    fn collects_multiple_unique_candidates_skipping_excluded() {
+        let mut excluded = HashSet::new();
+        excluded.insert("staleClientId_000000001".to_string());
+        let mut seen = HashSet::new();
+        let text = r#"
+            const a = { client_id: "staleClientId_000000001" };
+            const b = { clientId: "candidateOne_111111111" };
+            const c = "https://api-v2.soundcloud.com/me?client_id=candidateOne_111111111&x=1";
+            const d = { "x-client-id": "candidateTwo_222222222" };
+            const e = { client_id: "candidateThree_33333333" };
+        "#;
+        let out = extract_client_id_candidates(text, &excluded, &mut seen, 5);
+        assert_eq!(
+            out,
+            vec![
+                "candidateOne_111111111",
+                "candidateThree_33333333",
+                "candidateTwo_222222222",
+            ]
+        );
     }
 }

@@ -5,6 +5,7 @@ use sc_model::{ResolvedStream, StreamPreference};
 
 pub const DEFAULT_EXPIRY_MARGIN_MS: i64 = 120_000;
 pub const DEFAULT_MAX_AGE_MS: i64 = 20 * 60 * 1000;
+pub const DEFAULT_FALLBACK_MAX_AGE_MS: i64 = 5 * 60 * 1000;
 pub const DEFAULT_MAX_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -43,16 +44,37 @@ impl SignedStreamCache {
         self
     }
 
-    fn is_expired(&self, entry: &CacheEntry, now_ms: i64) -> bool {
-        if now_ms.saturating_sub(entry.fetched_at_ms) >= self.max_age_ms {
+    fn entry_is_expired(
+        entry: &CacheEntry,
+        now_ms: i64,
+        expiry_margin_ms: i64,
+        max_age_ms: i64,
+    ) -> bool {
+        if now_ms < entry.fetched_at_ms {
+            return true;
+        }
+        let effective_max_age = if entry.earliest_expires_at_ms.is_some() {
+            max_age_ms
+        } else {
+            max_age_ms.min(DEFAULT_FALLBACK_MAX_AGE_MS)
+        };
+        if now_ms.saturating_sub(entry.fetched_at_ms) >= effective_max_age {
             return true;
         }
         if let Some(exp) = entry.earliest_expires_at_ms
-            && now_ms.saturating_add(self.expiry_margin_ms) >= exp
+            && now_ms.saturating_add(expiry_margin_ms) >= exp
         {
             return true;
         }
         false
+    }
+
+    fn is_expired(&self, entry: &CacheEntry, now_ms: i64) -> bool {
+        Self::entry_is_expired(entry, now_ms, self.expiry_margin_ms, self.max_age_ms)
+    }
+
+    pub fn invalidate_track(&mut self, track_id: u64) {
+        self.entries.retain(|(id, _), _| *id != track_id);
     }
 
     pub fn get_fresh(&mut self, track_id: u64, pref: StreamPreference) -> Option<Vec<ResolvedStream>> {
@@ -94,13 +116,19 @@ impl SignedStreamCache {
         let key = (track_id, pref);
         let expiry_margin_ms = self.expiry_margin_ms;
         let max_age_ms = self.max_age_ms;
-        self.entries.retain(|_, entry| {
-            let age_ok = now_ms.saturating_sub(entry.fetched_at_ms) < max_age_ms;
-            let exp_ok = entry
-                .earliest_expires_at_ms
-                .is_none_or(|exp| now_ms.saturating_add(expiry_margin_ms) < exp);
-            age_ok && exp_ok
-        });
+        self.entries
+            .retain(|_, entry| !Self::entry_is_expired(entry, now_ms, expiry_margin_ms, max_age_ms));
+
+        let earliest_expires_at_ms = streams.iter().filter_map(|s| s.expires_at_ms).min();
+        let candidate = CacheEntry {
+            streams,
+            fetched_at_ms: now_ms,
+            earliest_expires_at_ms,
+        };
+        if self.is_expired(&candidate, now_ms) {
+            return;
+        }
+
         while self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
             let oldest_key = self
                 .entries
@@ -112,15 +140,7 @@ impl SignedStreamCache {
             };
             self.entries.remove(&victim);
         }
-        let earliest_expires_at_ms = streams.iter().filter_map(|s| s.expires_at_ms).min();
-        self.entries.insert(
-            key,
-            CacheEntry {
-                streams,
-                fetched_at_ms: now_ms,
-                earliest_expires_at_ms,
-            },
-        );
+        self.entries.insert(key, candidate);
     }
 
     pub fn len(&self) -> usize {
@@ -170,9 +190,38 @@ mod tests {
         assert!(cache.get_fresh_at(1, StreamPreference::Auto, 1_880_000).is_none());
 
         cache.insert_at(2, StreamPreference::Auto, vec![sample_stream(None)], 1_000_000);
-        assert!(cache.get_fresh_at(2, StreamPreference::Auto, 2_199_999).is_some());
-        // At 20min max-age -> invalidated even without explicit expiry timestamp.
-        assert!(cache.get_fresh_at(2, StreamPreference::Auto, 2_200_000).is_none());
+        assert!(cache.get_fresh_at(2, StreamPreference::Auto, 1_299_999).is_some());
+        // At 5min fallback max-age -> invalidated when no explicit expiry timestamp exists.
+        assert!(cache.get_fresh_at(2, StreamPreference::Auto, 1_300_000).is_none());
+    }
+
+    #[test]
+    fn invalidates_track_across_preferences() {
+        let mut cache = SignedStreamCache::default();
+        cache.insert_at(10, StreamPreference::Auto, vec![sample_stream(Some(2_000_000))], 1_000_000);
+        cache.insert_at(10, StreamPreference::HlsAac, vec![sample_stream(Some(2_000_000))], 1_000_000);
+        cache.insert_at(20, StreamPreference::Auto, vec![sample_stream(Some(2_000_000))], 1_000_000);
+
+        cache.invalidate_track(10);
+        assert!(cache.get_fresh_at(10, StreamPreference::Auto, 1_000_100).is_none());
+        assert!(cache.get_fresh_at(10, StreamPreference::HlsAac, 1_000_100).is_none());
+        assert!(cache.get_fresh_at(20, StreamPreference::Auto, 1_000_100).is_some());
+    }
+
+    #[test]
+    fn evicts_on_clock_rollback_and_rejects_already_expired_inserts() {
+        let mut cache = SignedStreamCache::new(120_000, 1_200_000);
+        cache.insert_at(1, StreamPreference::Auto, vec![sample_stream(Some(2_000_000))], 1_000_000);
+        // Clock jumps backward below fetched_at_ms -> treated as expired and removed.
+        assert!(cache.get_fresh_at(1, StreamPreference::Auto, 999_999).is_none());
+        assert!(cache.is_empty());
+
+        // Already expired or within expiry margin -> refused on insert.
+        cache.insert_at(2, StreamPreference::Auto, vec![sample_stream(Some(1_000_000))], 1_000_000);
+        cache.insert_at(3, StreamPreference::Auto, vec![sample_stream(Some(1_119_999))], 1_000_000);
+        assert!(cache.is_empty());
+        assert!(cache.get_fresh_at(2, StreamPreference::Auto, 1_000_000).is_none());
+        assert!(cache.get_fresh_at(3, StreamPreference::Auto, 1_000_000).is_none());
     }
 
     #[test]

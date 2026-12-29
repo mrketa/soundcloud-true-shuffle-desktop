@@ -4,8 +4,9 @@ use reqwest::Method;
 use sc_auth::CredentialStore;
 use sc_model::{
     CollectionPage, Playlist, ResolvedResource, ResolvedStream, StreamEncryption,
-    StreamPreference, Track, UserProfile, classify_transcoding, codec_priority,
-    extract_secret_token, extract_system_playlist_urn, parse_signed_stream_expiry_ms,
+    StreamPreference, Track, UserProfile, codec_priority, extract_secret_token,
+    extract_system_playlist_urn, parse_signed_stream_expiry_ms,
+    track::classify_transcoding_format,
 };
 use serde_json::Value;
 use url::Url;
@@ -154,7 +155,7 @@ impl<S: CredentialStore> ScClient<S> {
                     "/tracks",
                     &[("ids", csv)],
                     self.session.is_logged_in(),
-                    false,
+                    true,
                 )
                 .await?;
             let batch: Vec<Track> =
@@ -177,8 +178,19 @@ impl<S: CredentialStore> ScClient<S> {
         }
         let mut hydrated = Vec::new();
         for chunk in stub_ids.chunks(TRACKS_BATCH_SIZE) {
-            if let Ok(batch) = self.fetch_tracks_batch(chunk).await {
-                hydrated.extend(batch);
+            let res = match self.fetch_tracks_batch(chunk).await {
+                Ok(batch) => Ok(batch),
+                Err(err @ (ApiError::ChallengeRequired { .. } | ApiError::Unauthorized)) => {
+                    return Err(err);
+                }
+                Err(_) => self.fetch_tracks_batch(chunk).await,
+            };
+            match res {
+                Ok(batch) => hydrated.extend(batch),
+                Err(err @ (ApiError::ChallengeRequired { .. } | ApiError::Unauthorized)) => {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
         apply_hydrated_tracks(&mut playlist.tracks, hydrated);
@@ -269,7 +281,7 @@ impl<S: CredentialStore> ScClient<S> {
                     ("linked_partitioning", "1".to_string()),
                 ],
                 self.session.is_logged_in(),
-                false,
+                true,
             )
             .await?;
         parse_track_collection_page(&raw.body_text)
@@ -290,7 +302,7 @@ impl<S: CredentialStore> ScClient<S> {
                     ("linked_partitioning", "1".to_string()),
                 ],
                 self.session.is_logged_in(),
-                false,
+                true,
             )
             .await?;
         parse_playlist_collection_page(&raw.body_text)
@@ -307,7 +319,7 @@ impl<S: CredentialStore> ScClient<S> {
                 &format!("/tracks/{seed_id}/related"),
                 &[("limit", limit.clamp(1, 50).to_string())],
                 self.session.is_logged_in(),
-                false,
+                true,
             )
             .await?;
         Ok(parse_track_collection_page(&raw.body_text)?.items)
@@ -327,7 +339,7 @@ impl<S: CredentialStore> ScClient<S> {
                 "/resolve",
                 &[("url", trimmed.to_string())],
                 self.session.is_logged_in(),
-                false,
+                true,
             )
             .await?;
         let val: Value =
@@ -373,20 +385,29 @@ impl<S: CredentialStore> ScClient<S> {
         }
 
         let cid = self.ensure_client_id().await?;
-        let mut resolved = Vec::new();
+        let mut resolved: Vec<ResolvedStream> = Vec::new();
+        let now = crate::stream_cache::now_ms();
+        let margin = crate::stream_cache::DEFAULT_EXPIRY_MARGIN_MS;
 
         for direct in [track.hls_aac_160_url.as_deref(), track.hls_aac_96_url.as_deref()]
             .into_iter()
             .flatten()
         {
-            if is_http_url(direct)
-                && preference_matches(
-                    pref,
-                    StreamEncryption::HlsPlain,
-                    "audio/mp4",
-                    "direct_aac",
-                    direct,
-                )
+            let direct = direct.trim();
+            if !is_http_url(direct) {
+                continue;
+            }
+            let expires_at_ms = parse_signed_stream_expiry_ms(direct);
+            if expires_at_ms.is_some_and(|exp| now.saturating_add(margin) >= exp) {
+                continue;
+            }
+            if preference_matches(
+                pref,
+                StreamEncryption::HlsPlain,
+                "audio/mp4",
+                "direct_aac",
+                direct,
+            ) && !resolved.iter().any(|r| r.url == direct)
             {
                 resolved.push(ResolvedStream {
                     url: direct.to_string(),
@@ -394,7 +415,7 @@ impl<S: CredentialStore> ScClient<S> {
                     protocol: "hls".to_string(),
                     mime_type: "audio/mp4".to_string(),
                     preset: "direct_aac".to_string(),
-                    expires_at_ms: parse_signed_stream_expiry_ms(direct),
+                    expires_at_ms,
                     priority: 0,
                 });
             }
@@ -408,12 +429,12 @@ impl<S: CredentialStore> ScClient<S> {
 
         let mut candidates = Vec::new();
         for t in transcodings {
-            if t.url.is_empty() {
+            if t.url.trim().is_empty() {
                 continue;
             }
             let proto = t.format.as_ref().map(|f| f.protocol.as_str()).unwrap_or("");
             let mime = t.format.as_ref().map(|f| f.mime_type.as_str()).unwrap_or("");
-            let enc = classify_transcoding(proto, &t.url);
+            let enc = classify_transcoding_format(proto, mime, &t.preset, &t.url);
             if !enc.is_native_playable() {
                 continue;
             }
@@ -436,8 +457,37 @@ impl<S: CredentialStore> ScClient<S> {
             (u8::from(t.snipped), enc_rank, *prio)
         });
 
+        let mut have_hls = resolved
+            .iter()
+            .any(|r| r.encryption == StreamEncryption::HlsPlain);
+        let mut have_prog = resolved
+            .iter()
+            .any(|r| r.encryption == StreamEncryption::Progressive);
         let mut last_err: Option<ApiError> = None;
-        for (t, enc, prio) in candidates {
+        let mut remaining = candidates;
+        while resolved.len() < 2 && !remaining.is_empty() {
+            let pick_idx = if resolved.len() == 1
+                && pref == StreamPreference::Auto
+                && have_hls
+                && !have_prog
+            {
+                remaining
+                    .iter()
+                    .position(|(_, enc, _)| *enc == StreamEncryption::Progressive)
+                    .unwrap_or(0)
+            } else if resolved.len() == 1
+                && pref == StreamPreference::Auto
+                && have_prog
+                && !have_hls
+            {
+                remaining
+                    .iter()
+                    .position(|(_, enc, _)| *enc == StreamEncryption::HlsPlain)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let (t, enc, prio) = remaining.remove(pick_idx);
             let Ok(mut ep) = Url::parse(&t.url) else {
                 continue;
             };
@@ -460,22 +510,46 @@ impl<S: CredentialStore> ScClient<S> {
                     pairs.append_pair("track_authorization", &track.track_authorization);
                 }
             }
-            let raw = match self
-                .request_json(
-                    Method::GET,
-                    ep.as_str(),
-                    &[],
-                    self.session.is_logged_in(),
-                    false,
-                )
-                .await
-            {
+            let include_auth = self.session.is_logged_in();
+            let attempt = self
+                .request_json(Method::GET, ep.as_str(), &[], include_auth, true)
+                .await;
+            let raw = match attempt {
                 Ok(r) => r,
+                Err(ApiError::Unauthorized) if include_auth => {
+                    match self
+                        .request_json(Method::GET, ep.as_str(), &[], false, false)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(ApiError::ChallengeRequired {
+                            status,
+                            x_dd_b,
+                            challenge_url,
+                        }) => {
+                            if !resolved.is_empty() {
+                                break;
+                            }
+                            return Err(ApiError::ChallengeRequired {
+                                status,
+                                x_dd_b,
+                                challenge_url,
+                            });
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                    }
+                }
                 Err(ApiError::ChallengeRequired {
                     status,
                     x_dd_b,
                     challenge_url,
                 }) => {
+                    if !resolved.is_empty() {
+                        break;
+                    }
                     return Err(ApiError::ChallengeRequired {
                         status,
                         x_dd_b,
@@ -503,6 +577,11 @@ impl<S: CredentialStore> ScClient<S> {
                     expires_at_ms: parse_signed_stream_expiry_ms(stream_url),
                     priority: prio,
                 });
+                if enc == StreamEncryption::HlsPlain {
+                    have_hls = true;
+                } else if enc == StreamEncryption::Progressive {
+                    have_prog = true;
+                }
             }
         }
 
@@ -515,6 +594,38 @@ impl<S: CredentialStore> ScClient<S> {
             self.stream_cache.insert(track.id, pref, resolved.clone());
         }
         Ok(resolved)
+    }
+
+    pub async fn resolve_playable_streams_with_rehydrate(
+        &mut self,
+        track: &Track,
+        pref: StreamPreference,
+    ) -> Result<(Track, Vec<ResolvedStream>), ApiError> {
+        let first = self.resolve_playable_streams(track, pref).await;
+        let needs_rehydrate = match &first {
+            Ok(streams) => streams.is_empty(),
+            Err(ApiError::ChallengeRequired { .. }) => false,
+            Err(ApiError::Unauthorized | ApiError::NotFound(_)) => true,
+            Err(ApiError::Http { status: 403, .. }) => true,
+            Err(_) => false,
+        };
+        if !needs_rehydrate {
+            return first.map(|streams| (track.clone(), streams));
+        }
+
+        self.invalidate_stream_cache(track.id);
+        let hydrated = match self.fetch_tracks_batch(&[track.id]).await {
+            Ok(list) => list.into_iter().find(|t| t.id == track.id),
+            Err(err @ (ApiError::ChallengeRequired { .. } | ApiError::Unauthorized)) => {
+                return Err(err);
+            }
+            Err(_) => None,
+        };
+        let Some(hydrated_track) = hydrated else {
+            return first.map(|streams| (track.clone(), streams));
+        };
+        let streams = self.resolve_playable_streams(&hydrated_track, pref).await?;
+        Ok((hydrated_track, streams))
     }
 }
 
@@ -636,5 +747,266 @@ mod tests {
         assert_eq!(list[1].title, "Hydrated 2");
         assert_eq!(list[2].id, 3);
         assert!(list[2].is_stub());
+    }
+
+    #[tokio::test]
+    async fn filters_expired_direct_hls_urls() {
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store).unwrap();
+        let future_exp_sec = (crate::stream_cache::now_ms() / 1000) + 3600;
+        let past_exp_sec = 1_600_000_000i64;
+        let valid_url = format!("https://cf.sndcdn.com/fresh.m3u8?Expires={future_exp_sec}");
+        let expired_url = format!("https://cf.sndcdn.com/stale.m3u8?Expires={past_exp_sec}");
+        let track = Track {
+            id: 501,
+            title: "Direct Test".to_string(),
+            hls_aac_160_url: Some(expired_url),
+            hls_aac_96_url: Some(valid_url.clone()),
+            ..Default::default()
+        };
+
+        let streams = client
+            .resolve_playable_streams(&track, StreamPreference::Auto)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, valid_url);
+    }
+
+    #[tokio::test]
+    async fn datadome_403_on_candidate_two_keeps_candidate_one() {
+        let (base, _seen) = crate::tests::spawn_mock_server(|path, _, _| {
+            if path.starts_with("/media/1/hls") {
+                return crate::tests::MockResp::json(
+                    200,
+                    r#"{"url":"https://cf.sndcdn.com/ok1.m3u8"}"#,
+                );
+            }
+            if path.starts_with("/media/1/prog") {
+                return crate::tests::MockResp {
+                    status: 403,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("x-dd-b".to_string(), "2".to_string()),
+                    ],
+                    body: r#"{"url":"https://geo.captcha-delivery.com/captcha/?t=fe"}"#.to_string(),
+                };
+            }
+            crate::tests::MockResp::json(404, "{}")
+        })
+        .await;
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let track = Track {
+            id: 1,
+            title: "Two Candidates".to_string(),
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/1/hls"),
+                        preset: "aac_160k".to_string(),
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "hls".to_string(),
+                            mime_type: "audio/mp4".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/1/prog"),
+                        preset: "mp3_1_0".to_string(),
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "progressive".to_string(),
+                            mime_type: "audio/mpeg".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+
+        let streams = client
+            .resolve_playable_streams(&track, StreamPreference::Auto)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, "https://cf.sndcdn.com/ok1.m3u8");
+    }
+
+    #[tokio::test]
+    async fn resolve_playable_streams_with_rehydrate_recovers_from_stale_track_auth() {
+        let base_slot = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let base_srv = std::sync::Arc::clone(&base_slot);
+        let (base, _seen) = crate::tests::spawn_mock_server(move |path, _, _| {
+            let b = base_srv.lock().unwrap().clone();
+            if path.starts_with("/media/7/hls") {
+                if path.contains("track_authorization=fresh_auth") {
+                    return crate::tests::MockResp::json(
+                        200,
+                        r#"{"url":"https://cf.sndcdn.com/rehydrated.m3u8"}"#,
+                    );
+                }
+                return crate::tests::MockResp::json(403, r#"{"error":"forbidden"}"#);
+            }
+            if path.starts_with("/tracks") {
+                let body = format!(
+                    r#"[{{
+                        "id": 7,
+                        "title": "Rehydrated",
+                        "track_authorization": "fresh_auth",
+                        "media": {{
+                            "transcodings": [{{
+                                "url": "{b}/media/7/hls",
+                                "preset": "aac_160k",
+                                "format": {{"protocol":"hls","mime_type":"audio/mp4"}}
+                            }}]
+                        }}
+                    }}]"#
+                );
+                return crate::tests::MockResp::json(200, body);
+            }
+            crate::tests::MockResp::json(404, "{}")
+        })
+        .await;
+        *base_slot.lock().unwrap() = base.clone();
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let stale_track = Track {
+            id: 7,
+            title: "Stale".to_string(),
+            track_authorization: "stale_auth".to_string(),
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![sc_model::Transcoding {
+                    url: format!("{base}/media/7/hls"),
+                    preset: "aac_160k".to_string(),
+                    format: Some(sc_model::TranscodingFormat {
+                        protocol: "hls".to_string(),
+                        mime_type: "audio/mp4".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let (hydrated, streams) = client
+            .resolve_playable_streams_with_rehydrate(&stale_track, StreamPreference::Auto)
+            .await
+            .unwrap();
+        assert_eq!(hydrated.track_authorization, "fresh_auth");
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, "https://cf.sndcdn.com/rehydrated.m3u8");
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_on_media_stream_401_succeeds_and_persists_token() {
+        let old_tok = crate::tests::fake_jwt(r#"{"client_id":"validClientId_123456","sub":"old"}"#);
+        let new_tok = crate::tests::fake_jwt(r#"{"client_id":"validClientId_123456","sub":"new"}"#);
+        let new_tok_srv = new_tok.clone();
+        let (base, _seen) = crate::tests::spawn_mock_server(move |path, req, _| {
+            if path.starts_with("/refresh") {
+                return crate::tests::MockResp {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        (
+                            "Set-Cookie".to_string(),
+                            format!("oauth_token={new_tok_srv}; Path=/"),
+                        ),
+                    ],
+                    body: "{}".to_string(),
+                };
+            }
+            if path.starts_with("/media/9/stream/hls") {
+                if req.contains(&format!("OAuth {new_tok_srv}")) {
+                    return crate::tests::MockResp::json(
+                        200,
+                        r#"{"url":"https://cf.sndcdn.com/after_refresh.m3u8"}"#,
+                    );
+                }
+                return crate::tests::MockResp::json(401, "{}");
+            }
+            crate::tests::MockResp::json(404, "{}")
+        })
+        .await;
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            oauth_token: Some(old_tok),
+            refresh_cookies: Some("oauth_refresh_token=r1".to_string()),
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store.clone())
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let track = Track {
+            id: 9,
+            title: "Auth Media".to_string(),
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![sc_model::Transcoding {
+                    url: format!("{base}/media/9/stream/hls"),
+                    preset: "aac_160k".to_string(),
+                    format: Some(sc_model::TranscodingFormat {
+                        protocol: "hls".to_string(),
+                        mime_type: "audio/mp4".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let streams = client
+            .resolve_playable_streams(&track, StreamPreference::Auto)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, "https://cf.sndcdn.com/after_refresh.m3u8");
+        assert_eq!(
+            store.load().unwrap().oauth_token.as_deref(),
+            Some(new_tok.as_str())
+        );
     }
 }

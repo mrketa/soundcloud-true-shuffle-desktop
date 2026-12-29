@@ -221,15 +221,26 @@ impl Track {
 
     pub fn transcoding_summary(&self) -> TranscodingSummary {
         let mut summary = TranscodingSummary::default();
-        if self.hls_aac_160_url.is_some() || self.hls_aac_96_url.is_some() {
-            summary.hls_plain += usize::from(self.hls_aac_160_url.is_some())
-                + usize::from(self.hls_aac_96_url.is_some());
+        let has_160 = self
+            .hls_aac_160_url
+            .as_deref()
+            .is_some_and(is_valid_http_url);
+        let has_96 = self
+            .hls_aac_96_url
+            .as_deref()
+            .is_some_and(is_valid_http_url);
+        if has_160 || has_96 {
+            summary.hls_plain += usize::from(has_160) + usize::from(has_96);
             summary.has_native_playable = true;
         }
         if let Some(media) = &self.media {
             for tr in &media.transcodings {
+                if tr.url.trim().is_empty() {
+                    continue;
+                }
                 let proto = tr.format.as_ref().map(|f| f.protocol.as_str()).unwrap_or("");
-                match classify_transcoding(proto, &tr.url) {
+                let mime = tr.format.as_ref().map(|f| f.mime_type.as_str()).unwrap_or("");
+                match classify_transcoding_format(proto, mime, &tr.preset, &tr.url) {
                     StreamEncryption::Progressive => {
                         summary.progressive += 1;
                         summary.has_native_playable = true;
@@ -262,9 +273,37 @@ pub struct ResolvedStream {
     pub priority: u8,
 }
 
+fn is_valid_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && Url::parse(trimmed).is_ok_and(|u| u.scheme() == "https" || u.scheme() == "http")
+}
+
+/// Returns true when a transcoding's MIME type or preset indicates Opus, which Symphonia 0.5
+/// cannot decode natively.
+pub fn is_opus_transcoding(mime_type: &str, preset: &str) -> bool {
+    mime_type.to_ascii_lowercase().contains("opus")
+        || preset.to_ascii_lowercase().contains("opus")
+}
+
+/// Classifies a transcoding including format metadata (`mime_type`, `preset`) so Opus streams
+/// are excluded from native-playable selection.
+pub fn classify_transcoding_format(
+    protocol: &str,
+    mime_type: &str,
+    preset: &str,
+    url: &str,
+) -> StreamEncryption {
+    if is_opus_transcoding(mime_type, preset) {
+        return StreamEncryption::UnsupportedDrm;
+    }
+    classify_transcoding(protocol, url)
+}
+
 pub fn classify_transcoding(protocol: &str, url: &str) -> StreamEncryption {
     let proto = protocol.trim().to_ascii_lowercase();
-    let desc = format!("{proto} {}", url.to_ascii_lowercase());
+    let url_lower = url.trim().to_ascii_lowercase();
+    let desc = format!("{proto} {url_lower}");
     if desc.contains("cbc-encrypted") || desc.contains("fairplay") {
         return StreamEncryption::UnsupportedDrm;
     }
@@ -272,7 +311,7 @@ pub fn classify_transcoding(protocol: &str, url: &str) -> StreamEncryption {
         return StreamEncryption::WidevineDrm;
     }
     // SoundCloud's legacy encrypted-hls uses standard HLS AES-128-CBC (not EME/DRM).
-    if proto == "encrypted-hls" {
+    if proto == "encrypted-hls" || (proto.is_empty() && desc.contains("encrypted-hls")) {
         return StreamEncryption::HlsAes128;
     }
     if desc.contains("encrypted")
@@ -286,7 +325,7 @@ pub fn classify_transcoding(protocol: &str, url: &str) -> StreamEncryption {
     if proto == "progressive" {
         return StreamEncryption::Progressive;
     }
-    if proto == "hls" || proto.is_empty() {
+    if proto == "hls" || (proto.is_empty() && !url_lower.is_empty()) {
         return StreamEncryption::HlsPlain;
     }
     StreamEncryption::UnsupportedDrm
@@ -612,5 +651,101 @@ mod tests {
         assert_eq!(parsed.len(), 32);
         assert_eq!(parsed.first().map(String::as_str), Some("tag1"));
         assert_eq!(parsed.last().map(String::as_str), Some("tag32"));
+    }
+
+    #[test]
+    fn excludes_opus_from_native_playable() {
+        assert_eq!(
+            classify_transcoding_format(
+                "hls",
+                "audio/ogg; codecs=\"opus\"",
+                "aac_160k",
+                "https://api-v2.soundcloud.com/media/1/stream/hls",
+            ),
+            StreamEncryption::UnsupportedDrm
+        );
+        assert_eq!(
+            classify_transcoding_format(
+                "hls",
+                "audio/ogg",
+                "opus_0_0",
+                "https://api-v2.soundcloud.com/media/1/stream/hls",
+            ),
+            StreamEncryption::UnsupportedDrm
+        );
+
+        let opus_only = Track {
+            id: 42,
+            title: "Opus Only".to_string(),
+            media: Some(TrackMedia {
+                transcodings: vec![Transcoding {
+                    url: "https://api-v2.soundcloud.com/media/42/stream/hls".to_string(),
+                    preset: "opus_0_0".to_string(),
+                    format: Some(TranscodingFormat {
+                        protocol: "hls".to_string(),
+                        mime_type: "audio/ogg; codecs=\"OPUS\"".to_string(),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        let summary = opus_only.transcoding_summary();
+        assert!(!summary.has_native_playable);
+        assert_eq!(summary.hls_plain, 0);
+        assert_eq!(summary.unsupported_drm, 1);
+    }
+
+    #[test]
+    fn classifies_empty_protocol_encrypted_hls_and_rejects_blank_url() {
+        assert_eq!(
+            classify_transcoding("", "https://api-v2.soundcloud.com/media/1/stream/encrypted-hls"),
+            StreamEncryption::HlsAes128
+        );
+        assert_eq!(classify_transcoding("", ""), StreamEncryption::UnsupportedDrm);
+        assert_eq!(classify_transcoding("", "   "), StreamEncryption::UnsupportedDrm);
+    }
+
+    #[test]
+    fn drm_only_track_with_empty_direct_url_is_not_native_playable() {
+        let track = Track {
+            id: 77,
+            title: "DRM With Blank Direct".to_string(),
+            hls_aac_160_url: Some(String::new()),
+            hls_aac_96_url: Some("   ".to_string()),
+            media: Some(TrackMedia {
+                transcodings: vec![
+                    Transcoding {
+                        url: "https://api-v2.soundcloud.com/media/77/stream/ctr-encrypted-hls"
+                            .to_string(),
+                        format: Some(TranscodingFormat {
+                            protocol: "ctr-encrypted-hls".to_string(),
+                            mime_type: "audio/mp4".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    Transcoding {
+                        url: "   ".to_string(),
+                        format: Some(TranscodingFormat {
+                            protocol: "hls".to_string(),
+                            mime_type: "audio/mp4".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let summary = track.transcoding_summary();
+        assert!(!summary.has_native_playable);
+        assert_eq!(summary.hls_plain, 0);
+        assert_eq!(summary.widevine_drm, 1);
+
+        let non_http = Track {
+            hls_aac_160_url: Some("ftp://example.com/a.m3u8".to_string()),
+            hls_aac_96_url: None,
+            ..track
+        };
+        assert!(!non_http.transcoding_summary().has_native_playable);
     }
 }

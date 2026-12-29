@@ -10,7 +10,10 @@ use sc_auth::{AuthError, AuthSession, CredentialStore, refresh::refresh_oauth_to
 use thiserror::Error;
 use url::Url;
 
-pub use client_id::{ClientIdPool, DiscoveredClientId, discover_client_id_from_bundles};
+pub use client_id::{
+    ClientIdPool, DiscoveredClientId, discover_client_id_from_bundles,
+    discover_client_ids_from_bundles,
+};
 pub use stream_cache::SignedStreamCache;
 
 pub const API_V2_HOST: &str = "api-v2.soundcloud.com";
@@ -22,7 +25,17 @@ pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKi
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const MAX_AUTH_ATTEMPTS: usize = 4;
+const MAX_REQUEST_STEPS: usize = 10;
+const MAX_BUNDLE_CANDIDATES: usize = 5;
+const TRANSIENT_BACKOFF_MS: [u64; 2] = [300, 1000];
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TestEndpoints {
+    pub api_base: String,
+    pub refresh_url: String,
+    pub discover_url: String,
+}
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -96,6 +109,8 @@ pub struct ScClient<S: CredentialStore> {
     client_ids: ClientIdPool,
     stream_cache: SignedStreamCache,
     user_agent: String,
+    #[cfg(test)]
+    test_endpoints: Option<TestEndpoints>,
 }
 
 impl<S: CredentialStore> ScClient<S> {
@@ -125,7 +140,103 @@ impl<S: CredentialStore> ScClient<S> {
             client_ids,
             stream_cache: SignedStreamCache::default(),
             user_agent,
+            #[cfg(test)]
+            test_endpoints: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoints(mut self, endpoints: TestEndpoints) -> Self {
+        self.test_endpoints = Some(endpoints);
+        self
+    }
+
+    pub fn invalidate_stream_cache(&mut self, track_id: u64) {
+        self.stream_cache.invalidate_track(track_id);
+    }
+
+    fn persist_session(&self) {
+        if let Err(err) = self.store.save(&self.session) {
+            eprintln!("sc-api: failed to persist session: {err}");
+        }
+    }
+
+    fn persist_client_id_and_version(&mut self, cid: &str) {
+        let mut dirty = false;
+        if self.session.meta.client_id.as_deref() != Some(cid) {
+            self.session.meta.client_id = Some(cid.to_string());
+            dirty = true;
+        }
+        if let Some(av) = self.client_ids.app_version()
+            && self.session.meta.app_version.as_deref() != Some(av)
+        {
+            self.session.meta.app_version = Some(av.to_string());
+            dirty = true;
+        }
+        if dirty {
+            self.persist_session();
+        }
+    }
+
+    async fn discover_candidates(&self) -> Result<Vec<DiscoveredClientId>, ApiError> {
+        #[cfg(test)]
+        if let Some(ref ep) = self.test_endpoints {
+            return client_id::discover_client_ids_from_test_url(
+                &self.http,
+                &ep.discover_url,
+                &self.user_agent,
+                self.client_ids.rejected(),
+                MAX_BUNDLE_CANDIDATES,
+            )
+            .await;
+        }
+        discover_client_ids_from_bundles(
+            &self.http,
+            &self.user_agent,
+            self.client_ids.rejected(),
+            MAX_BUNDLE_CANDIDATES,
+        )
+        .await
+    }
+
+    async fn refresh_token(&self) -> Result<sc_auth::refresh::RefreshOutcome, AuthError> {
+        #[cfg(test)]
+        if let Some(ref ep) = self.test_endpoints {
+            return sc_auth::refresh::refresh_oauth_token_at(
+                &self.http,
+                &ep.refresh_url,
+                &self.session,
+                &self.user_agent,
+            )
+            .await;
+        }
+        refresh_oauth_token(&self.http, &self.session, &self.user_agent).await
+    }
+
+    fn build_request_url(
+        &self,
+        path_or_url: &str,
+        cid: &str,
+        extra_query: &[(&str, String)],
+    ) -> Result<Url, ApiError> {
+        #[cfg(test)]
+        if let Some(ref ep) = self.test_endpoints {
+            return build_test_url(
+                &ep.api_base,
+                path_or_url,
+                cid,
+                self.client_ids.app_version(),
+                &self.session.meta.app_locale,
+                extra_query,
+            );
+        }
+        build_api_v2_url(
+            path_or_url,
+            cid,
+            self.client_ids.app_version(),
+            &self.session.meta.app_locale,
+            extra_query,
+        )
     }
 
     pub fn http(&self) -> &Client {
@@ -179,15 +290,19 @@ impl<S: CredentialStore> ScClient<S> {
         if let Some(cid) = self.client_ids.active() {
             return Ok(cid.to_string());
         }
-        let discovered = discover_client_id_from_bundles(
-            &self.http,
-            &self.user_agent,
-            self.client_ids.rejected(),
-        )
-        .await?;
-        self.client_ids
-            .set_active(discovered.client_id.clone(), discovered.app_version);
-        Ok(discovered.client_id)
+        if let Some((next_cid, next_av)) = self.client_ids.pop_next_candidate() {
+            self.client_ids.set_active(next_cid.clone(), next_av);
+            self.persist_client_id_and_version(&next_cid);
+            return Ok(next_cid);
+        }
+        let candidates = self.discover_candidates().await?;
+        self.client_ids.enqueue_candidates(candidates);
+        let Some((cid, av)) = self.client_ids.pop_next_candidate() else {
+            return Err(ApiError::ClientIdMissing);
+        };
+        self.client_ids.set_active(cid.clone(), av);
+        self.persist_client_id_and_version(&cid);
+        Ok(cid)
     }
 
     fn build_headers(&self, include_auth: bool) -> Result<HeaderMap, ApiError> {
@@ -234,27 +349,51 @@ impl<S: CredentialStore> ScClient<S> {
         include_auth: bool,
         global_auth_recovery: bool,
     ) -> Result<ApiRawResponse, ApiError> {
-        let mut client_id_rotated = false;
         let mut oauth_refreshed = false;
+        let mut jwt_fallback_tried = false;
+        let mut bundle_discovery_tried = false;
+        let mut transient_retries = 0usize;
+        let mut original_cid: Option<String> = None;
 
-        for _attempt in 0..MAX_AUTH_ATTEMPTS {
+        for _attempt in 0..MAX_REQUEST_STEPS {
             let cid = self.ensure_client_id().await?;
-            let url = build_api_v2_url(
-                path_or_url,
-                &cid,
-                self.client_ids.app_version(),
-                &self.session.meta.app_locale,
-                extra_query,
-            )?;
+            let url = self.build_request_url(path_or_url, &cid, extra_query)?;
             let headers = self.build_headers(include_auth)?;
-            let resp = self
+            let resp = match self
                 .http
                 .request(method.clone(), url)
                 .headers(headers)
                 .send()
                 .await
-                .map_err(|e| ApiError::Network(e.to_string()))?;
-            let raw = classify_response(resp).await?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if method == Method::GET && transient_retries < TRANSIENT_BACKOFF_MS.len() {
+                        tokio::time::sleep(Duration::from_millis(
+                            TRANSIENT_BACKOFF_MS[transient_retries],
+                        ))
+                        .await;
+                        transient_retries += 1;
+                        continue;
+                    }
+                    return Err(ApiError::Network(e.without_url().to_string()));
+                }
+            };
+            let raw = match classify_response(resp).await {
+                Ok(r) => r,
+                Err(ApiError::Network(msg)) => {
+                    if method == Method::GET && transient_retries < TRANSIENT_BACKOFF_MS.len() {
+                        tokio::time::sleep(Duration::from_millis(
+                            TRANSIENT_BACKOFF_MS[transient_retries],
+                        ))
+                        .await;
+                        transient_retries += 1;
+                        continue;
+                    }
+                    return Err(ApiError::Network(msg));
+                }
+                Err(err) => return Err(err),
+            };
 
             if raw.datadome_challenge {
                 // NEVER blind-retry DataDome challenges.
@@ -266,35 +405,25 @@ impl<S: CredentialStore> ScClient<S> {
             }
 
             if (200..300).contains(&raw.status) {
+                self.persist_client_id_and_version(&cid);
                 return Ok(raw);
             }
             if raw.status == 404 {
                 return Err(ApiError::NotFound(path_or_url.to_string()));
             }
+            if method == Method::GET
+                && (raw.status == 429 || (500..=504).contains(&raw.status))
+                && transient_retries < TRANSIENT_BACKOFF_MS.len()
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    TRANSIENT_BACKOFF_MS[transient_retries],
+                ))
+                .await;
+                transient_retries += 1;
+                continue;
+            }
             if raw.status == 401 && global_auth_recovery {
-                if !client_id_rotated {
-                    client_id_rotated = true;
-                    let failed = cid.clone();
-                    self.client_ids.mark_global_failure(&failed, true);
-                    if let Some(tok) = self.session.oauth_token.clone()
-                        && self.client_ids.try_jwt_fallback(&tok).is_some()
-                    {
-                        continue;
-                    }
-                    if let Ok(disc) = discover_client_id_from_bundles(
-                        &self.http,
-                        &self.user_agent,
-                        self.client_ids.rejected(),
-                    )
-                    .await
-                    {
-                        self.client_ids
-                            .set_active(disc.client_id, disc.app_version);
-                        continue;
-                    }
-                    // Restore failed client_id if discovery found nothing better.
-                    self.client_ids.set_active(failed, None);
-                }
+                // Refresh OAuth FIRST before blacklisting/rotating client_id.
                 if include_auth
                     && !oauth_refreshed
                     && (self.session.is_logged_in()
@@ -305,11 +434,26 @@ impl<S: CredentialStore> ScClient<S> {
                             .is_some_and(|s| !s.trim().is_empty()))
                 {
                     oauth_refreshed = true;
-                    match refresh_oauth_token(&self.http, &self.session, &self.user_agent).await {
-                        Ok(outcome) if outcome.ok || outcome.token_changed => {
-                            self.session = outcome.updated_session;
-                            let _ = self.store.save(&self.session);
-                            continue;
+                    match self.refresh_token().await {
+                        Ok(outcome) => {
+                            let has_non_empty_token = outcome
+                                .updated_session
+                                .oauth_token
+                                .as_deref()
+                                .is_some_and(|t| !t.trim().is_empty());
+                            if outcome.token_changed && has_non_empty_token {
+                                self.session = outcome.updated_session;
+                                if let Some(new_cid) = self.session.effective_client_id()
+                                    && !self.client_ids.rejected().contains(&new_cid)
+                                {
+                                    self.client_ids.set_active(
+                                        new_cid,
+                                        self.session.meta.app_version.clone(),
+                                    );
+                                }
+                                self.persist_session();
+                                continue;
+                            }
                         }
                         Err(AuthError::ChallengeRequired {
                             status,
@@ -322,8 +466,42 @@ impl<S: CredentialStore> ScClient<S> {
                                 challenge_url,
                             });
                         }
-                        _ => {}
+                        Err(err) => {
+                            eprintln!("sc-api: oauth refresh failed: {err}");
+                        }
                     }
+                }
+
+                if original_cid.is_none() {
+                    original_cid = Some(cid.clone());
+                }
+                self.client_ids.mark_global_failure(&cid, true);
+
+                if !jwt_fallback_tried {
+                    jwt_fallback_tried = true;
+                    if let Some(tok) = self.session.oauth_token.clone()
+                        && self.client_ids.try_jwt_fallback(&tok).is_some()
+                    {
+                        continue;
+                    }
+                }
+                if let Some((next_cid, next_av)) = self.client_ids.pop_next_candidate() {
+                    self.client_ids.set_active(next_cid, next_av);
+                    continue;
+                }
+                if !bundle_discovery_tried {
+                    bundle_discovery_tried = true;
+                    if let Ok(candidates) = self.discover_candidates().await {
+                        self.client_ids.enqueue_candidates(candidates);
+                        if let Some((next_cid, next_av)) = self.client_ids.pop_next_candidate() {
+                            self.client_ids.set_active(next_cid, next_av);
+                            continue;
+                        }
+                    }
+                }
+                // Restore original client_id if rotation found nothing better.
+                if let Some(orig) = original_cid {
+                    self.client_ids.set_active(orig, None);
                 }
                 return Err(ApiError::Unauthorized);
             }
@@ -416,7 +594,7 @@ async fn classify_response(resp: Response) -> Result<ApiRawResponse, ApiError> {
     let body_text = resp
         .text()
         .await
-        .map_err(|e| ApiError::Network(e.to_string()))?;
+        .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
     let challenge_url = serde_json::from_str::<serde_json::Value>(&body_text)
         .ok()
         .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_string));
@@ -432,8 +610,179 @@ async fn classify_response(resp: Response) -> Result<ApiRawResponse, ApiError> {
 }
 
 #[cfg(test)]
+fn build_test_url(
+    api_base: &str,
+    path_or_url: &str,
+    client_id: &str,
+    app_version: Option<&str>,
+    app_locale: &str,
+    extra_query: &[(&str, String)],
+) -> Result<Url, ApiError> {
+    let base = api_base.trim_end_matches('/');
+    let rewritten = if let Some(rest) =
+        path_or_url.strip_prefix(&format!("https://{API_V2_HOST}"))
+    {
+        format!("{base}{rest}")
+    } else if path_or_url.starts_with(base) {
+        path_or_url.to_string()
+    } else if path_or_url.starts_with("https://") || path_or_url.starts_with("http://") {
+        return Err(ApiError::InvalidUrl(format!(
+            "refused unexpected test URL: {path_or_url}"
+        )));
+    } else {
+        format!("{base}/{}", path_or_url.trim_start_matches('/'))
+    };
+    let mut url = Url::parse(&rewritten).map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
+    let kept_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            if k.eq_ignore_ascii_case("client_id") {
+                return false;
+            }
+            if app_version.is_some_and(|s| !s.is_empty()) && k.eq_ignore_ascii_case("app_version") {
+                return false;
+            }
+            true
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let existing_lower: std::collections::HashSet<String> = kept_pairs
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    url.set_query(None);
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in &kept_pairs {
+            pairs.append_pair(k, v);
+        }
+        pairs.append_pair("client_id", client_id);
+        if let Some(av) = app_version.filter(|s| !s.is_empty()) {
+            pairs.append_pair("app_version", av);
+        }
+        if !app_locale.is_empty() && !existing_lower.contains("app_locale") {
+            pairs.append_pair("app_locale", app_locale);
+        }
+        for (k, v) in extra_query {
+            if !existing_lower.contains(&k.to_ascii_lowercase()) {
+                pairs.append_pair(k, v);
+            }
+        }
+    }
+    Ok(url)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use sc_auth::{MemoryCredentialStore, SessionMeta};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    pub(crate) struct MockResp {
+        pub(crate) status: u16,
+        pub(crate) headers: Vec<(String, String)>,
+        pub(crate) body: String,
+    }
+
+    impl MockResp {
+        pub(crate) fn json(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: body.into(),
+            }
+        }
+    }
+
+    pub(crate) async fn spawn_mock_server<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(String, String, usize) -> MockResp + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_conn = Arc::clone(&seen_bg);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req_text.lines().next().unwrap_or("").to_string();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let idx = {
+                        let mut guard = seen_conn.lock().unwrap();
+                        let i = guard.len();
+                        guard.push(format!("{path}\n{req_text}"));
+                        i
+                    };
+                    let resp = handler(path, req_text, idx);
+                    let mut wire = format!(
+                        "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp.status,
+                        resp.body.len()
+                    );
+                    for (k, v) in resp.headers {
+                        wire.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    wire.push_str("\r\n");
+                    wire.push_str(&resp.body);
+                    let _ = sock.write_all(wire.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), seen)
+    }
+
+    fn b64url_no_pad(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn fake_jwt(payload: &str) -> String {
+        format!(
+            "{}.{}.sig",
+            b64url_no_pad(br#"{"alg":"HS256"}"#),
+            b64url_no_pad(payload.as_bytes())
+        )
+    }
+
+    #[test]
+    fn sc_client_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ScClient<MemoryCredentialStore>>();
+    }
 
     #[test]
     fn datadome_challenge_detection_matches_extension_rules() {
@@ -473,5 +822,237 @@ mod tests {
         assert!(pairs.contains(&("client_id".to_string(), "newcid99".to_string())));
         assert!(pairs.contains(&("app_version".to_string(), "222".to_string())));
         assert!(pairs.contains(&("offset".to_string(), "20".to_string())));
+    }
+
+    #[tokio::test]
+    async fn request_json_401_refreshes_oauth_first_without_blacklisting_client_id() {
+        let old_tok = fake_jwt(r#"{"client_id":"validClientId_000001","sub":"old"}"#);
+        let new_tok = fake_jwt(r#"{"client_id":"validClientId_000001","sub":"new"}"#);
+        let new_tok_srv = new_tok.clone();
+        let (base, seen) = spawn_mock_server(move |path, req, _| {
+            if path.starts_with("/refresh") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        (
+                            "Set-Cookie".to_string(),
+                            format!("oauth_token={new_tok_srv}; Path=/"),
+                        ),
+                    ],
+                    body: "{}".to_string(),
+                };
+            }
+            if path.starts_with("/discover") {
+                panic!("should not scrape bundles when OAuth refresh fixes 401");
+            }
+            if req.contains(&format!("OAuth {new_tok_srv}")) {
+                MockResp::json(200, r#"{"ok":true}"#)
+            } else {
+                MockResp::json(401, "{}")
+            }
+        })
+        .await;
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(old_tok),
+            refresh_cookies: Some("oauth_refresh_token=r1".to_string()),
+            meta: SessionMeta {
+                client_id: Some("validClientId_000001".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store.clone()).unwrap().with_test_endpoints(TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        });
+
+        let raw = client
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        assert_eq!(client.client_id(), Some("validClientId_000001"));
+        assert!(!client.client_ids.rejected().contains("validClientId_000001"));
+        assert_eq!(
+            store.load().unwrap().oauth_token.as_deref(),
+            Some(new_tok.as_str())
+        );
+        assert!(seen.lock().unwrap().iter().any(|s| s.starts_with("/refresh")));
+    }
+
+    #[tokio::test]
+    async fn token_changed_false_on_200_refresh_does_not_overwrite_session() {
+        let orig_tok = fake_jwt(r#"{"client_id":"cidA_111111111111"}"#);
+        let (base, _) = spawn_mock_server(move |path, _, _| {
+            if path.starts_with("/refresh") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("Set-Cookie".to_string(), "oauth_token=; Max-Age=0".to_string()),
+                    ],
+                    body: "{}".to_string(),
+                };
+            }
+            MockResp::json(401, "{}")
+        })
+        .await;
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(orig_tok.clone()),
+            refresh_cookies: Some("oauth_refresh_token=r1".to_string()),
+            meta: SessionMeta {
+                client_id: Some("cidA_111111111111".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store.clone()).unwrap().with_test_endpoints(TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        });
+
+        let err = client
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unauthorized));
+        assert_eq!(
+            store.load().unwrap().oauth_token.as_deref(),
+            Some(orig_tok.as_str())
+        );
+        assert_eq!(
+            client.session().oauth_token.as_deref(),
+            Some(orig_tok.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn rotates_stale_meta_to_stale_jwt_to_bundle_candidate_and_persists() {
+        let base_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_for_srv = Arc::clone(&base_slot);
+        let (base, seen) = spawn_mock_server(move |path, _, _| {
+            let b = base_for_srv.lock().unwrap().clone();
+            if path.starts_with("/refresh") {
+                return MockResp::json(200, "{}");
+            }
+            if path.starts_with("/discover") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+                    body: format!(
+                        r#"<script>__sc_version="999999"</script><script src="{b}/app.js"></script>"#
+                    ),
+                };
+            }
+            if path.starts_with("/app.js") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![("Content-Type".to_string(), "application/javascript".to_string())],
+                    body: r#"const cfg={client_id:"bundleClientId_CCCCCCCC"};"#.to_string(),
+                };
+            }
+            if path.contains("client_id=bundleClientId_CCCCCCCC") {
+                MockResp::json(200, r#"{"ok":true}"#)
+            } else {
+                MockResp::json(401, "{}")
+            }
+        })
+        .await;
+        *base_slot.lock().unwrap() = base.clone();
+
+        let jwt_b = fake_jwt(r#"{"client_id":"jwtClientId_BBBBBBBB"}"#);
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(jwt_b),
+            meta: SessionMeta {
+                client_id: Some("metaClientId_AAAAAAAA".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store.clone()).unwrap().with_test_endpoints(TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        });
+
+        let raw = client
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(raw.status, 200);
+        let reqs: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.lines().next().unwrap_or("").to_string())
+            .filter(|p| p.starts_with("/me"))
+            .collect();
+        assert!(reqs.iter().any(|p| p.contains("client_id=metaClientId_AAAAAAAA")));
+        assert!(reqs.iter().any(|p| p.contains("client_id=jwtClientId_BBBBBBBB")));
+        assert!(reqs.iter().any(|p| p.contains("client_id=bundleClientId_CCCCCCCC")));
+
+        let saved = store.load().unwrap();
+        assert_eq!(saved.meta.client_id.as_deref(), Some("bundleClientId_CCCCCCCC"));
+        assert_eq!(saved.meta.app_version.as_deref(), Some("999999"));
+    }
+
+    #[tokio::test]
+    async fn retries_get_on_503_and_never_retries_datadome_challenge() {
+        let (base, seen) = spawn_mock_server(move |path, _, _| {
+            if path.starts_with("/flaky") {
+                static HIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if HIT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return MockResp::json(503, "busy");
+                }
+                return MockResp::json(200, r#"{"recovered":true}"#);
+            }
+            MockResp {
+                status: 403,
+                headers: vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("x-dd-b".to_string(), "2".to_string()),
+                ],
+                body: r#"{"url":"https://geo.captcha-delivery.com/captcha/?t=fe"}"#.to_string(),
+            }
+        })
+        .await;
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            meta: SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store).unwrap().with_test_endpoints(TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        });
+
+        let ok = client
+            .request_json(Method::GET, "/flaky", &[], false, false)
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(
+            seen.lock().unwrap().iter().filter(|s| s.starts_with("/flaky")).count(),
+            2
+        );
+
+        let err = client
+            .request_json(Method::GET, "/dd", &[], false, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::ChallengeRequired { status: 403, .. }));
+        assert_eq!(
+            seen.lock().unwrap().iter().filter(|s| s.starts_with("/dd")).count(),
+            1
+        );
     }
 }

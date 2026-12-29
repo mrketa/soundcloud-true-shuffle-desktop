@@ -5,7 +5,7 @@ use reqwest::header::{ACCEPT, COOKIE, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 
 use crate::{
     AuthError, AuthSession, MAX_SECRET_BLOB_UTF16_BYTES, extract_jwt_client_id,
-    parse_set_cookie_pairs,
+    is_refresh_cookie_name, parse_set_cookie_pairs,
 };
 
 const REFRESH_ENDPOINT: &str = "https://soundcloud.com/n/api/refresh-token";
@@ -23,8 +23,17 @@ pub async fn refresh_oauth_token(
     session: &AuthSession,
     user_agent: &str,
 ) -> Result<RefreshOutcome, AuthError> {
+    refresh_oauth_token_at(http, REFRESH_ENDPOINT, session, user_agent).await
+}
+
+pub async fn refresh_oauth_token_at(
+    http: &Client,
+    endpoint: &str,
+    session: &AuthSession,
+    user_agent: &str,
+) -> Result<RefreshOutcome, AuthError> {
     let mut req = http
-        .post(REFRESH_ENDPOINT)
+        .post(endpoint)
         .header(ACCEPT, "application/json")
         .header(ORIGIN, "https://soundcloud.com")
         .header(REFERER, "https://soundcloud.com/")
@@ -52,7 +61,17 @@ pub async fn refresh_oauth_token(
     let set_cookies = parse_set_cookie_pairs(resp.headers());
     let body_text = resp.text().await.unwrap_or_default();
 
-    let body_json: Option<serde_json::Value> = serde_json::from_str(&body_text).ok();
+    apply_refresh_response(status, x_dd_b, set_cookies, &body_text, session)
+}
+
+fn apply_refresh_response(
+    status: u16,
+    x_dd_b: Option<String>,
+    set_cookies: Vec<(String, String)>,
+    body_text: &str,
+    session: &AuthSession,
+) -> Result<RefreshOutcome, AuthError> {
+    let body_json: Option<serde_json::Value> = serde_json::from_str(body_text).ok();
     let challenge_url = body_json
         .as_ref()
         .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_string));
@@ -90,8 +109,7 @@ pub async fn refresh_oauth_token(
         match name.as_str() {
             "oauth_token" => updated.oauth_token = (!val.is_empty()).then_some(val),
             "datadome" => updated.datadome_cookie = (!val.is_empty()).then_some(val),
-            "oauth_refresh_token" | "sc_session" | "sc_session_id" | "sc_anonymous_id"
-            | "sc_tracking_anonymous_id" => {
+            n if is_refresh_cookie_name(n) => {
                 if val.is_empty() {
                     extra_cookies.remove(&name);
                 } else {
@@ -130,17 +148,132 @@ pub async fn refresh_oauth_token(
     }
     updated.refresh_cookies = (!rebuilt.is_empty()).then_some(rebuilt);
 
-    if updated.meta.client_id.is_none()
+    let token_changed = updated
+        .oauth_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+        && updated.oauth_token != prev_token;
+
+    if (token_changed || updated.meta.client_id.is_none())
         && let Some(tok) = updated.oauth_token.as_deref()
+        && let Some(jwt_cid) = extract_jwt_client_id(tok)
     {
-        updated.meta.client_id = extract_jwt_client_id(tok);
+        updated.meta.client_id = Some(jwt_cid);
     }
 
-    let token_changed = updated.oauth_token.is_some() && updated.oauth_token != prev_token;
     Ok(RefreshOutcome {
         status,
         ok: (200..300).contains(&status),
         token_changed,
         updated_session: updated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use crate::SessionMeta;
+
+    fn fake_jwt(payload: &str) -> String {
+        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let p = URL_SAFE_NO_PAD.encode(payload);
+        format!("{h}.{p}.sig")
+    }
+
+    #[test]
+    fn merges_rotated_refresh_cookies_and_updates_jwt_client_id_on_token_change() {
+        let old_tok = fake_jwt(r#"{"client_id":"oldClientId_123456"}"#);
+        let new_tok = fake_jwt(r#"{"client_id":"newClientId_987654"}"#);
+        let session = AuthSession {
+            oauth_token: Some(old_tok),
+            datadome_cookie: None,
+            refresh_cookies: Some("oauth_refresh_token=old_r; __Host-session=old_h".to_string()),
+            meta: SessionMeta {
+                client_id: Some("oldClientId_123456".to_string()),
+                ..Default::default()
+            },
+        };
+
+        let set_cookies = vec![
+            ("oauth_token".to_string(), new_tok.clone()),
+            ("sc_refresh_token".to_string(), "rot_ref_1".to_string()),
+            ("__Host-session".to_string(), "new_host_sess".to_string()),
+            ("sc_auth_xyz".to_string(), "auth_val_2".to_string()),
+            ("ignored_tracking".to_string(), "nope".to_string()),
+        ];
+
+        let outcome = apply_refresh_response(200, None, set_cookies, "{}", &session).unwrap();
+        assert!(outcome.ok);
+        assert!(outcome.token_changed);
+        assert_eq!(outcome.updated_session.oauth_token.as_deref(), Some(new_tok.as_str()));
+        assert_eq!(
+            outcome.updated_session.meta.client_id.as_deref(),
+            Some("newClientId_987654")
+        );
+
+        let cookies = outcome.updated_session.refresh_cookies.unwrap();
+        assert!(cookies.contains("oauth_refresh_token=old_r"));
+        assert!(cookies.contains("sc_refresh_token=rot_ref_1"));
+        assert!(cookies.contains("__Host-session=new_host_sess"));
+        assert!(cookies.contains("sc_auth_xyz=auth_val_2"));
+        assert!(!cookies.contains("ignored_tracking"));
+    }
+
+    #[test]
+    fn unchanged_or_cleared_token_reports_token_changed_false() {
+        let old_tok = fake_jwt(r#"{"client_id":"existingCid_123456"}"#);
+        let session = AuthSession {
+            oauth_token: Some(old_tok),
+            meta: SessionMeta {
+                client_id: Some("existingCid_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let cleared = apply_refresh_response(
+            200,
+            None,
+            vec![("oauth_token".to_string(), String::new())],
+            "{}",
+            &session,
+        )
+        .unwrap();
+        assert!(cleared.ok);
+        assert!(!cleared.token_changed);
+        assert_eq!(cleared.updated_session.oauth_token, None);
+
+        let same = apply_refresh_response(200, None, vec![], "{}", &session).unwrap();
+        assert!(same.ok);
+        assert!(!same.token_changed);
+        assert_eq!(
+            same.updated_session.meta.client_id.as_deref(),
+            Some("existingCid_123456")
+        );
+    }
+
+    #[test]
+    fn refresh_cookie_name_helper_matches_expected_names() {
+        for name in [
+            "oauth_refresh_token",
+            "sc_refresh_token",
+            "refresh_token",
+            "sc_session",
+            "sc_session_id",
+            "session",
+            "__Host-session",
+            "csrf_token",
+            "sc_anonymous_id",
+            "sc_tracking_anonymous_id",
+            "sc_auth",
+            "sc_auth_xyz",
+        ] {
+            assert!(is_refresh_cookie_name(name), "expected match for {name}");
+        }
+        assert!(!is_refresh_cookie_name("oauth_token"));
+        assert!(!is_refresh_cookie_name("datadome"));
+        assert!(!is_refresh_cookie_name("unrelated_cookie"));
+    }
 }

@@ -350,6 +350,22 @@ pub fn is_valid_client_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+pub fn is_refresh_cookie_name(name: &str) -> bool {
+    matches!(
+        name,
+        "oauth_refresh_token"
+            | "sc_refresh_token"
+            | "refresh_token"
+            | "sc_session"
+            | "sc_session_id"
+            | "session"
+            | "__Host-session"
+            | "csrf_token"
+            | "sc_anonymous_id"
+            | "sc_tracking_anonymous_id"
+    ) || name.starts_with("sc_auth")
+}
+
 pub fn mask_secret(secret: &str) -> String {
     if secret.is_empty() {
         return "<empty>".to_string();
