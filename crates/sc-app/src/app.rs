@@ -86,6 +86,105 @@ const SCRIPT_AUDIO_LEVELS_INTERVAL: Duration = Duration::from_millis(180);
 const COMPANION_DIAGNOSTICS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const SCRIPT_UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_SCRIPT_API_PORT: u16 = 38471;
+const MAX_CONSECUTIVE_AUTO_SKIPS: u32 = 5;
+const ACTIVE_LOAD_WATCHDOG: Duration = Duration::from_secs(25);
+const DRM_STARTUP_WATCHDOG: Duration = Duration::from_secs(20);
+const DRM_STALL_WATCHDOG: Duration = Duration::from_secs(15);
+
+type PlaybackApiClient = Arc<tokio::sync::Mutex<Option<ScClient<KeyringCredentialStore>>>>;
+
+fn new_playback_api_client() -> PlaybackApiClient {
+    Arc::new(tokio::sync::Mutex::new(
+        ScClient::new(KeyringCredentialStore::default()).ok(),
+    ))
+}
+
+fn invalidate_playback_stream_cache(
+    client: PlaybackApiClient,
+    rt: Option<&tokio::runtime::Handle>,
+    track_id: u64,
+) {
+    if let Ok(mut guard) = client.try_lock() {
+        if let Some(c) = guard.as_mut() {
+            c.invalidate_stream_cache(track_id);
+        }
+        return;
+    }
+    if let Some(handle) = rt {
+        handle.spawn(async move {
+            let mut guard = client.lock().await;
+            if let Some(c) = guard.as_mut() {
+                c.invalidate_stream_cache(track_id);
+            }
+        });
+    }
+}
+
+fn is_native_load_pending(
+    active_stream_loading_gen: Option<u64>,
+    pending_load_baseline: Option<u64>,
+) -> bool {
+    active_stream_loading_gen.is_some() || pending_load_baseline.is_some()
+}
+
+fn can_auto_skip_on_error(auto_advance: bool, consecutive_errors: u32, queue_len: usize) -> bool {
+    auto_advance && consecutive_errors < MAX_CONSECUTIVE_AUTO_SKIPS && queue_len > 1
+}
+
+fn should_mark_playback_progressed(playing: bool, pos_secs: f64) -> bool {
+    playing && pos_secs > 1.5
+}
+
+fn native_preload_window_secs(crossfade_duration_secs: f32) -> f64 {
+    (crossfade_duration_secs as f64 + 15.0).max(20.0)
+}
+
+fn is_stale_standby_response(
+    for_standby: bool,
+    request_id: u64,
+    active_request_id: u64,
+    generation: u64,
+    active_generation: u64,
+) -> bool {
+    for_standby && (request_id != active_request_id || generation != active_generation)
+}
+
+fn is_preload_deferred_error(err: &sc_audio::AudioError) -> bool {
+    matches!(err, sc_audio::AudioError::Device(msg) if msg.contains("transition active"))
+}
+
+fn compute_effective_crossfade_secs(
+    configured_secs: f32,
+    remaining_secs: f64,
+    dur_secs: f64,
+) -> Option<f32> {
+    if dur_secs < 2.0 || !remaining_secs.is_finite() || !dur_secs.is_finite() {
+        return None;
+    }
+    let eff = (configured_secs as f64)
+        .min(remaining_secs - 0.1)
+        .min(dur_secs * 0.5)
+        .max(0.1) as f32;
+    (eff >= 0.25).then_some(eff)
+}
+
+fn should_trigger_sleep_eot(
+    sleep_choice: SleepTimerChoice,
+    remaining_secs: f64,
+    dur_secs: f64,
+    decoder_eof_drained: bool,
+) -> bool {
+    sleep_choice == SleepTimerChoice::EndOfTrack
+        && (decoder_eof_drained || (dur_secs > 0.0 && remaining_secs <= 0.25))
+}
+
+fn should_trigger_native_eof(
+    remaining_secs: f64,
+    dur_secs: f64,
+    decoder_eof_drained: bool,
+) -> bool {
+    decoder_eof_drained || (dur_secs > 0.0 && remaining_secs <= 0.05)
+}
 
 enum UpdateStage {
     Idle,
@@ -283,14 +382,16 @@ pub enum Message {
     SeekFraction(f32),
     StreamResolved {
         track: Track,
-        stream: sc_model::ResolvedStream,
+        streams: Vec<sc_model::ResolvedStream>,
         for_standby: bool,
         generation: u64,
+        request_id: u64,
     },
     StreamResolveFailed {
         track: Track,
         for_standby: bool,
         generation: u64,
+        request_id: u64,
         drm_only: bool,
         error: String,
     },
@@ -640,6 +741,7 @@ pub struct App {
     platform: Option<PlatformHandle>,
     rt_handle: Option<tokio::runtime::Handle>,
     http: reqwest::Client,
+    playback_api_client: PlaybackApiClient,
     engine: Option<AudioEngine>,
     active_backend: ActiveBackend,
     drm_deck: DrmDeck,
@@ -693,6 +795,18 @@ pub struct App {
     playback_generation: u64,
     standby_track_id: Option<u64>,
     standby_loading: bool,
+    standby_request_id: u64,
+    standby_failed_for: Option<(u64, u64)>,
+    active_stream_loading_gen: Option<u64>,
+    pending_load_baseline: Option<u64>,
+    active_load_started_at: Option<Instant>,
+    active_fallback_streams: Vec<sc_model::ResolvedStream>,
+    active_playback_progressed: bool,
+    consecutive_playback_errors: u32,
+    drm_load_started_at: Option<Instant>,
+    drm_last_progress_pos: f64,
+    drm_last_progress_at: Option<Instant>,
+    drm_user_paused: bool,
     crossfade_triggered_for_gen: Option<u64>,
     seek_base_secs: f64,
     engine_pos_at_seek: f64,
@@ -898,6 +1012,7 @@ impl App {
             platform,
             rt_handle: None,
             http,
+            playback_api_client: new_playback_api_client(),
             engine: None,
             active_backend: ActiveBackend::Native,
             drm_deck: DrmDeck::new(),
@@ -945,6 +1060,18 @@ impl App {
             playback_generation: 0,
             standby_track_id: None,
             standby_loading: false,
+            standby_request_id: 0,
+            standby_failed_for: None,
+            active_stream_loading_gen: None,
+            pending_load_baseline: None,
+            active_load_started_at: None,
+            active_fallback_streams: Vec::new(),
+            active_playback_progressed: false,
+            consecutive_playback_errors: 0,
+            drm_load_started_at: None,
+            drm_last_progress_pos: 0.0,
+            drm_last_progress_at: None,
+            drm_user_paused: false,
             crossfade_triggered_for_gen: None,
             seek_base_secs: 0.0,
             engine_pos_at_seek: 0.0,
@@ -1097,6 +1224,8 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let is_playing = self.is_playing();
+        let transition_active = self.is_swap_in_flight()
+            || is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline);
         let drm_active = self.active_backend == ActiveBackend::DrmWebView
             || self.drm_standby_track_id.is_some()
             || self.drm_fade_out_deadline.is_some();
@@ -1104,6 +1233,7 @@ impl App {
         let scripts_active =
             self.settings.scripts_enabled || self.companion_server.is_some();
         let has_active_timers = is_playing
+            || transition_active
             || self.toast.is_some()
             || self.sleep_deadline.is_some()
             || self.settings_dirty_at.is_some()
@@ -1115,6 +1245,7 @@ impl App {
         let tick_ms = if is_playing && scripts_active {
             200
         } else if is_playing
+            || transition_active
             || self.toast.is_some()
             || self.sleep_deadline.is_some()
             || self.settings_dirty_at.is_some()
@@ -1387,6 +1518,8 @@ impl App {
                 Ok(Some(me)) => {
                     crate::diagnostics::info("auth", "sign-in succeeded");
                     crate::diagnostics::record_breadcrumb("sign-in succeeded");
+                    self.playback_api_client = new_playback_api_client();
+                    self.refresh_drm_session_after_auth();
                     self.loaded_playlists.clear();
                     self.status_line = format!("Signed in as {}", me.username);
                     self.me = Some(me);
@@ -1440,6 +1573,8 @@ impl App {
                 match res {
                     Ok(msg) => {
                         crate::diagnostics::info("auth", "action window closed");
+                        self.playback_api_client = new_playback_api_client();
+                        self.refresh_drm_session_after_auth();
                         self.status_line = msg;
                     }
                     Err(err) => {
@@ -1622,6 +1757,7 @@ impl App {
                         let added =
                             self.queue
                                 .merge_source(SourceId::Playlist(pid), title.clone(), tracks);
+                        self.invalidate_standby();
                         let msg = format!("Merged '{title}' (+{added} tracks)");
                         self.status_line = msg.clone();
                         self.show_toast(msg);
@@ -1632,6 +1768,7 @@ impl App {
                             self.status_line = format!("Playlist '{title}' has no tracks");
                         } else {
                             self.cancel_dj_voice_overlay();
+                            self.consecutive_playback_errors = 0;
                             if force_shuffle {
                                 self.queue.set_shuffle_enabled(true);
                             }
@@ -1648,9 +1785,7 @@ impl App {
                             }
                             self.persist_queue();
                             let play_task = self
-                                .queue
-                                .current_track()
-                                .cloned()
+                                .pick_initial_playable_track()
                                 .map(|t| {
                                     self.maybe_cold_open_on_start(&t);
                                     self.start_playing_track(t)
@@ -1680,6 +1815,7 @@ impl App {
                         self.status_line = format!("Playlist '{title}' has no tracks");
                         return Task::none();
                     }
+                    self.consecutive_playback_errors = 0;
                     if force_shuffle {
                         self.queue.set_shuffle_enabled(true);
                     }
@@ -1692,9 +1828,7 @@ impl App {
                     }
                     self.persist_queue();
                     let play_task = self
-                        .queue
-                        .current_track()
-                        .cloned()
+                        .pick_initial_playable_track()
                         .map(|t| self.start_playing_track(t))
                         .unwrap_or_else(Task::none);
                     return Task::batch([play_task, self.queue_visible_queue_artwork_fetches()]);
@@ -1744,12 +1878,13 @@ impl App {
             Message::MergePlaylistPressed(pid) => {
                 self.context_menu = None;
                 if let Some(pl) = self.loaded_playlists.get(&pid) {
-                    let added = self.queue.merge_source(
-                        SourceId::Playlist(pid),
-                        pl.title.clone(),
-                        pl.tracks.clone(),
-                    );
-                    let msg = format!("Merged '{}' (+{added} tracks)", pl.title);
+                    let title = pl.title.clone();
+                    let tracks = pl.tracks.clone();
+                    let added = self
+                        .queue
+                        .merge_source(SourceId::Playlist(pid), title.clone(), tracks);
+                    self.invalidate_standby();
+                    let msg = format!("Merged '{title}' (+{added} tracks)");
                     self.status_line = msg.clone();
                     self.show_toast(msg);
                     self.persist_queue();
@@ -1977,6 +2112,7 @@ impl App {
                     self.status_line = "Nothing to play in this view".to_string();
                     return Task::none();
                 }
+                self.consecutive_playback_errors = 0;
                 if force_shuffle {
                     self.queue.set_shuffle_enabled(true);
                 }
@@ -1994,7 +2130,12 @@ impl App {
                     }
                 }
                 self.persist_queue();
-                if let Some(track) = self.queue.current_track().cloned() {
+                let start_track = if start_id.is_none() {
+                    self.pick_initial_playable_track()
+                } else {
+                    self.queue.current_track().cloned()
+                };
+                if let Some(track) = start_track {
                     self.maybe_cold_open_on_start(&track);
                     return self.start_playing_track(track);
                 }
@@ -2011,6 +2152,7 @@ impl App {
                         .queue
                         .optimize_upcoming_for_dj(self.settings.dj_archetype);
                 }
+                self.invalidate_standby();
                 let msg = format!("Merged '{label}' (+{added} tracks)");
                 self.status_line = msg.clone();
                 self.show_toast(msg);
@@ -2023,6 +2165,7 @@ impl App {
             Message::PlayTrackInQueue(idx) => {
                 self.context_menu = None;
                 self.cancel_dj_voice_overlay();
+                self.consecutive_playback_errors = 0;
                 if let Some(track) = self.queue.jump_to(idx).cloned() {
                     self.persist_queue();
                     return Task::batch([
@@ -2036,9 +2179,7 @@ impl App {
                 self.context_menu = None;
                 let title = track.title.clone();
                 if self.queue.play_next(track) {
-                    self.standby_track_id = None;
-                    self.standby_loading = false;
-                    self.cancel_drm_standby();
+                    self.invalidate_standby();
                     self.status_line = format!("Queued next: {title}");
                     self.show_toast(format!("Play next: {}", truncate_chars(&title, 28)));
                     self.persist_queue();
@@ -2050,36 +2191,73 @@ impl App {
                 Task::none()
             }
             Message::TogglePlayPause => {
+                if let Some(notice) = self.playback_notice.clone() {
+                    self.consecutive_playback_errors = 0;
+                    let retry_track = match notice {
+                        PlaybackNotice::DrmProtected(t)
+                        | PlaybackNotice::StreamError { track: t, .. } => t,
+                    };
+                    return self.start_playing_track(retry_track);
+                }
                 if self.active_backend == ActiveBackend::DrmWebView {
                     if self.drm_telemetry.playing {
+                        self.drm_user_paused = true;
                         self.drm_deck.pause();
                         self.drm_telemetry.playing = false;
                         if let Some(engine) = &self.engine {
                             let _ = engine.pause();
                         }
                         self.status_line = "Paused".to_string();
-                    } else if self.current_track.is_some() {
+                    } else if let Some(track) = self.current_track.clone() {
+                        self.consecutive_playback_errors = 0;
+                        if !self.drm_deck.is_running() {
+                            return self.start_playing_track(track);
+                        }
+                        self.drm_user_paused = false;
+                        self.drm_load_started_at = Some(Instant::now());
+                        self.drm_last_progress_pos = self.drm_telemetry.position_secs;
+                        self.drm_last_progress_at = Some(Instant::now());
                         self.drm_deck.play();
                         self.drm_telemetry.playing = true;
                         self.status_line = "Playing (DRM)".to_string();
                     } else if let Some(track) = self.queue.current_track().cloned() {
+                        self.consecutive_playback_errors = 0;
                         return self.start_playing_track(track);
                     }
                     self.push_platform_now_playing(true);
                     return Task::none();
                 }
                 if let Some(engine) = &self.engine {
-                    if engine.telemetry().playing {
+                    let tel = engine.telemetry();
+                    if tel.playing {
                         let _ = engine.pause();
                         if self.drm_fade_out_deadline.is_some() || self.drm_telemetry.playing {
                             self.drm_deck.pause();
                             self.drm_telemetry.playing = false;
                         }
                         self.status_line = "Paused".to_string();
-                    } else if self.current_track.is_some() {
+                    } else if let Some(track) = self.current_track.clone() {
+                        if is_native_load_pending(
+                            self.active_stream_loading_gen,
+                            self.pending_load_baseline,
+                        ) {
+                            return Task::none();
+                        }
+                        let dur_secs = track.duration as f64 / 1000.0;
+                        let near_end =
+                            dur_secs > 0.0 && self.active_position_secs() >= dur_secs - 0.3;
+                        if tel.load_seq == 0
+                            || engine.active_decoder_eof()
+                            || engine.active_decoder_failed().is_some()
+                            || near_end
+                        {
+                            self.consecutive_playback_errors = 0;
+                            return self.start_playing_track(track);
+                        }
                         let _ = engine.resume();
                         self.status_line = "Playing".to_string();
                     } else if let Some(track) = self.queue.current_track().cloned() {
+                        self.consecutive_playback_errors = 0;
                         return self.start_playing_track(track);
                     }
                     self.push_platform_now_playing(true);
@@ -2088,6 +2266,7 @@ impl App {
             }
             Message::PrevPressed => {
                 self.cancel_dj_voice_overlay();
+                self.consecutive_playback_errors = 0;
                 if let Some(track) = self.queue.go_prev().cloned() {
                     self.persist_queue();
                     return self.start_playing_track(track);
@@ -2096,6 +2275,7 @@ impl App {
             }
             Message::NextPressed => {
                 self.cancel_dj_voice_overlay();
+                self.consecutive_playback_errors = 0;
                 let drm_policy = self.effective_shuffle_drm_policy();
                 let Some(next) = self.queue.advance_next(drm_policy).cloned() else {
                     return Task::none();
@@ -2124,14 +2304,29 @@ impl App {
                         .engine
                         .as_ref()
                         .is_some_and(|e| e.has_standby_decoder())
-                    && let Some(engine) = self.engine.as_mut()
                 {
-                    let baseline_preempts = engine.telemetry().preempt_swaps;
-                    let _ = engine.preempt_to_standby();
-                    self.swap_baseline_preempts = Some(baseline_preempts);
-                    self.swap_baseline_xfades = None;
-                    self.swap_started_at = Some(Instant::now());
-                    self.on_track_became_active(next, 0.0)
+                    if self.drm_fade_out_deadline.is_some() {
+                        self.stop_drm_deck_per_policy();
+                    }
+                    self.cancel_drm_standby();
+                    let preempt_ok = if let Some(engine) = self.engine.as_mut() {
+                        let baseline_preempts = engine.telemetry().preempt_swaps;
+                        if engine.preempt_to_standby().is_ok() {
+                            self.swap_baseline_preempts = Some(baseline_preempts);
+                            self.swap_baseline_xfades = None;
+                            self.swap_started_at = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if preempt_ok {
+                        self.on_track_became_active(next, 0.0)
+                    } else {
+                        self.start_playing_track(next)
+                    }
                 } else {
                     self.start_playing_track(next)
                 }
@@ -2149,35 +2344,82 @@ impl App {
                 if self.active_backend == ActiveBackend::DrmWebView {
                     self.drm_deck.seek(target_secs);
                     self.drm_telemetry.position_secs = target_secs;
+                    self.drm_last_progress_pos = target_secs;
+                    self.drm_last_progress_at = Some(Instant::now());
                     self.playhead_anim.snap(clamped);
                     self.push_platform_now_playing(true);
                     return Task::none();
                 }
+                if self.is_swap_in_flight()
+                    || is_native_load_pending(
+                        self.active_stream_loading_gen,
+                        self.pending_load_baseline,
+                    )
+                {
+                    return Task::none();
+                }
                 if let Some(engine) = &self.engine {
-                    let _ = engine.seek(target_secs);
-                    self.seek_base_secs = target_secs;
-                    self.engine_pos_at_seek = engine.telemetry().active_position_secs;
-                    self.last_persisted_secs = target_secs as u64;
-                    self.playhead_anim.snap(clamped);
-                    self.push_platform_now_playing(true);
+                    match engine.try_seek(target_secs) {
+                        Ok(true) => {
+                            self.seek_base_secs = target_secs;
+                            self.engine_pos_at_seek = engine.telemetry().active_position_secs;
+                            self.last_persisted_secs = target_secs as u64;
+                            self.playhead_anim.snap(clamped);
+                            self.push_platform_now_playing(true);
+                        }
+                        Ok(false) => {
+                            crate::diagnostics::record_breadcrumb(
+                                "seek ignored: active decoder unavailable or at EOF",
+                            );
+                        }
+                        Err(err) => {
+                            crate::diagnostics::warn(
+                                "audio",
+                                format!(
+                                    "seek failed: {}",
+                                    crate::diagnostics::redact_secrets(&err.to_string())
+                                ),
+                            );
+                        }
+                    }
                 }
                 Task::none()
             }
             Message::StreamResolved {
                 track,
-                stream,
+                streams,
                 for_standby,
                 generation,
+                request_id,
             } => {
+                if is_stale_standby_response(
+                    for_standby,
+                    request_id,
+                    self.standby_request_id,
+                    generation,
+                    self.playback_generation,
+                ) {
+                    return Task::none();
+                }
                 if for_standby {
                     self.standby_loading = false;
-                    if generation != self.playback_generation {
+                    self.queue.update_track(track.clone());
+                    let policy = self.effective_shuffle_drm_policy();
+                    if !self
+                        .queue
+                        .peek_next_playable(policy)
+                        .is_some_and(|n| n.id == track.id)
+                    {
                         return Task::none();
                     }
-                    if self.is_swap_in_flight() {
+                    if self.is_swap_in_flight() || self.active_stream_loading_gen.is_some() {
                         self.standby_track_id = None;
                         return Task::none();
                     }
+                    let Some(stream) = streams.into_iter().next() else {
+                        self.standby_failed_for = Some((self.playback_generation, track.id));
+                        return Task::none();
+                    };
                     let al_stats = self.load_auto_level_for(track.id);
                     if let Some(engine) = self.engine.as_mut() {
                         if let Err(err) = engine.preload_standby(
@@ -2185,13 +2427,19 @@ impl App {
                             AudioSource::Resolved(stream),
                             al_stats.as_ref(),
                         ) {
+                            let safe = crate::diagnostics::redact_secrets(&err.to_string());
                             crate::diagnostics::warn(
                                 "audio",
-                                format!("standby preload failed (track_id={}): {err}", track.id),
+                                format!("standby preload failed (track_id={}): {safe}", track.id),
                             );
-                            self.status_line = format!("Standby error: {err}");
+                            self.standby_track_id = None;
+                            if !is_preload_deferred_error(&err) {
+                                self.standby_failed_for =
+                                    Some((self.playback_generation, track.id));
+                            }
                         } else {
                             self.standby_track_id = Some(track.id);
+                            self.standby_failed_for = None;
                         }
                     }
                     return Task::none();
@@ -2200,49 +2448,130 @@ impl App {
                 if generation != self.playback_generation {
                     return Task::none();
                 }
+                self.active_stream_loading_gen = None;
+                self.active_load_started_at = None;
+                self.current_track = Some(track.clone());
+                self.queue.update_track(track.clone());
                 self.swap_baseline_xfades = None;
                 self.swap_baseline_preempts = None;
                 self.swap_started_at = None;
                 let al_stats = self.load_auto_level_for(track.id);
-                self.current_auto_level = al_stats;
+                self.current_auto_level = al_stats.clone();
+                let mut iter = streams.into_iter();
+                let mut last_err = None;
+                let mut invalidated = false;
+                let mut loaded = false;
                 if let Some(engine) = self.engine.as_mut() {
-                    if let Err(err) = engine.load_active(
-                        track.id,
-                        AudioSource::Resolved(stream),
-                        al_stats.as_ref(),
-                    ) {
-                        crate::diagnostics::error(
-                            "audio",
-                            format!("load_active failed (track_id={}): {err}", track.id),
-                        );
-                        self.status_line = format!("Playback error: {err}");
-                    } else {
-                        crate::diagnostics::record_breadcrumb(format!(
-                            "native playback started (track_id={})",
-                            track.id
-                        ));
-                        self.status_line =
-                            format!("Playing: {} — {}", track.artist_name(), track.title);
-                        self.seek_base_secs = 0.0;
-                        self.engine_pos_at_seek = 0.0;
-                        self.push_platform_now_playing(true);
+                    while let Some(candidate) = iter.next() {
+                        let load_baseline = engine.telemetry().load_seq;
+                        match engine.load_active(
+                            track.id,
+                            AudioSource::Resolved(candidate),
+                            al_stats.as_ref(),
+                        ) {
+                            Ok(()) => {
+                                self.pending_load_baseline = Some(load_baseline);
+                                self.active_load_started_at = Some(Instant::now());
+                                self.active_fallback_streams = iter.collect();
+                                crate::diagnostics::record_breadcrumb(format!(
+                                    "native playback started (track_id={})",
+                                    track.id
+                                ));
+                                self.status_line = format!(
+                                    "Playing: {} — {}",
+                                    track.artist_name(),
+                                    track.title
+                                );
+                                self.seek_base_secs = 0.0;
+                                self.engine_pos_at_seek = 0.0;
+                                self.push_platform_now_playing(true);
+                                loaded = true;
+                                break;
+                            }
+                            Err(err) => {
+                                if !invalidated {
+                                    invalidate_playback_stream_cache(
+                                        Arc::clone(&self.playback_api_client),
+                                        self.rt_handle.as_ref(),
+                                        track.id,
+                                    );
+                                    invalidated = true;
+                                }
+                                let safe = crate::diagnostics::redact_secrets(&err.to_string());
+                                crate::diagnostics::error(
+                                    "audio",
+                                    format!("load_active failed (track_id={}): {safe}", track.id),
+                                );
+                                last_err = Some(safe);
+                            }
+                        }
                     }
+                } else {
+                    return self.handle_track_playback_failure(
+                        track.clone(),
+                        PlaybackNotice::StreamError {
+                            track,
+                            message: "Audio engine is not initialized".to_string(),
+                        },
+                        false,
+                    );
                 }
-                self.maybe_preload_standby()
+                if !loaded {
+                    if !invalidated {
+                        invalidate_playback_stream_cache(
+                            Arc::clone(&self.playback_api_client),
+                            self.rt_handle.as_ref(),
+                            track.id,
+                        );
+                    }
+                    let message =
+                        last_err.unwrap_or_else(|| "No playable audio stream returned".to_string());
+                    return self.handle_track_playback_failure(
+                        track.clone(),
+                        PlaybackNotice::StreamError { track, message },
+                        true,
+                    );
+                }
+                let dur_secs = track.duration as f64 / 1000.0;
+                if dur_secs > 0.0
+                    && dur_secs <= native_preload_window_secs(self.settings.crossfade_duration_secs)
+                {
+                    return self.maybe_preload_standby();
+                }
+                Task::none()
             }
             Message::StreamResolveFailed {
                 track,
                 for_standby,
                 generation,
+                request_id,
                 drm_only,
                 error,
             } => {
+                if is_stale_standby_response(
+                    for_standby,
+                    request_id,
+                    self.standby_request_id,
+                    generation,
+                    self.playback_generation,
+                ) {
+                    return Task::none();
+                }
                 if for_standby {
                     self.standby_loading = false;
+                    self.standby_failed_for = Some((self.playback_generation, track.id));
+                    if drm_only || !track.is_stub() {
+                        self.queue.update_track(track);
+                    }
                     return Task::none();
                 }
                 if generation != self.playback_generation {
                     return Task::none();
+                }
+                self.active_stream_loading_gen = None;
+                self.active_load_started_at = None;
+                if drm_only || !track.is_stub() {
+                    self.queue.update_track(track.clone());
                 }
                 if drm_only {
                     crate::diagnostics::warn(
@@ -2256,18 +2585,30 @@ impl App {
                         self.last_ended_playback_gen = Some(self.playback_generation);
                         return self.start_drm_track(track);
                     }
-                    self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
-                } else {
-                    crate::diagnostics::error(
-                        "stream",
-                        format!("stream resolve failed (track_id={}): {error}", track.id),
+                    let auto_advance = self.settings.drm_policy == DrmPolicy::SkipInShuffle;
+                    self.current_track = None;
+                    return self.handle_track_playback_failure(
+                        track.clone(),
+                        PlaybackNotice::DrmProtected(track),
+                        auto_advance,
                     );
-                    self.playback_notice = Some(PlaybackNotice::StreamError {
-                        track,
-                        message: error,
-                    });
                 }
-                Task::none()
+                let safe_error = crate::diagnostics::redact_secrets(&error);
+                crate::diagnostics::error(
+                    "stream",
+                    format!(
+                        "stream resolve failed (track_id={}): {safe_error}",
+                        track.id
+                    ),
+                );
+                self.handle_track_playback_failure(
+                    track.clone(),
+                    PlaybackNotice::StreamError {
+                        track,
+                        message: safe_error,
+                    },
+                    true,
+                )
             }
             Message::DismissPlaybackNotice => {
                 self.playback_notice = None;
@@ -2275,6 +2616,7 @@ impl App {
             }
             Message::RetryTrack(track) => {
                 self.cancel_dj_voice_overlay();
+                self.consecutive_playback_errors = 0;
                 if self.playback_notice.is_some()
                     && self.current_track.as_ref().is_some_and(|t| t.id == track.id)
                 {
@@ -2316,12 +2658,7 @@ impl App {
                     let _ = engine.set_volume(gain);
                 }
                 if self.drm_deck.is_running() {
-                    let drm_gain = if self.dj_drm_ducked {
-                        gain * 0.24
-                    } else {
-                        gain
-                    };
-                    self.drm_deck.set_volume(drm_gain);
+                    self.drm_deck.set_volume(self.effective_drm_volume_gain());
                 }
                 self.mark_settings_dirty();
                 Task::none()
@@ -2847,6 +3184,7 @@ impl App {
                                 seed_track.as_ref(),
                             );
                         }
+                        self.invalidate_standby();
                         self.persist_queue();
                         return Task::batch([
                             self.maybe_preload_standby(),
@@ -2882,9 +3220,7 @@ impl App {
                                 .optimize_upcoming_for_dj(self.settings.dj_archetype);
                         }
                         if diff.added > 0 || diff.removed > 0 || diff.updated > 0 {
-                            self.standby_track_id = None;
-                            self.standby_loading = false;
-                            self.cancel_drm_standby();
+                            self.invalidate_standby();
                             self.persist_queue();
                         }
                         self.status_line = format!(
@@ -2919,15 +3255,11 @@ impl App {
                         return self.update(Message::PlayNextTrack(track));
                     }
                     self.cancel_dj_voice_overlay();
+                    self.consecutive_playback_errors = 0;
                     if self.current_track.as_ref().is_some_and(|t| t.id == track.id) {
                         return self.start_playing_track(track);
                     }
-                    let _ = self.queue.play_next(track.clone());
-                    let next = self
-                        .queue
-                        .advance_next(DrmPolicy::PlayPreview)
-                        .cloned()
-                        .unwrap_or(track);
+                    let next = self.queue.play_now(track.clone()).cloned().unwrap_or(track);
                     self.persist_queue();
                     return self.start_playing_track(next);
                 }
@@ -2955,15 +3287,11 @@ impl App {
                     self.update(Message::PlayNextTrack(track))
                 } else {
                     self.cancel_dj_voice_overlay();
+                    self.consecutive_playback_errors = 0;
                     if self.current_track.as_ref().is_some_and(|t| t.id == track.id) {
                         return self.start_playing_track(track);
                     }
-                    let _ = self.queue.play_next(track.clone());
-                    let next = self
-                        .queue
-                        .advance_next(DrmPolicy::PlayPreview)
-                        .cloned()
-                        .unwrap_or(track);
+                    let next = self.queue.play_now(track.clone()).cloned().unwrap_or(track);
                     self.persist_queue();
                     self.start_playing_track(next)
                 }
@@ -3001,9 +3329,7 @@ impl App {
                 if next {
                     self.queue.reshuffle();
                 }
-                self.standby_track_id = None;
-                self.standby_loading = false;
-                self.cancel_drm_standby();
+                self.invalidate_standby();
                 self.persist_queue();
                 Task::batch([
                     self.maybe_preload_standby(),
@@ -3012,9 +3338,7 @@ impl App {
             }
             Message::ReshuffleQueue => {
                 self.queue.reshuffle();
-                self.standby_track_id = None;
-                self.standby_loading = false;
-                self.cancel_drm_standby();
+                self.invalidate_standby();
                 self.status_line = format!("Queue reshuffled (Round #{})", self.queue.round());
                 self.show_toast(format!("Reshuffled (Round #{})", self.queue.round()));
                 self.persist_queue();
@@ -3031,9 +3355,7 @@ impl App {
             Message::RemoveMergedSource(src) => {
                 let removed = self.queue.remove_source(&src);
                 self.status_line = format!("Removed source (-{removed} tracks)");
-                self.standby_track_id = None;
-                self.standby_loading = false;
-                self.cancel_drm_standby();
+                self.invalidate_standby();
                 self.persist_queue();
                 Task::batch([
                     self.maybe_preload_standby(),
@@ -3043,18 +3365,14 @@ impl App {
             Message::PlayHistoryTrack(track) => {
                 self.context_menu = None;
                 self.cancel_dj_voice_overlay();
+                self.consecutive_playback_errors = 0;
                 if self.current_track.as_ref().is_some_and(|t| t.id == track.id) {
                     return Task::batch([
                         self.start_playing_track(track),
                         self.queue_visible_queue_artwork_fetches(),
                     ]);
                 }
-                let _ = self.queue.play_next(track.clone());
-                let next = self
-                    .queue
-                    .advance_next(DrmPolicy::PlayPreview)
-                    .cloned()
-                    .unwrap_or(track);
+                let next = self.queue.play_now(track.clone()).cloned().unwrap_or(track);
                 self.persist_queue();
                 Task::batch([
                     self.start_playing_track(next),
@@ -3064,9 +3382,7 @@ impl App {
             Message::MoveQueueItem(from, to) => {
                 self.context_menu = None;
                 if self.queue.move_slot(from, to) {
-                    self.standby_track_id = None;
-                    self.standby_loading = false;
-                    self.cancel_drm_standby();
+                    self.invalidate_standby();
                     self.persist_queue();
                     return Task::batch([
                         self.maybe_preload_standby(),
@@ -3078,9 +3394,7 @@ impl App {
             Message::RemoveQueueItem(idx) => {
                 self.context_menu = None;
                 self.queue.remove_at(idx);
-                self.standby_track_id = None;
-                self.standby_loading = false;
-                self.cancel_drm_standby();
+                self.invalidate_standby();
                 self.show_toast("Removed from queue");
                 self.persist_queue();
                 Task::batch([
@@ -3168,18 +3482,45 @@ impl App {
                     DrmPolicy::SkipInShuffle => DrmPolicy::PlayPreview,
                     DrmPolicy::PlayPreview => DrmPolicy::SkipInShuffle,
                 };
+                self.invalidate_standby();
                 self.persist_settings();
                 Task::none()
             }
             Message::ToggleDrmWebViewPlayback => {
                 self.settings.drm_webview_playback_enabled =
                     !self.settings.drm_webview_playback_enabled;
+                self.invalidate_standby();
                 if !self.settings.drm_webview_playback_enabled {
+                    let was_drm_active = self.active_backend == ActiveBackend::DrmWebView;
+                    self.drm_standby_track_id = None;
+                    self.drm_standby_gen = None;
+                    self.drm_standby_cued = false;
+                    self.drm_standby_duration = 0.0;
+                    self.drm_fade_out_gen = None;
+                    self.drm_fade_out_deadline = None;
+                    self.drm_load_started_at = None;
+                    self.drm_last_progress_at = None;
+                    self.drm_last_progress_pos = 0.0;
+                    self.drm_user_paused = false;
+                    self.dj_drm_ducked = false;
                     self.drm_deck.shutdown();
                     self.drm_telemetry = DrmTelemetry::default();
-                    if self.active_backend == ActiveBackend::DrmWebView {
-                        self.active_backend = ActiveBackend::Native;
+                    self.active_backend = ActiveBackend::Native;
+                    self.persist_settings();
+                    if was_drm_active {
+                        let policy = self.effective_shuffle_drm_policy();
+                        if let Some(next) = self.queue.advance_next(policy).cloned() {
+                            self.persist_queue();
+                            return self.start_playing_track(next);
+                        }
+                        if let Some(engine) = &self.engine {
+                            let _ = engine.pause();
+                        }
+                        self.current_track = None;
+                        self.status_line = "DRM WebView playback disabled".to_string();
+                        self.push_platform_now_playing(true);
                     }
+                    return Task::none();
                 } else if self.settings.keep_drm_engine_warm && self.me.is_some() {
                     let _ = self.drm_deck.ensure_warm();
                 }
@@ -3192,7 +3533,11 @@ impl App {
                     if self.settings.drm_webview_playback_enabled && self.me.is_some() {
                         let _ = self.drm_deck.ensure_warm();
                     }
-                } else if self.active_backend != ActiveBackend::DrmWebView {
+                } else if self.active_backend != ActiveBackend::DrmWebView
+                    && self.drm_standby_track_id.is_none()
+                    && self.drm_fade_out_deadline.is_none()
+                {
+                    self.invalidate_standby();
                     self.drm_deck.shutdown();
                 }
                 self.persist_settings();
@@ -3319,17 +3664,44 @@ impl App {
                 if self.active_backend == ActiveBackend::DrmWebView {
                     self.drm_deck.seek(target);
                     self.drm_telemetry.position_secs = target;
+                    self.drm_last_progress_pos = target;
+                    self.drm_last_progress_at = Some(Instant::now());
                     self.playhead_anim.reset_and_animate(from_frac, to_frac);
                     self.push_platform_now_playing(true);
                     return Task::none();
                 }
+                if self.is_swap_in_flight()
+                    || is_native_load_pending(
+                        self.active_stream_loading_gen,
+                        self.pending_load_baseline,
+                    )
+                {
+                    return Task::none();
+                }
                 if let Some(engine) = &self.engine {
-                    let _ = engine.seek(target);
-                    self.seek_base_secs = target;
-                    self.engine_pos_at_seek = engine.telemetry().active_position_secs;
-                    self.last_persisted_secs = target as u64;
-                    self.playhead_anim.reset_and_animate(from_frac, to_frac);
-                    self.push_platform_now_playing(true);
+                    match engine.try_seek(target) {
+                        Ok(true) => {
+                            self.seek_base_secs = target;
+                            self.engine_pos_at_seek = engine.telemetry().active_position_secs;
+                            self.last_persisted_secs = target as u64;
+                            self.playhead_anim.reset_and_animate(from_frac, to_frac);
+                            self.push_platform_now_playing(true);
+                        }
+                        Ok(false) => {
+                            crate::diagnostics::record_breadcrumb(
+                                "relative seek ignored: active decoder unavailable or at EOF",
+                            );
+                        }
+                        Err(err) => {
+                            crate::diagnostics::warn(
+                                "audio",
+                                format!(
+                                    "relative seek failed: {}",
+                                    crate::diagnostics::redact_secrets(&err.to_string())
+                                ),
+                            );
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -3345,12 +3717,7 @@ impl App {
                 }
                 if self.drm_deck.is_running() {
                     self.drm_deck.set_muted(false);
-                    let drm_gain = if self.dj_drm_ducked {
-                        gain * 0.24
-                    } else {
-                        gain
-                    };
-                    self.drm_deck.set_volume(drm_gain);
+                    self.drm_deck.set_volume(self.effective_drm_volume_gain());
                 }
                 self.mark_settings_dirty();
                 Task::none()
@@ -3992,9 +4359,36 @@ impl App {
     }
 
     fn invalidate_standby(&mut self) {
+        self.standby_request_id = self.standby_request_id.wrapping_add(1).max(1);
         self.standby_track_id = None;
         self.standby_loading = false;
+        self.standby_failed_for = None;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.clear_standby();
+        }
         self.cancel_drm_standby();
+    }
+
+    fn refresh_drm_session_after_auth(&mut self) {
+        if self.active_backend == ActiveBackend::DrmWebView
+            || self.drm_standby_track_id.is_some()
+            || self.drm_fade_out_deadline.is_some()
+        {
+            if let Err(err) = self.drm_deck.refresh_cookies() {
+                crate::diagnostics::warn(
+                    "drm",
+                    format!(
+                        "cookie refresh failed: {}",
+                        crate::diagnostics::redact_secrets(&err)
+                    ),
+                );
+            }
+        } else {
+            self.drm_deck.shutdown();
+            if self.settings.drm_webview_playback_enabled && self.settings.keep_drm_engine_warm {
+                let _ = self.drm_deck.ensure_warm();
+            }
+        }
     }
 
     fn reset_session_state(&mut self) {
@@ -4004,13 +4398,20 @@ impl App {
         self.dj_voice_status = DjVoiceStatus::Off;
         self.dj_pending_cold_open = false;
         self.dj_last_spoken_line = None;
+        self.playback_api_client = new_playback_api_client();
         self.drm_deck.shutdown();
         self.drm_telemetry = DrmTelemetry::default();
         self.drm_standby_track_id = None;
         self.drm_standby_gen = None;
         self.drm_standby_cued = false;
+        self.drm_standby_duration = 0.0;
         self.drm_fade_out_gen = None;
         self.drm_fade_out_deadline = None;
+        self.drm_load_started_at = None;
+        self.drm_last_progress_pos = 0.0;
+        self.drm_last_progress_at = None;
+        self.drm_user_paused = false;
+        self.dj_drm_ducked = false;
         if let Some(engine) = &self.engine {
             let _ = engine.pause();
         }
@@ -4030,8 +4431,13 @@ impl App {
         self.track_listen_accum_secs = 0.0;
         self.track_listen_last_sample = None;
         self.refresh_companion_artwork_from_disk();
-        self.standby_track_id = None;
-        self.standby_loading = false;
+        self.invalidate_standby();
+        self.active_stream_loading_gen = None;
+        self.pending_load_baseline = None;
+        self.active_load_started_at = None;
+        self.active_fallback_streams.clear();
+        self.active_playback_progressed = false;
+        self.consecutive_playback_errors = 0;
         self.crossfade_triggered_for_gen = None;
         self.swap_baseline_xfades = None;
         self.swap_baseline_preempts = None;
@@ -4097,7 +4503,7 @@ impl App {
         if self.dj_drm_ducked {
             self.dj_drm_ducked = false;
             if self.drm_deck.is_running() {
-                self.drm_deck.set_volume(self.effective_volume_gain());
+                self.drm_deck.set_volume(self.effective_drm_volume_gain());
             }
         }
     }
@@ -4150,6 +4556,15 @@ impl App {
 
     fn effective_volume_gain(&self) -> f32 {
         sc_audio::perceptual_volume_gain(self.settings.volume)
+    }
+
+    fn effective_drm_volume_gain(&self) -> f32 {
+        let gain = self.effective_volume_gain();
+        if self.dj_drm_ducked {
+            gain * 0.24
+        } else {
+            gain
+        }
     }
 
     fn is_playing(&self) -> bool {
@@ -5043,9 +5458,7 @@ impl App {
                 }
                 self.persist_queue();
                 let play_task = self
-                    .queue
-                    .current_track()
-                    .cloned()
+                    .pick_initial_playable_track()
                     .map(|t| {
                         self.maybe_cold_open_on_start(&t);
                         self.start_playing_track(t)
@@ -5074,9 +5487,7 @@ impl App {
                 }
                 self.persist_queue();
                 let play_task = self
-                    .queue
-                    .current_track()
-                    .cloned()
+                    .pick_initial_playable_track()
                     .map(|t| {
                         self.maybe_cold_open_on_start(&t);
                         self.start_playing_track(t)
@@ -5155,6 +5566,7 @@ impl App {
                     crate::diagnostics::record_breadcrumb(format!(
                         "[{source}] queue_append +{added}"
                     ));
+                    self.invalidate_standby();
                     self.persist_queue();
                     self.status_line = format!("Appended {added} track(s) to queue");
                     return Task::batch([
@@ -5745,27 +6157,48 @@ impl App {
                 self.engine_pos_at_seek = 0.0;
             }
         }
+        let drm_poll = self.drm_deck.poll();
+        if let Some((err_gen, ref err_msg)) = drm_poll.error
+            && self.active_backend == ActiveBackend::Native
+        {
+            let safe_err = crate::diagnostics::redact_secrets(err_msg);
+            if err_gen == 0 || self.drm_standby_gen == Some(err_gen) {
+                crate::diagnostics::warn(
+                    "drm",
+                    format!("standby/idle DRM error (gen={err_gen}): {safe_err}"),
+                );
+                self.cancel_drm_standby();
+            }
+            if self.drm_fade_out_deadline.is_some()
+                && (err_gen == 0 || self.drm_fade_out_gen == Some(err_gen))
+            {
+                crate::diagnostics::warn(
+                    "drm",
+                    format!("fade-out DRM error (gen={err_gen}): {safe_err}"),
+                );
+                self.stop_drm_deck_per_policy();
+            }
+        }
         let voice_playing = self
             .engine
             .as_ref()
             .is_some_and(|e| e.telemetry().voice_playing);
-        if self.active_backend == ActiveBackend::DrmWebView && self.drm_deck.is_running() {
+        let drm_should_duck = self.active_backend == ActiveBackend::DrmWebView
+            || self.drm_fade_out_deadline.is_some();
+        if drm_should_duck && self.drm_deck.is_running() {
             if voice_playing && !self.dj_drm_ducked {
                 self.dj_drm_ducked = true;
-                self.drm_deck
-                    .set_volume(self.effective_volume_gain() * 0.24);
+                self.drm_deck.set_volume(self.effective_drm_volume_gain());
             } else if !voice_playing && self.dj_drm_ducked {
                 self.dj_drm_ducked = false;
-                self.drm_deck.set_volume(self.effective_volume_gain());
+                self.drm_deck.set_volume(self.effective_drm_volume_gain());
             }
         } else if !voice_playing && self.dj_drm_ducked {
             self.dj_drm_ducked = false;
             if self.drm_deck.is_running() {
-                self.drm_deck.set_volume(self.effective_volume_gain());
+                self.drm_deck.set_volume(self.effective_drm_volume_gain());
             }
         }
-
-        let drm_poll = self.drm_deck.poll();
         if let Some((cued_gen, cued_dur)) = drm_poll.cued
             && self.drm_standby_gen == Some(cued_gen)
         {
@@ -5790,6 +6223,7 @@ impl App {
             {
                 self.sleep_timer_choice = SleepTimerChoice::Off;
                 self.sleep_deadline = None;
+                self.drm_user_paused = true;
                 self.drm_deck.pause();
                 self.drm_telemetry.playing = false;
                 self.status_line = "Sleep timer paused playback".to_string();
@@ -5798,6 +6232,19 @@ impl App {
             }
 
             let pos_secs = self.drm_telemetry.position_secs.max(0.0);
+            if pos_secs > self.drm_last_progress_pos + 0.05 {
+                self.drm_last_progress_pos = pos_secs;
+                self.drm_last_progress_at = Some(Instant::now());
+            }
+            if self.drm_telemetry.playing && pos_secs > 0.1 {
+                self.drm_load_started_at = None;
+            }
+            if should_mark_playback_progressed(self.drm_telemetry.playing, pos_secs)
+                && !self.active_playback_progressed
+            {
+                self.active_playback_progressed = true;
+                self.consecutive_playback_errors = 0;
+            }
             self.push_platform_now_playing(false);
 
             if self.drm_telemetry.playing {
@@ -5832,14 +6279,67 @@ impl App {
             if let Some((err_gen, err_msg)) = drm_poll.error
                 && (err_gen == 0 || err_gen == self.playback_generation)
             {
-                crate::diagnostics::error("drm", format!("gen={err_gen}: {err_msg}"));
-                self.status_line = format!("DRM playback error: {err_msg}");
+                let safe_err = crate::diagnostics::redact_secrets(&err_msg);
+                crate::diagnostics::error("drm", format!("gen={err_gen}: {safe_err}"));
                 if let Some(track) = self.current_track.clone() {
-                    self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
+                    return Task::batch([
+                        sync_task,
+                        self.handle_track_playback_failure(
+                            track.clone(),
+                            PlaybackNotice::StreamError {
+                                track,
+                                message: safe_err,
+                            },
+                            true,
+                        ),
+                    ]);
                 }
+                self.status_line = format!("DRM playback error: {safe_err}");
                 self.stop_drm_deck_per_policy();
                 self.push_platform_now_playing(true);
                 return sync_task;
+            }
+
+            if !self.drm_user_paused {
+                if self
+                    .drm_load_started_at
+                    .is_some_and(|t| t.elapsed() >= DRM_STARTUP_WATCHDOG)
+                {
+                    self.drm_load_started_at = None;
+                    if let Some(track) = self.current_track.clone() {
+                        return Task::batch([
+                            sync_task,
+                            self.handle_track_playback_failure(
+                                track.clone(),
+                                PlaybackNotice::StreamError {
+                                    track,
+                                    message: "DRM track failed to start within 20 s".to_string(),
+                                },
+                                true,
+                            ),
+                        ]);
+                    }
+                }
+                if self.drm_load_started_at.is_none()
+                    && self
+                        .drm_last_progress_at
+                        .is_some_and(|t| t.elapsed() >= DRM_STALL_WATCHDOG)
+                {
+                    self.drm_last_progress_at = None;
+                    if let Some(track) = self.current_track.clone() {
+                        return Task::batch([
+                            sync_task,
+                            self.handle_track_playback_failure(
+                                track.clone(),
+                                PlaybackNotice::StreamError {
+                                    track,
+                                    message: "DRM playback stalled for 15 s".to_string(),
+                                },
+                                true,
+                            ),
+                        ]);
+                    }
+                }
             }
 
             let dur_secs = self.active_duration_secs();
@@ -5853,6 +6353,7 @@ impl App {
                 if self.sleep_timer_choice == SleepTimerChoice::EndOfTrack {
                     self.sleep_timer_choice = SleepTimerChoice::Off;
                     self.sleep_deadline = None;
+                    self.drm_user_paused = true;
                     self.drm_deck.pause();
                     self.drm_telemetry.playing = false;
                     self.status_line = "Sleep timer ended after track".to_string();
@@ -5865,22 +6366,41 @@ impl App {
                     self.maybe_announce_natural_transition(&next);
                     if self.standby_track_id == Some(next.id)
                         && !is_drm_only_track(&next)
-                        && self.engine.is_some()
+                        && self
+                            .engine
+                            .as_ref()
+                            .is_some_and(|e| e.has_standby_decoder())
                     {
                         self.drm_deck.pause();
                         self.drm_telemetry.playing = false;
                         self.stop_drm_deck_per_policy();
-                        if let Some(engine) = self.engine.as_mut() {
-                            let _ = engine.preempt_to_standby_with_fade_in(
-                                0.05,
-                                CrossfadeCurve::Smooth,
-                            );
+                        let preempt_ok = if let Some(engine) = self.engine.as_mut() {
+                            let baseline_preempts = engine.telemetry().preempt_swaps;
+                            if engine
+                                .preempt_to_standby_with_fade_in(0.05, CrossfadeCurve::Smooth)
+                                .is_ok()
+                            {
+                                self.swap_baseline_preempts = Some(baseline_preempts);
+                                self.swap_baseline_xfades = None;
+                                self.swap_started_at = Some(Instant::now());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if preempt_ok {
+                            return Task::batch([
+                                sync_task,
+                                self.on_track_became_active(next, 0.0),
+                            ]);
                         }
-                        return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
                     }
                     return Task::batch([sync_task, self.start_playing_track(next)]);
                 }
                 self.stop_drm_deck_per_policy();
+                self.status_line = "End of queue".to_string();
                 self.push_platform_now_playing(true);
                 return sync_task;
             }
@@ -5892,44 +6412,81 @@ impl App {
             } else {
                 f64::MAX
             };
-            let next_native_matches = self
-                .queue
-                .peek_next_playable(policy)
-                .is_some_and(|n| !is_drm_only_track(n) && self.standby_track_id == Some(n.id));
+            let peeked_next = self.queue.peek_next_playable(policy).cloned();
+            let has_standby_decoder = self
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.has_standby_decoder());
+            let next_native_matches = has_standby_decoder
+                && peeked_next
+                    .as_ref()
+                    .is_some_and(|n| !is_drm_only_track(n) && self.standby_track_id == Some(n.id));
+            let eff_xfade = compute_effective_crossfade_secs(
+                self.settings.crossfade_duration_secs,
+                remaining,
+                dur_secs,
+            );
             if self.settings.crossfade_enabled
+                && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
                 && self.drm_telemetry.playing
                 && dur_secs > 0.0
                 && remaining <= self.settings.crossfade_duration_secs as f64
                 && remaining > 0.25
                 && next_native_matches
                 && self.crossfade_triggered_for_gen != Some(self.playback_generation)
+                && let Some(eff_dur) = eff_xfade
             {
                 let out_gen = self.playback_generation;
+                let expected_id = self.standby_track_id;
                 self.crossfade_triggered_for_gen = Some(out_gen);
-                let dur = self.settings.crossfade_duration_secs;
+                let Some(next) = self.queue.advance_next(policy).cloned() else {
+                    return sync_task;
+                };
+                self.emit_track_ended_if_needed(true, false);
+                self.persist_queue();
+                self.maybe_announce_natural_transition(&next);
                 let curve = self.settings.crossfade_curve.clone();
-                if let Some(engine) = self.engine.as_mut() {
-                    let _ = engine.preempt_to_standby_with_fade_in(dur, curve.clone());
-                }
-                let _ = self.drm_deck.fade_out(out_gen, dur, &curve);
-                self.drm_fade_out_gen = Some(out_gen);
-                self.drm_fade_out_deadline =
-                    Some(Instant::now() + Duration::from_secs_f32(dur + 0.4));
-                self.active_backend = ActiveBackend::Native;
-                self.drm_telemetry.playing = false;
-                if let Some(next) = self.queue.advance_next(policy).cloned() {
-                    self.emit_track_ended_if_needed(true, false);
-                    self.persist_queue();
-                    self.maybe_announce_natural_transition(&next);
+                let swapped = expected_id == Some(next.id)
+                    && self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|e| e.has_standby_decoder())
+                    && if let Some(engine) = self.engine.as_mut() {
+                        let baseline_preempts = engine.telemetry().preempt_swaps;
+                        if engine
+                            .preempt_to_standby_with_fade_in(eff_dur, curve.clone())
+                            .is_ok()
+                        {
+                            self.swap_baseline_preempts = Some(baseline_preempts);
+                            self.swap_baseline_xfades = None;
+                            self.swap_started_at = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                if swapped {
+                    let _ = self.drm_deck.fade_out(out_gen, eff_dur, &curve);
+                    self.drm_fade_out_gen = Some(out_gen);
+                    self.drm_fade_out_deadline =
+                        Some(Instant::now() + Duration::from_secs_f32(eff_dur + 0.4));
+                    self.active_backend = ActiveBackend::Native;
+                    self.drm_telemetry.playing = false;
                     return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
                 }
+                return Task::batch([sync_task, self.start_playing_track(next)]);
             }
 
-            let preload_window = (self.settings.crossfade_duration_secs as f64 + 12.0).max(14.0);
+            let preload_window = native_preload_window_secs(self.settings.crossfade_duration_secs);
+            let needs_native_standby = peeked_next
+                .as_ref()
+                .is_some_and(|n| !is_drm_only_track(n) && self.standby_track_id != Some(n.id));
             if self.drm_telemetry.playing
                 && dur_secs > 0.0
                 && remaining <= preload_window
-                && self.standby_track_id.is_none()
+                && needs_native_standby
                 && !self.standby_loading
             {
                 return Task::batch([sync_task, self.maybe_preload_standby()]);
@@ -5938,12 +6495,23 @@ impl App {
             return sync_task;
         }
 
-        let Some((tel, al_reports)) = self.engine.as_mut().map(|engine| {
+        let Some((tel, al_reports, decoder_failed)) = self.engine.as_mut().map(|engine| {
             engine.reap_retired_consumers();
-            (engine.telemetry(), engine.drain_auto_level_reports())
+            (
+                engine.telemetry(),
+                engine.drain_auto_level_reports(),
+                engine.active_decoder_failed(),
+            )
         }) else {
             return Task::none();
         };
+
+        if let Some(baseline) = self.pending_load_baseline
+            && tel.load_seq > baseline
+        {
+            self.pending_load_baseline = None;
+            self.active_load_started_at = None;
+        }
 
         if tel.stream_errors > self.last_logged_stream_errors {
             let delta = tel.stream_errors - self.last_logged_stream_errors;
@@ -6000,10 +6568,12 @@ impl App {
             return Task::none();
         }
 
+        let load_pending =
+            is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline);
         let pos_secs = self.current_position_secs(tel.active_position_secs);
         self.push_platform_now_playing(false);
 
-        if tel.playing {
+        if !load_pending && tel.playing {
             let secs_u = pos_secs as u64;
             if secs_u >= self.last_persisted_secs + 15 {
                 self.last_persisted_secs = secs_u;
@@ -6033,13 +6603,40 @@ impl App {
             Task::none()
         };
 
-        let xfade_watchdog_tripped = self.swap_baseline_xfades.is_some()
+        if load_pending {
+            if self
+                .active_load_started_at
+                .is_some_and(|t| t.elapsed() >= ACTIVE_LOAD_WATCHDOG)
+            {
+                self.active_stream_loading_gen = None;
+                self.pending_load_baseline = None;
+                self.active_load_started_at = None;
+                if let Some(track) = self.current_track.clone() {
+                    return Task::batch([
+                        sync_task,
+                        self.handle_track_playback_failure(
+                            track.clone(),
+                            PlaybackNotice::StreamError {
+                                track,
+                                message: "Timed out loading audio stream".to_string(),
+                            },
+                            true,
+                        ),
+                    ]);
+                }
+            }
+            return sync_task;
+        }
+
+        let xfade_watchdog_tripped = tel.playing
+            && self.swap_baseline_xfades.is_some()
             && !tel.crossfade_active
             && self.swap_started_at.is_some_and(|t| {
                 t.elapsed()
                     >= Duration::from_secs_f32(self.settings.crossfade_duration_secs + 3.0)
             });
-        let preempt_watchdog_tripped = self.swap_baseline_preempts.is_some()
+        let preempt_watchdog_tripped = tel.playing
+            && self.swap_baseline_preempts.is_some()
             && self
                 .swap_started_at
                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
@@ -6051,8 +6648,7 @@ impl App {
             self.swap_baseline_xfades = None;
             self.swap_baseline_preempts = None;
             self.swap_started_at = None;
-            self.standby_track_id = None;
-            self.standby_loading = false;
+            self.invalidate_standby();
             if let Some(track) = self.current_track.clone() {
                 self.last_ended_playback_gen = Some(self.playback_generation);
                 return Task::batch([sync_task, self.start_playing_track(track)]);
@@ -6066,13 +6662,92 @@ impl App {
         let Some(track) = self.current_track.clone() else {
             return sync_task;
         };
-        let dur_secs = track.duration as f64 / 1000.0;
-        if dur_secs <= 0.0 {
-            return sync_task;
-        }
-        let remaining = dur_secs - pos_secs;
 
-        if self.sleep_timer_choice == SleepTimerChoice::EndOfTrack && remaining <= 0.25 {
+        if let Some(reason) = decoder_failed {
+            let safe_reason = crate::diagnostics::redact_secrets(&reason);
+            invalidate_playback_stream_cache(
+                Arc::clone(&self.playback_api_client),
+                self.rt_handle.as_ref(),
+                track.id,
+            );
+            let al_stats = self.load_auto_level_for(track.id);
+            while !self.active_fallback_streams.is_empty() {
+                let candidate = self.active_fallback_streams.remove(0);
+                if let Some(engine) = self.engine.as_mut() {
+                    let load_baseline = engine.telemetry().load_seq;
+                    match engine.load_active(
+                        track.id,
+                        AudioSource::Resolved(candidate),
+                        al_stats.as_ref(),
+                    ) {
+                        Ok(()) => {
+                            crate::diagnostics::warn(
+                                "audio",
+                                format!(
+                                    "active decoder failed (track_id={}): {safe_reason}; retrying fallback stream",
+                                    track.id
+                                ),
+                            );
+                            self.pending_load_baseline = Some(load_baseline);
+                            self.active_load_started_at = Some(Instant::now());
+                            self.seek_base_secs = 0.0;
+                            self.engine_pos_at_seek = 0.0;
+                            return sync_task;
+                        }
+                        Err(err) => {
+                            crate::diagnostics::warn(
+                                "audio",
+                                format!(
+                                    "fallback load_active failed (track_id={}): {}",
+                                    track.id,
+                                    crate::diagnostics::redact_secrets(&err.to_string())
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            return Task::batch([
+                sync_task,
+                self.handle_track_playback_failure(
+                    track.clone(),
+                    PlaybackNotice::StreamError {
+                        track,
+                        message: safe_reason,
+                    },
+                    true,
+                ),
+            ]);
+        }
+
+        if should_mark_playback_progressed(tel.playing, pos_secs)
+            && !self.active_playback_progressed
+        {
+            self.active_playback_progressed = true;
+            self.consecutive_playback_errors = 0;
+        }
+
+        let dur_secs = track.duration as f64 / 1000.0;
+        let has_dur = dur_secs > 0.0;
+        let remaining = if has_dur {
+            dur_secs - pos_secs
+        } else {
+            f64::MAX
+        };
+        let decoder_eof_drained = !self.is_swap_in_flight()
+            && pos_secs >= 1.0
+            && tel.active_deck_drained
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.active_decoder_eof());
+
+        if should_trigger_sleep_eot(
+            self.sleep_timer_choice,
+            remaining,
+            dur_secs,
+            decoder_eof_drained,
+        ) {
             self.emit_track_ended_if_needed(true, false);
             self.sleep_timer_choice = SleepTimerChoice::Off;
             self.sleep_deadline = None;
@@ -6094,15 +6769,19 @@ impl App {
             && peeked_next
                 .as_ref()
                 .is_some_and(|n| self.standby_track_id == Some(n.id));
-        let next_is_cued_drm = peeked_next.as_ref().is_some_and(|n| {
-            is_drm_only_track(n)
-                && self.drm_standby_cued
-                && self.drm_standby_track_id == Some(n.id)
-        });
-        let preload_window = (self.settings.crossfade_duration_secs as f64 + 12.0).max(14.0);
+        let next_is_cued_drm = self.settings.drm_webview_playback_enabled
+            && peeked_next.as_ref().is_some_and(|n| {
+                is_drm_only_track(n)
+                    && self.drm_standby_cued
+                    && self.drm_standby_track_id == Some(n.id)
+                    && self.drm_deck.is_running()
+            });
+        let preload_window = native_preload_window_secs(self.settings.crossfade_duration_secs);
 
         // JIT cue upcoming DRM track before crossfade starts (~0 ms overlap gap when transition fires!).
         if self.settings.drm_webview_playback_enabled
+            && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
+            && has_dur
             && remaining <= preload_window
             && remaining > 1.0
             && self.drm_fade_out_deadline.is_none()
@@ -6112,7 +6791,12 @@ impl App {
         {
             let cue_gen = self.alloc_generation();
             let url = drm_widget_url(next);
-            if self.drm_deck.cue_track(&url, cue_gen).is_ok() {
+            let expected_dur = (next.duration > 0).then_some(next.duration);
+            if self
+                .drm_deck
+                .cue_track_with_duration(&url, cue_gen, expected_dur)
+                .is_ok()
+            {
                 self.drm_standby_track_id = Some(next.id);
                 self.drm_standby_gen = Some(cue_gen);
                 self.drm_standby_cued = false;
@@ -6120,64 +6804,84 @@ impl App {
             }
         }
 
+        let eff_xfade = compute_effective_crossfade_secs(
+            self.settings.crossfade_duration_secs,
+            remaining,
+            dur_secs,
+        );
         if self.settings.crossfade_enabled
+            && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
+            && has_dur
             && remaining <= self.settings.crossfade_duration_secs as f64
             && remaining > 0.25
             && next_matches_standby
             && self.crossfade_triggered_for_gen != Some(self.playback_generation)
+            && let Some(eff_dur) = eff_xfade
         {
+            let expected_id = self.standby_track_id;
             self.crossfade_triggered_for_gen = Some(self.playback_generation);
-            let dur = self.settings.crossfade_duration_secs;
-            let curve = self.settings.crossfade_curve.clone();
-            if let Some(engine) = self.engine.as_mut() {
-                let baseline_xfades = engine.telemetry().crossfades_completed;
-                let _ = engine.start_crossfade(dur, curve);
-                self.swap_baseline_xfades = Some(baseline_xfades);
-                self.swap_baseline_preempts = None;
-                self.swap_started_at = Some(Instant::now());
+            let Some(next) = self.queue.advance_next(policy).cloned() else {
+                return sync_task;
+            };
+            self.emit_track_ended_if_needed(true, false);
+            self.persist_queue();
+            self.maybe_announce_natural_transition(&next);
+            if expected_id == Some(next.id)
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.has_standby_decoder())
+            {
+                let curve = self.settings.crossfade_curve.clone();
+                if let Some(engine) = self.engine.as_mut() {
+                    let baseline_xfades = engine.telemetry().crossfades_completed;
+                    if engine.start_crossfade(eff_dur, curve).is_ok() {
+                        self.swap_baseline_xfades = Some(baseline_xfades);
+                        self.swap_baseline_preempts = None;
+                        self.swap_started_at = Some(Instant::now());
+                        return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
+                    }
+                }
             }
-            if let Some(next) = self.queue.advance_next(policy).cloned() {
-                self.emit_track_ended_if_needed(true, false);
-                self.persist_queue();
-                self.maybe_announce_natural_transition(&next);
-                return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
-            }
+            return Task::batch([sync_task, self.start_playing_track(next)]);
         } else if self.settings.crossfade_enabled
+            && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
+            && has_dur
             && remaining <= self.settings.crossfade_duration_secs as f64
             && remaining > 0.25
             && next_is_cued_drm
             && self.crossfade_triggered_for_gen != Some(self.playback_generation)
-            && let Some(cue_gen) = self.drm_standby_gen
+            && let Some(eff_dur) = eff_xfade
         {
             // Native -> DRM true overlapping crossfade!
+            let expected_id = self.drm_standby_track_id;
+            let expected_cue_gen = self.drm_standby_gen;
             self.crossfade_triggered_for_gen = Some(self.playback_generation);
-            let dur = self.settings.crossfade_duration_secs;
-            let curve = self.settings.crossfade_curve.clone();
-            if let Some(engine) = self.engine.as_mut() {
-                let _ = engine.start_fade_out(dur, curve.clone());
-            }
-            if let Some(next) = self.queue.advance_next(policy).cloned() {
-                self.emit_track_ended_if_needed(true, false);
-                self.persist_queue();
-                self.maybe_announce_natural_transition(&next);
+            let Some(next) = self.queue.advance_next(policy).cloned() else {
+                return sync_task;
+            };
+            self.emit_track_ended_if_needed(true, false);
+            self.persist_queue();
+            self.maybe_announce_natural_transition(&next);
+            if expected_id == Some(next.id)
+                && self.drm_standby_cued
+                && self.drm_deck.is_running()
+                && let Some(cue_gen) = expected_cue_gen
+            {
+                let curve = self.settings.crossfade_curve.clone();
+                if let Some(engine) = self.engine.as_mut() {
+                    let _ = engine.start_fade_out(eff_dur, curve.clone());
+                }
                 return Task::batch([
                     sync_task,
-                    self.promote_cued_drm_track(next, cue_gen, dur, &curve),
+                    self.promote_cued_drm_track(next, cue_gen, eff_dur, &curve),
                 ]);
             }
-        } else if {
-            let decoder_eof_drained = !self.is_swap_in_flight()
-                && pos_secs >= 1.0
-                && tel.active_deck_drained
-                && self
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| e.active_decoder_eof());
-            remaining <= 0.05 || decoder_eof_drained
-        } {
+            return Task::batch([sync_task, self.start_playing_track(next)]);
+        } else if should_trigger_native_eof(remaining, dur_secs, decoder_eof_drained) {
             self.emit_track_ended_if_needed(true, false);
             if let Some(next) = self.queue.advance_next(policy).cloned() {
-                if remaining > 0.05 {
+                if !has_dur || remaining > 0.05 {
                     crate::diagnostics::record_breadcrumb(format!(
                         "eof-advance (track_id={})",
                         track.id
@@ -6188,20 +6892,44 @@ impl App {
                 if self.standby_track_id == Some(next.id)
                     && has_standby_decoder
                     && !is_drm_only_track(&next)
-                    && let Some(engine) = self.engine.as_mut()
                 {
-                    let baseline_preempts = engine.telemetry().preempt_swaps;
-                    let _ = engine.preempt_to_standby();
-                    self.swap_baseline_preempts = Some(baseline_preempts);
-                    self.swap_baseline_xfades = None;
-                    self.swap_started_at = Some(Instant::now());
-                    return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
+                    let preempt_ok = if let Some(engine) = self.engine.as_mut() {
+                        let baseline_preempts = engine.telemetry().preempt_swaps;
+                        if engine.preempt_to_standby().is_ok() {
+                            self.swap_baseline_preempts = Some(baseline_preempts);
+                            self.swap_baseline_xfades = None;
+                            self.swap_started_at = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if preempt_ok {
+                        return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
+                    }
                 }
                 return Task::batch([sync_task, self.start_playing_track(next)]);
             }
+            if let Some(engine) = &self.engine {
+                let _ = engine.pause();
+            }
+            self.invalidate_standby();
+            self.status_line = "End of queue".to_string();
+            self.push_platform_now_playing(true);
+            return sync_task;
         }
 
-        if self.standby_track_id.is_none() && !self.standby_loading && !self.is_swap_in_flight() {
+        let needs_native_standby = peeked_next
+            .as_ref()
+            .is_some_and(|n| !is_drm_only_track(n) && self.standby_track_id != Some(n.id));
+        if has_dur
+            && remaining <= preload_window
+            && needs_native_standby
+            && !self.standby_loading
+            && !self.is_swap_in_flight()
+        {
             return Task::batch([sync_task, self.maybe_preload_standby()]);
         }
         sync_task
@@ -6324,7 +7052,80 @@ impl App {
         }
     }
 
+    fn pick_initial_playable_track(&mut self) -> Option<Track> {
+        let cur = self.queue.current_track().cloned()?;
+        if !self.settings.drm_webview_playback_enabled
+            && self.settings.drm_policy == DrmPolicy::SkipInShuffle
+            && is_drm_only_track(&cur)
+            && let Some(next) = self.queue.advance_next(DrmPolicy::SkipInShuffle).cloned()
+        {
+            return Some(next);
+        }
+        Some(cur)
+    }
+
+    fn handle_track_playback_failure(
+        &mut self,
+        track: Track,
+        notice: PlaybackNotice,
+        auto_advance: bool,
+    ) -> Task<Message> {
+        let reason = match &notice {
+            PlaybackNotice::DrmProtected(t) => {
+                format!("DRM-protected track unavailable (track_id={})", t.id)
+            }
+            PlaybackNotice::StreamError { track: t, message } => format!(
+                "playback failure (track_id={}): {}",
+                t.id,
+                crate::diagnostics::redact_secrets(message)
+            ),
+        };
+        crate::diagnostics::error("playback", &reason);
+
+        if can_auto_skip_on_error(auto_advance, self.consecutive_playback_errors, self.queue.len()) {
+            self.consecutive_playback_errors += 1;
+            let short_title = truncate_chars(&track.title, 32);
+            let msg = format!("Skipping unplayable track: {short_title}");
+            self.status_line = msg.clone();
+            self.show_toast(msg);
+            let policy = self.effective_shuffle_drm_policy();
+            if let Some(next) = self.queue.advance_next(policy).cloned()
+                && next.id != track.id
+            {
+                self.persist_queue();
+                return self.start_playing_track(next);
+            }
+        }
+
+        if let Some(engine) = &self.engine {
+            let _ = engine.pause();
+        }
+        if self.active_backend == ActiveBackend::DrmWebView || self.drm_fade_out_deadline.is_some() {
+            self.stop_drm_deck_per_policy();
+        }
+        self.active_stream_loading_gen = None;
+        self.pending_load_baseline = None;
+        self.active_load_started_at = None;
+        self.active_fallback_streams.clear();
+        self.drm_load_started_at = None;
+        self.drm_last_progress_at = None;
+        self.drm_user_paused = true;
+        self.invalidate_standby();
+        self.status_line = match &notice {
+            PlaybackNotice::DrmProtected(t) => format!("DRM-protected track paused: {}", t.title),
+            PlaybackNotice::StreamError { message, .. } => {
+                format!("Playback error: {}", crate::diagnostics::redact_secrets(message))
+            }
+        };
+        self.playback_notice = Some(notice);
+        self.push_platform_now_playing(true);
+        Task::none()
+    }
+
     fn current_position_secs(&self, engine_pos: f64) -> f64 {
+        if is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline) {
+            return 0.0;
+        }
         if self.swap_baseline_xfades.is_some() || self.swap_baseline_preempts.is_some() {
             return self.seek_base_secs.max(0.0);
         }
@@ -6351,13 +7152,24 @@ impl App {
         self.drm_standby_duration = 0.0;
         self.drm_fade_out_gen = None;
         self.drm_fade_out_deadline = None;
+        self.drm_user_paused = false;
+        self.drm_load_started_at = Some(Instant::now());
+        self.drm_last_progress_pos = 0.0;
+        self.drm_last_progress_at = Some(Instant::now());
         self.playback_generation = cue_gen;
         self.playback_notice = None;
         self.active_backend = ActiveBackend::DrmWebView;
         self.current_track = Some(track.clone());
         self.current_waveform = default_waveform();
+        self.standby_request_id = self.standby_request_id.wrapping_add(1).max(1);
         self.standby_track_id = None;
         self.standby_loading = false;
+        self.standby_failed_for = None;
+        self.active_stream_loading_gen = None;
+        self.pending_load_baseline = None;
+        self.active_load_started_at = None;
+        self.active_fallback_streams.clear();
+        self.active_playback_progressed = false;
         self.crossfade_triggered_for_gen = None;
         self.swap_baseline_xfades = None;
         self.swap_baseline_preempts = None;
@@ -6393,16 +7205,21 @@ impl App {
 
         if let Err(err) = self.drm_deck.play_from_cue(
             cue_gen,
-            self.effective_volume_gain(),
+            self.effective_drm_volume_gain(),
             self.muted,
             fade_in_secs,
             curve,
         ) {
-            self.active_backend = ActiveBackend::Native;
-            self.drm_telemetry = DrmTelemetry::default();
-            self.status_line = format!("DRM deck error: {err}");
-            self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
-            return Task::none();
+            let safe_err = crate::diagnostics::redact_secrets(&err);
+            crate::diagnostics::warn(
+                "drm",
+                format!(
+                    "play_from_cue failed (track_id={}): {safe_err}; falling back to fresh load",
+                    track.id
+                ),
+            );
+            self.last_ended_playback_gen = Some(self.playback_generation);
+            return self.start_drm_track(track);
         }
 
         self.status_line = format!("Playing (DRM): {} — {}", track.artist_name(), track.title);
@@ -6420,16 +7237,19 @@ impl App {
             let _ = engine.pause();
         }
         if self.drm_standby_track_id == Some(track.id)
+            && self.drm_standby_cued
+            && self.drm_deck.is_running()
             && let Some(cue_gen) = self.drm_standby_gen
         {
             return self.promote_cued_drm_track(track, cue_gen, 0.0, &CrossfadeCurve::Smooth);
         }
-        self.drm_standby_track_id = None;
-        self.drm_standby_gen = None;
-        self.drm_standby_cued = false;
-        self.drm_standby_duration = 0.0;
+        self.invalidate_standby();
         self.drm_fade_out_gen = None;
         self.drm_fade_out_deadline = None;
+        self.drm_user_paused = false;
+        self.drm_load_started_at = Some(Instant::now());
+        self.drm_last_progress_pos = 0.0;
+        self.drm_last_progress_at = Some(Instant::now());
 
         let next_gen = self.alloc_generation();
         self.playback_generation = next_gen;
@@ -6437,8 +7257,11 @@ impl App {
         self.active_backend = ActiveBackend::DrmWebView;
         self.current_track = Some(track.clone());
         self.current_waveform = default_waveform();
-        self.standby_track_id = None;
-        self.standby_loading = false;
+        self.active_stream_loading_gen = None;
+        self.pending_load_baseline = None;
+        self.active_load_started_at = None;
+        self.active_fallback_streams.clear();
+        self.active_playback_progressed = false;
         self.crossfade_triggered_for_gen = None;
         self.swap_baseline_xfades = None;
         self.swap_baseline_preempts = None;
@@ -6469,19 +7292,27 @@ impl App {
         }
 
         let url = drm_widget_url(&track);
-        if let Err(err) =
-            self.drm_deck
-                .load_track(&url, next_gen, self.effective_volume_gain(), self.muted)
-        {
+        let expected_dur = (track.duration > 0).then_some(track.duration);
+        if let Err(err) = self.drm_deck.load_track_with_duration(
+            &url,
+            next_gen,
+            self.effective_drm_volume_gain(),
+            self.muted,
+            expected_dur,
+        ) {
+            let safe_err = crate::diagnostics::redact_secrets(&err);
             crate::diagnostics::error(
                 "drm",
-                format!("load_track failed (track_id={}): {err}", track.id),
+                format!("load_track failed (track_id={}): {safe_err}", track.id),
             );
-            self.active_backend = ActiveBackend::Native;
-            self.drm_telemetry = DrmTelemetry::default();
-            self.status_line = format!("DRM deck error: {err}");
-            self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
-            return Task::none();
+            return self.handle_track_playback_failure(
+                track.clone(),
+                PlaybackNotice::StreamError {
+                    track,
+                    message: safe_err,
+                },
+                true,
+            );
         }
         crate::diagnostics::record_breadcrumb(format!(
             "drm playback started (track_id={})",
@@ -6517,24 +7348,36 @@ impl App {
             self.track_listen_accum_secs = 0.0;
             self.track_listen_last_sample = None;
             self.refresh_companion_artwork_from_disk();
-            self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
-            self.push_platform_now_playing(true);
-            return Task::none();
+            let auto_advance = self.settings.drm_policy == DrmPolicy::SkipInShuffle;
+            return self.handle_track_playback_failure(
+                track.clone(),
+                PlaybackNotice::DrmProtected(track),
+                auto_advance,
+            );
+        }
+        if let Some(engine) = &self.engine {
+            let _ = engine.pause();
         }
         if self.active_backend == ActiveBackend::DrmWebView
             || self.drm_fade_out_deadline.is_some()
         {
             self.stop_drm_deck_per_policy();
-        } else {
-            self.cancel_drm_standby();
         }
+        self.invalidate_standby();
         self.playback_notice = None;
         let next_gen = self.alloc_generation();
         self.playback_generation = next_gen;
         self.current_track = Some(track.clone());
         self.current_waveform = default_waveform();
-        self.standby_track_id = None;
-        self.standby_loading = false;
+        self.active_stream_loading_gen = Some(next_gen);
+        self.pending_load_baseline = None;
+        self.active_load_started_at = Some(Instant::now());
+        self.active_fallback_streams.clear();
+        self.active_playback_progressed = false;
+        self.drm_load_started_at = None;
+        self.drm_last_progress_pos = 0.0;
+        self.drm_last_progress_at = None;
+        self.drm_user_paused = false;
         self.crossfade_triggered_for_gen = None;
         self.swap_baseline_xfades = None;
         self.swap_baseline_preempts = None;
@@ -6558,7 +7401,13 @@ impl App {
         self.status_line = format!("Loading: {} — {}", track.artist_name(), track.title);
         self.push_platform_now_playing(true);
 
-        let resolve_task = resolve_stream_task(track.clone(), false, next_gen);
+        let resolve_task = resolve_stream_task(
+            Arc::clone(&self.playback_api_client),
+            track.clone(),
+            false,
+            next_gen,
+            0,
+        );
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
         let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
         let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
@@ -6573,8 +7422,19 @@ impl App {
         self.playback_generation = next_gen;
         self.current_track = Some(track.clone());
         self.current_waveform = default_waveform();
+        self.standby_request_id = self.standby_request_id.wrapping_add(1).max(1);
         self.standby_track_id = None;
         self.standby_loading = false;
+        self.standby_failed_for = None;
+        self.active_stream_loading_gen = None;
+        self.pending_load_baseline = None;
+        self.active_load_started_at = None;
+        self.active_fallback_streams.clear();
+        self.active_playback_progressed = false;
+        self.drm_load_started_at = None;
+        self.drm_last_progress_pos = 0.0;
+        self.drm_last_progress_at = None;
+        self.drm_user_paused = false;
         self.crossfade_triggered_for_gen = None;
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = engine_pos;
@@ -6602,7 +7462,11 @@ impl App {
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
         let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
         let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
-        let preload_task = if !self.is_swap_in_flight() {
+        let dur_secs = track.duration as f64 / 1000.0;
+        let preload_task = if !self.is_swap_in_flight()
+            && dur_secs > 0.0
+            && dur_secs <= native_preload_window_secs(self.settings.crossfade_duration_secs)
+        {
             self.maybe_preload_standby()
         } else {
             Task::none()
@@ -6621,7 +7485,18 @@ impl App {
     }
 
     fn maybe_preload_standby(&mut self) -> Task<Message> {
-        if self.standby_loading || self.is_swap_in_flight() {
+        if self.standby_loading
+            || self.is_swap_in_flight()
+            || self.active_stream_loading_gen.is_some()
+        {
+            return Task::none();
+        }
+        if self.current_track.is_none() {
+            return Task::none();
+        }
+        let dur_secs = self.active_duration_secs();
+        let remaining = dur_secs - self.active_position_secs();
+        if dur_secs <= 0.0 || remaining > native_preload_window_secs(self.settings.crossfade_duration_secs) {
             return Task::none();
         }
         let Some(next) = self
@@ -6636,11 +7511,20 @@ impl App {
         }
         if self.current_track.as_ref().is_some_and(|c| c.id == next.id)
             || self.standby_track_id == Some(next.id)
+            || self.standby_failed_for == Some((self.playback_generation, next.id))
         {
             return Task::none();
         }
         self.standby_loading = true;
-        resolve_stream_task(next, true, self.playback_generation)
+        self.standby_request_id = self.standby_request_id.wrapping_add(1).max(1);
+        let req_id = self.standby_request_id;
+        resolve_stream_task(
+            Arc::clone(&self.playback_api_client),
+            next,
+            true,
+            self.playback_generation,
+            req_id,
+        )
     }
 
     fn current_source_snapshot(&self) -> (SourceId, String, Vec<Track>) {
@@ -13178,30 +14062,40 @@ fn sync_source_task(source: SourceId, me_id: u64, secret: Option<String>) -> Tas
     )
 }
 
-fn resolve_stream_task(track: Track, for_standby: bool, generation: u64) -> Task<Message> {
+fn resolve_stream_task(
+    api_client: PlaybackApiClient,
+    track: Track,
+    for_standby: bool,
+    generation: u64,
+    request_id: u64,
+) -> Task<Message> {
     let fallback_track = track.clone();
     Task::perform(
         async move {
-            let mut client = ScClient::new(KeyringCredentialStore::default())
-                .map_err(|e| (track.clone(), false, e.to_string()))?;
-            let mut working_track = track;
-            let mut streams = client
-                .resolve_playable_streams(&working_track, StreamPreference::Auto)
-                .await
-                .map_err(|e| (working_track.clone(), false, e.to_string()))?;
-
-            if streams.is_empty()
-                && let Ok(mut batch) = client.fetch_tracks_batch(&[working_track.id]).await
-                && let Some(fresh) = batch.pop()
-            {
-                working_track = fresh;
-                streams = client
-                    .resolve_playable_streams(&working_track, StreamPreference::Auto)
-                    .await
-                    .map_err(|e| (working_track.clone(), false, e.to_string()))?;
+            let mut guard = api_client.lock().await;
+            if guard.is_none() {
+                let fresh = ScClient::new(KeyringCredentialStore::default()).map_err(|e| {
+                    (
+                        track.clone(),
+                        false,
+                        crate::diagnostics::redact_secrets(&e.to_string()),
+                    )
+                })?;
+                *guard = Some(fresh);
             }
+            let client = guard.as_mut().expect("playback ScClient initialized");
+            let (working_track, streams) = client
+                .resolve_playable_streams_with_rehydrate(&track, StreamPreference::Auto)
+                .await
+                .map_err(|e| {
+                    (
+                        track.clone(),
+                        false,
+                        crate::diagnostics::redact_secrets(&e.to_string()),
+                    )
+                })?;
 
-            let Some(stream) = streams.into_iter().next() else {
+            if streams.is_empty() {
                 let summary = working_track.transcoding_summary();
                 let drm_only = !summary.has_native_playable
                     && (summary.widevine_drm > 0 || summary.unsupported_drm > 0);
@@ -13211,21 +14105,23 @@ fn resolve_stream_task(track: Track, for_standby: bool, generation: u64) -> Task
                     format!("No playable stream returned for '{}'", working_track.title)
                 };
                 return Err((working_track, drm_only, msg));
-            };
+            }
 
-            Ok::<_, (Track, bool, String)>((working_track, stream))
+            Ok::<_, (Track, bool, String)>((working_track, streams))
         },
         move |res| match res {
-            Ok((track, stream)) => Message::StreamResolved {
+            Ok((track, streams)) => Message::StreamResolved {
                 track,
-                stream,
+                streams,
                 for_standby,
                 generation,
+                request_id,
             },
             Err((track, drm_only, error)) => Message::StreamResolveFailed {
                 track: if track.id > 0 { track } else { fallback_track },
                 for_standby,
                 generation,
+                request_id,
                 drm_only,
                 error,
             },
@@ -14257,12 +15153,17 @@ mod tests {
             ),
             Some(Message::ToggleFullscreenWindow)
         ));
+        let primary_mod = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::COMMAND
+        } else {
+            keyboard::Modifiers::CTRL
+        };
         assert!(matches!(
             handle_app_event(
                 make_key_event(
                     keyboard::Key::Character("b".into()),
                     keyboard::key::Physical::Code(keyboard::key::Code::KeyB),
-                    keyboard::Modifiers::CTRL,
+                    primary_mod,
                 ),
                 event::Status::Ignored,
                 win_id,
@@ -14331,5 +15232,438 @@ mod tests {
             ),
             Some(Message::ScriptShortcutPressed(ref s)) if s == "Alt+F11"
         ));
+    }
+
+    fn test_track(id: u64, duration_ms: u64) -> Track {
+        Track {
+            id,
+            title: format!("Track {id}"),
+            duration: duration_ms,
+            ..Default::default()
+        }
+    }
+
+    fn test_drm_track(id: u64, duration_ms: u64) -> Track {
+        Track {
+            id,
+            title: format!("DRM Track {id}"),
+            duration: duration_ms,
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![sc_model::Transcoding {
+                    url: "https://api-v2.soundcloud.com/media/drm/stream/encrypted".to_string(),
+                    preset: "abr_sq".to_string(),
+                    quality: "sq".to_string(),
+                    snipped: false,
+                    format: Some(sc_model::TranscodingFormat {
+                        protocol: "ctr-encrypted-hls".to_string(),
+                        mime_type: "audio/mpegurl".to_string(),
+                    }),
+                }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn test_app() -> App {
+        let mut settings = AppSettings::default();
+        settings.drm_webview_playback_enabled = false;
+        settings.drm_policy = DrmPolicy::SkipInShuffle;
+        let scripts_dir = std::env::temp_dir().join(format!(
+            "sc-app-test-scripts-{}",
+            std::process::id()
+        ));
+        let (script_event_tx, _) = tokio::sync::broadcast::channel(16);
+        let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (companion_search_tx, companion_search_rx) = tokio::sync::mpsc::unbounded_channel();
+        let initial_script_eq = compute_script_eq_info(&settings);
+        let initial_script_crossfade = compute_script_crossfade_info(&settings, None, None);
+        let initial_script_auto_level = settings.auto_level_enabled;
+        App {
+            settings,
+            storage: None,
+            platform: None,
+            rt_handle: None,
+            http: reqwest::Client::new(),
+            playback_api_client: Arc::new(tokio::sync::Mutex::new(None)),
+            engine: None,
+            active_backend: ActiveBackend::Native,
+            drm_deck: DrmDeck::new(),
+            drm_telemetry: DrmTelemetry::default(),
+            drm_standby_track_id: None,
+            drm_standby_gen: None,
+            drm_standby_cued: false,
+            drm_standby_duration: 0.0,
+            drm_fade_out_gen: None,
+            drm_fade_out_deadline: None,
+            next_playback_gen: 0,
+            main_window: None,
+            mini_window: None,
+            window_size: Size::new(1280.0, 840.0),
+            is_maximized: false,
+            is_fullscreen: false,
+            settings_dirty_at: None,
+            me: None,
+            playlists: Vec::new(),
+            likes: Vec::new(),
+            feed: Vec::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            omnibar_input: String::new(),
+            resolved_tracks: Vec::new(),
+            resolved_title: String::new(),
+            resolved_url: None,
+            loaded_playlists: std::collections::HashMap::new(),
+            output_devices: Vec::new(),
+            artwork_disk_mb: 0.0,
+            artwork_disk_entries: 0,
+            active_nav: ActiveNav::Likes,
+            show_queue: true,
+            queue_tab: QueueTab::Queue,
+            queue_search: String::new(),
+            main_scroll_y: 0.0,
+            main_viewport_h: DEFAULT_VIEWPORT_HEIGHT,
+            queue_scroll_y: 0.0,
+            queue_viewport_h: DEFAULT_VIEWPORT_HEIGHT,
+            status_line: String::new(),
+            loading: false,
+            queue: TrueShuffleQueue::new(false),
+            current_track: None,
+            current_waveform: default_waveform(),
+            playback_generation: 0,
+            standby_track_id: None,
+            standby_loading: false,
+            standby_request_id: 0,
+            standby_failed_for: None,
+            active_stream_loading_gen: None,
+            pending_load_baseline: None,
+            active_load_started_at: None,
+            active_fallback_streams: Vec::new(),
+            active_playback_progressed: false,
+            consecutive_playback_errors: 0,
+            drm_load_started_at: None,
+            drm_last_progress_pos: 0.0,
+            drm_last_progress_at: None,
+            drm_user_paused: false,
+            crossfade_triggered_for_gen: None,
+            seek_base_secs: 0.0,
+            engine_pos_at_seek: 0.0,
+            muted: false,
+            last_persisted_secs: 0,
+            last_logged_stream_errors: 0,
+            last_logged_underruns: 0,
+            last_smtc_push: None,
+            artwork_cache: ArtworkMemoryCache::default(),
+            xfade_preset_name: String::new(),
+            xfade_save_open: false,
+            eq_preset_name: String::new(),
+            eq_save_open: false,
+            list_filter: String::new(),
+            list_filter_open: false,
+            track_sort: TrackSort::Default,
+            eq_anim_tick: 0,
+            toast: None,
+            sleep_timer_choice: SleepTimerChoice::Off,
+            sleep_deadline: None,
+            last_live_sync: Instant::now(),
+            live_sync_pending: 0,
+            dj_expand_in_flight: false,
+            dj_voice_client: DjVoiceClient::new(),
+            dj_voice_status: DjVoiceStatus::Off,
+            dj_script_gen: DjScriptGenerator::new(),
+            dj_tracks_since_spoke: 0,
+            dj_last_spoken_line: None,
+            dj_pending_cold_open: false,
+            dj_pending_subtitle: None,
+            dj_fast_skip_times: Vec::new(),
+            dj_drm_ducked: false,
+            swap_baseline_xfades: None,
+            swap_baseline_preempts: None,
+            swap_started_at: None,
+            stats_summary: ListeningSummary::default(),
+            stats_top_tracks: Vec::new(),
+            current_auto_level: None,
+            last_dj_status: None,
+            playback_notice: None,
+            context_menu: None,
+            update_info: None,
+            update_status: String::new(),
+            update_checking: false,
+            update_stage: UpdateStage::Idle,
+            update_download_progress: Arc::new(AtomicU8::new(0)),
+            dock_anim: EasedValue::new(0.0, 220),
+            sidebar_anim: EasedValue::new(1.0, 180),
+            right_panel_anim: EasedValue::new(1.0, 200),
+            view_enter_anim: EasedValue::new(1.0, 180),
+            waveform_reveal_anim: EasedValue::new(1.0, 220),
+            playhead_anim: EasedValue::new(0.0, 140),
+            volume_anim: EasedValue::new(1.0, 140),
+            toast_anim: EasedValue::new(0.0, 160),
+            script_manager: ScriptManagerHandle::new(scripts_dir, None),
+            script_shared_state: Arc::new(std::sync::RwLock::new(ScriptStateSnapshot::default())),
+            script_event_tx,
+            companion_cmd_tx,
+            companion_cmd_rx,
+            companion_artwork: Arc::new(std::sync::RwLock::new(None)),
+            companion_artwork_is_large: false,
+            companion_diagnostics: Arc::new(std::sync::RwLock::new(
+                CompanionDiagnosticsSnapshot::default(),
+            )),
+            companion_search_tx,
+            companion_search_rx: Some(companion_search_rx),
+            script_search_cache: Arc::new(Mutex::new(VecDeque::new())),
+            script_loading_playlists: HashSet::new(),
+            companion_server: None,
+            pending_script_cmds: VecDeque::new(),
+            script_ui: ScriptManagerUiSnapshot::default(),
+            script_status_badge: None,
+            script_fade_in_secs: None,
+            script_fade_out_secs: None,
+            last_ended_playback_gen: None,
+            track_listen_accum_secs: 0.0,
+            track_listen_last_sample: None,
+            last_script_track_id: None,
+            last_script_playing: false,
+            last_script_volume: 1.0,
+            last_script_muted: false,
+            last_script_queue_len: 0,
+            last_script_queue_index: None,
+            last_script_eq: initial_script_eq,
+            last_script_crossfade: initial_script_crossfade,
+            last_script_auto_level: initial_script_auto_level,
+            last_script_progress_push: Instant::now(),
+            last_script_levels_push: Instant::now(),
+            last_companion_diag_refresh: Instant::now(),
+            last_script_ui_refresh: Instant::now(),
+            acknowledged_error_count: 0,
+            error_popover_open: false,
+            last_logged_script_errors: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn false_eof_cascade_blocked_while_load_is_pending() {
+        let mut app = test_app();
+        let track_a = test_track(1, 180_000);
+        let track_b = test_track(2, 12_000);
+        let track_c = test_track(3, 180_000);
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![track_a, track_b.clone(), track_c],
+            Some(2),
+        );
+        app.seek_base_secs = 0.0;
+        app.engine_pos_at_seek = 0.0;
+
+        // Track B starts loading while Track A's outgoing deck still reports pos=180.0 / drained / EOF.
+        let _ = app.start_playing_track(track_b.clone());
+        assert_eq!(app.active_stream_loading_gen, Some(app.playback_generation));
+        assert!(app.active_load_started_at.is_some());
+
+        for _ in 0..10 {
+            let load_pending = is_native_load_pending(
+                app.active_stream_loading_gen,
+                app.pending_load_baseline,
+            );
+            assert!(load_pending);
+            let pos = app.current_position_secs(180.0);
+            assert_eq!(pos, 0.0);
+            let dur_secs = track_b.duration as f64 / 1000.0;
+            let remaining = dur_secs - pos;
+            let decoder_eof_drained = !load_pending && pos >= 1.0;
+            assert!(!should_trigger_native_eof(
+                remaining,
+                dur_secs,
+                decoder_eof_drained
+            ));
+            assert_eq!(app.current_track.as_ref().map(|t| t.id), Some(2));
+        }
+
+        // After StreamResolved commits LoadDeck, pending_load_baseline keeps pos=0.0 until load_seq advances.
+        app.active_stream_loading_gen = None;
+        app.pending_load_baseline = Some(4);
+        assert!(is_native_load_pending(
+            app.active_stream_loading_gen,
+            app.pending_load_baseline
+        ));
+        assert_eq!(app.current_position_secs(180.0), 0.0);
+    }
+
+    #[test]
+    fn consecutive_playback_errors_circuit_breaker_caps_and_resets() {
+        let mut app = test_app();
+        let tracks: Vec<Track> = (1..=8).map(|i| test_track(i, 120_000)).collect();
+        app.queue
+            .replace_source(SourceId::Likes, "Likes".to_string(), tracks, Some(1));
+
+        for expected in 1..=MAX_CONSECUTIVE_AUTO_SKIPS {
+            let cur = app.queue.current_track().cloned().unwrap();
+            let _ = app.handle_track_playback_failure(
+                cur.clone(),
+                PlaybackNotice::StreamError {
+                    track: cur,
+                    message: "boom".to_string(),
+                },
+                true,
+            );
+            assert_eq!(app.consecutive_playback_errors, expected);
+            assert!(app.playback_notice.is_none());
+        }
+
+        // At cap: stops auto-skipping and preserves the notice.
+        let cur = app.queue.current_track().cloned().unwrap();
+        let _ = app.handle_track_playback_failure(
+            cur.clone(),
+            PlaybackNotice::StreamError {
+                track: cur.clone(),
+                message: "still broken".to_string(),
+            },
+            true,
+        );
+        assert_eq!(app.consecutive_playback_errors, MAX_CONSECUTIVE_AUTO_SKIPS);
+        assert!(matches!(
+            app.playback_notice,
+            Some(PlaybackNotice::StreamError { ref track, .. }) if track.id == cur.id
+        ));
+
+        // Real playback progress (> 1.5 s while playing) resets the breaker.
+        assert!(!should_mark_playback_progressed(true, 1.5));
+        assert!(!should_mark_playback_progressed(false, 2.0));
+        assert!(should_mark_playback_progressed(true, 1.6));
+        if should_mark_playback_progressed(true, 1.6) {
+            app.consecutive_playback_errors = 0;
+        }
+        assert!(can_auto_skip_on_error(
+            true,
+            app.consecutive_playback_errors,
+            app.queue.len()
+        ));
+    }
+
+    #[test]
+    fn unknown_duration_advances_on_eof_and_sleep_eot_suppresses_crossfade() {
+        // dur_secs <= 0.0 still advances when decoder_eof_drained is true.
+        assert!(should_trigger_native_eof(f64::MAX, 0.0, true));
+        assert!(!should_trigger_native_eof(f64::MAX, 0.0, false));
+
+        // SleepTimerChoice::EndOfTrack triggers on both near-end and early decoder_eof_drained.
+        assert!(should_trigger_sleep_eot(
+            SleepTimerChoice::EndOfTrack,
+            0.2,
+            120.0,
+            false
+        ));
+        assert!(should_trigger_sleep_eot(
+            SleepTimerChoice::EndOfTrack,
+            45.0,
+            120.0,
+            true
+        ));
+        assert!(should_trigger_sleep_eot(
+            SleepTimerChoice::EndOfTrack,
+            f64::MAX,
+            0.0,
+            true
+        ));
+        assert!(!should_trigger_sleep_eot(
+            SleepTimerChoice::Off,
+            0.1,
+            120.0,
+            true
+        ));
+
+        // Crossfade clamping on short tracks & tiny remaining times.
+        assert_eq!(compute_effective_crossfade_secs(6.0, 4.0, 1.5), None);
+        assert_eq!(compute_effective_crossfade_secs(6.0, 0.2, 60.0), None);
+        assert_eq!(compute_effective_crossfade_secs(6.0, 1.0, 10.0), Some(0.9));
+        assert_eq!(compute_effective_crossfade_secs(10.0, 8.0, 6.0), Some(3.0));
+    }
+
+    #[test]
+    fn standby_request_id_rejects_stale_responses_and_failure_prevents_retry_storm() {
+        let mut app = test_app();
+        let cur = test_track(1, 25_000);
+        let next = test_track(2, 180_000);
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![cur.clone(), next.clone()],
+            Some(1),
+        );
+        app.current_track = Some(cur);
+        app.playback_generation = 7;
+        app.standby_request_id = 3;
+        app.standby_loading = true;
+        app.seek_base_secs = 15.0;
+
+        // Stale request_id from earlier queue order must NOT clear standby_loading or fail next.
+        let _ = app.update(Message::StreamResolveFailed {
+            track: next.clone(),
+            for_standby: true,
+            generation: 7,
+            request_id: 2,
+            drm_only: false,
+            error: "stale".to_string(),
+        });
+        assert!(app.standby_loading);
+        assert_eq!(app.standby_failed_for, None);
+
+        // Stale generation also rejected.
+        let _ = app.update(Message::StreamResolved {
+            track: next.clone(),
+            streams: Vec::new(),
+            for_standby: true,
+            generation: 6,
+            request_id: 3,
+        });
+        assert!(app.standby_loading);
+
+        // Matching standby failure records standby_failed_for and updates DRM-only metadata in queue.
+        let drm_next = test_drm_track(2, 180_000);
+        let _ = app.update(Message::StreamResolveFailed {
+            track: drm_next,
+            for_standby: true,
+            generation: 7,
+            request_id: 3,
+            drm_only: true,
+            error: "drm".to_string(),
+        });
+        assert!(!app.standby_loading);
+        assert_eq!(app.standby_failed_for, Some((7, 2)));
+        assert!(is_drm_only_track(app.queue.track_by_id(2).unwrap()));
+
+        // Subsequent preload call does not loop/bump request_id for the failed track in this gen.
+        let prev_req = app.standby_request_id;
+        let _ = app.maybe_preload_standby();
+        assert!(!app.standby_loading);
+        assert_eq!(app.standby_request_id, prev_req);
+    }
+
+    #[test]
+    fn initial_source_start_skips_drm_only_track_and_history_preserves_play_next() {
+        let mut app = test_app();
+        let drm0 = test_drm_track(10, 180_000);
+        let ok1 = test_track(11, 180_000);
+        let queued = test_track(12, 180_000);
+        let hist = test_track(13, 180_000);
+
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![drm0, ok1.clone(), queued.clone()],
+            None,
+        );
+        let initial = app.pick_initial_playable_track().unwrap();
+        assert_eq!(initial.id, ok1.id);
+
+        assert!(app.queue.play_next(queued.clone()));
+        let _ = app.update(Message::PlayHistoryTrack(hist.clone()));
+        assert_eq!(app.current_track.as_ref().map(|t| t.id), Some(hist.id));
+        assert_eq!(
+            app.queue
+                .peek_next_playable(DrmPolicy::PlayPreview)
+                .map(|t| t.id),
+            Some(queued.id)
+        );
     }
 }
