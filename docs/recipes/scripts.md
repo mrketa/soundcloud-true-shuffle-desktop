@@ -1,11 +1,29 @@
-# Script Examples
+# In-App Script Recipes
 
-Copy any of these into your `scripts/` folder, click **Reload**, review permissions, and turn the script **ON**.
+Copy any script below into your `scripts/` folder, click **Reload**, review its permissions, and toggle it **ON**.
 
-## 1. Night Mode EQ (`night-mode-eq.js`)
+## Recipe Directory
 
-Included with the **Examples** button. Automatically activates the **Late Night** EQ preset after your chosen hour.
+| # | Script | What It Does | Starter? | Permissions |
+| --- | --- | --- | --- | --- |
+| 1 | [Night Mode EQ](#_1-night-mode-eq) | Switches to **Late Night** EQ after your chosen hour | Yes | `audio:write`, `playback:read`, `ui:actions` |
+| 2 | [Auto-Skip Short Tracks](#_2-auto-skip-short-tracks) | Skips intros/skits shorter than a threshold | Yes | `playback:control`, `playback:read`, `ui:actions` |
+| 3 | [Custom DJ Announcer](#_3-custom-dj-announcer) | Sidebar button to announce current track via AI DJ | Yes | `dj:speak`, `playback:read`, `ui:actions` |
+| 4 | [Artist Blocker](#_4-artist-blocker) | Right-click blocklist template using `sc.storage` | No | `playback:read`, `playback:control`, `library:read`, `ui:actions`, `storage` |
+| 5 | [Genre Accent Palette](#_5-genre-accent-palette) | Changes accent color dynamically by genre | No | `playback:read`, `theme:write`, `ui:actions` |
+| 6 | [ListenBrainz Scrobbler](#_6-listenbrainz-scrobbler) | Submits listens on `track_ended` via `sc.net.fetch` | No | `playback:read`, `ui:actions`, `storage`, `net:fetch` |
+| 7 | [Hotkey Now-Playing Copier](#_7-hotkey-now-playing-copier) | Copies active track on `Ctrl+Shift+C` (write-only) | Similar\* | `playback:read`, `ui:actions`, `ui:clipboard` |
+| 8 | [Live Lyrics & Clean Info](#_8-live-lyrics-clean-info) | Shows synced lyric line in sidebar badge | Yes | `playback:read`, `library:read`, `net:fetch`, `ui:actions` |
 
+*\*Included combined with scrobble logging as `smart-scrobble-and-copy.js` via **Settings → Scripts & API → Examples**.*
+
+---
+
+## 1. Night Mode EQ
+
+Automatically enables the **Late Night** EQ preset after your chosen hour and resets to **Flat** in the morning.
+
+::: details View `night-mode-eq.js`
 ```js
 // @name Night Mode EQ
 // @version 1.0.0
@@ -59,11 +77,13 @@ sc.on("setting_changed", (data) => {
 checkNightMode();
 setInterval(checkNightMode, 60000);
 ```
+:::
 
-## 2. Auto-Skip Short Tracks (`auto-skip-short-tracks.js`)
+## 2. Auto-Skip Short Tracks
 
-Included with the **Examples** button. Skips intros/skits shorter than your chosen minimum duration.
+Skips intros or skits shorter than a configurable threshold in seconds.
 
+::: details View `auto-skip-short-tracks.js`
 ```js
 // @name Auto-Skip Short Tracks
 // @version 1.0.0
@@ -96,11 +116,13 @@ sc.on("track_changed", (data) => {
   }
 });
 ```
+:::
 
-## 3. Custom DJ Announcer (`custom-dj-announcer.js`)
+## 3. Custom DJ Announcer
 
-Included with the **Examples** button. Adds a sidebar button to announce the active track via the local AI DJ voice.
+Adds a **Sidebar** button to announce the active track via the local AI DJ voice.
 
+::: details View `custom-dj-announcer.js`
 ```js
 // @name Custom DJ Announcer
 // @version 1.0.0
@@ -120,11 +142,15 @@ sc.on("action_triggered", (data) => {
   sc.dj.speak("You're listening to " + track.title + " by " + track.artist + ".");
 });
 ```
+:::
 
-## 4. Artist Blocker (`artist-blocker.js`)
+## 4. Artist Blocker
 
-Adds a right-click **Track Context Menu** item that saves an artist to persistent `sc.storage` and automatically skips their tracks whenever they play.
+::: info Built-in in v0.2.5
+Native right-click **Block track** / **Block artist** (persisted in SQLite and managed in **Settings → Blocklist**) is now built directly into the desktop app. This recipe remains as a useful example for custom `track_context_menu` + `sc.storage` rules.
+:::
 
+::: details View `artist-blocker.js`
 ```js
 // @name Artist Blocker
 // @version 1.0.0
@@ -185,11 +211,13 @@ sc.on("track_changed", (data) => {
 
 saveBlocked(loadBlocked());
 ```
+:::
 
-## 5. Genre Accent Palette (`genre-palette.js`)
+## 5. Genre Accent Palette
 
-Shifts the player's accent color dynamically based on the active track's genre without wiping your base theme.
+Shifts the active accent color dynamically based on the track's genre without replacing your base theme.
 
+::: details View `genre-palette.js`
 ```js
 // @name Genre Accent Palette
 // @version 1.0.0
@@ -217,11 +245,13 @@ sc.on("track_changed", (data) => {
   sc.theme.resetPalette();
 });
 ```
+:::
 
-## 6. ListenBrainz / Last.fm Scrobbler (`listenbrainz-scrobbler.js`)
+## 6. ListenBrainz Scrobbler
 
-Uses the v2.0 `track_ended` event (`completed`, `skipped`, `listened_secs`) and `res.json()` to submit finished listens to [ListenBrainz](https://listenbrainz.org) over HTTPS. *(To target Last.fm instead, swap `@connect` to `ws.audioscrobbler.com` and sign the `track.scrobble` POST parameters.)*
+Submits finished listens on `track_ended` (`completed`, `skipped`, `listened_secs`) to [ListenBrainz](https://listenbrainz.org) over HTTPS. *(To target Last.fm, swap `@connect` to `ws.audioscrobbler.com` and sign the `track.scrobble` POST body.)*
 
+::: details View `listenbrainz-scrobbler.js`
 ```js
 // @name ListenBrainz Scrobbler
 // @version 2.0.0
@@ -306,11 +336,13 @@ sc.on("track_ended", (data) => {
 
 updateBadge();
 ```
+:::
 
-## 7. Hotkey + Clipboard Now-Playing Copier (`copy-now-playing-hotkey.js`)
+## 7. Hotkey Now-Playing Copier
 
-Binds a non-reserved in-app shortcut (`Ctrl+Shift+C`) and a sidebar button to copy the current track + SoundCloud link using the write-only `ui:clipboard` permission. *(A combined starter version is also installed via **Settings → Scripts & API → Examples** as `smart-scrobble-and-copy.js`.)*
+Binds `Ctrl+Shift+C` and a sidebar button to copy the active track and link via write-only `ui:clipboard`.
 
+::: details View `copy-now-playing-hotkey.js`
 ```js
 // @name Hotkey Now-Playing Copier
 // @version 2.0.0
@@ -356,11 +388,13 @@ sc.on("hotkey_triggered", (data) => {
   }
 });
 ```
+:::
 
-## 8. Live Lyrics & Clean Track Info (`live-lyrics-and-info.js`)
+## 8. Live Lyrics & Clean Info
 
-Included with the **Examples** button (5th starter script). Uses API v2.1 `sc.library.fetchMetadata(...)` (requires `library:read` + `net:fetch`, no `@connect` domain needed) to fetch clean album metadata and synced lyrics from iTunes Search and LRCLIB and display the active lyric line in the sidebar status badge.
+Uses `sc.library.fetchMetadata(...)` (requires `library:read` + `net:fetch`, no `@connect` needed) to display the current synced lyric line in the sidebar badge.
 
+::: details View `live-lyrics-and-info.js`
 ```js
 // @name Live Lyrics & Clean Info
 // @version 1.0.0
@@ -432,3 +466,4 @@ sc.on("action_triggered", (data) => {
 
 loadMetadataForCurrent();
 ```
+:::

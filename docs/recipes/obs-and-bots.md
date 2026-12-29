@@ -1,11 +1,28 @@
-# OBS Overlay & External Bots
+# OBS Overlays & Bots
 
-Enable **Settings → Scripts & API → Localhost Companion API** and copy your token with **Copy Token**.
+Enable **Settings → Scripts & API → Localhost Companion API** and grab your token with **Copy Token**.
 
-## 1. Standalone OBS Now-Playing Overlay
+::: info Local HTML & `Origin` Header (`v0.2.5`)
+Omitted `Origin`, `file://` (OBS *Local file* Browser Sources), and loopback origins (`http://127.0.0.1[:port]` / `http://localhost[:port]`) are allowed. **`Origin: null` is rejected by default** — do not load overlays inside sandboxed iframes or `data:` URLs.
+:::
 
-Save this as `now-playing.html`, replace `YOUR_TOKEN`, and add it in OBS Studio as a **Browser Source** (recommended: `460 × 104`, check *Local file*).
+## Integration Directory
 
+| # | Integration | Uses | Size / Setup |
+| --- | --- | --- | --- |
+| 1 | [Now-Playing Card](#_1-now-playing-card) | WebSocket `track_changed` / `track_progress` | OBS Browser Source `460 × 104` |
+| 2 | [Waveform + Cover + VU Meter](#_2-waveform-local-cover-vu-meter) | `/artwork/current`, `/waveform`, `audio_levels` | OBS Browser Source `520 × 124` |
+| 3 | [AI DJ Live Subtitles](#_3-ai-dj-live-subtitles) | WebSocket `dj_spoke` | OBS Browser Source `900 × 120` |
+| 4 | [Plaintext, Search & Batch](#_4-plaintext-search-batch-commands) | `/now-playing.txt`, `/search`, `/commands` | curl / PowerShell / Python |
+| 5 | [Live Metadata & Synced Lyrics](#_5-live-metadata-synced-lyrics) | `/now-playing`, `/metadata/current`, `/tracks`, `/resolve` | curl / Python |
+
+---
+
+## 1. Now-Playing Card
+
+Minimal transparent dark card with artwork, title, artist, progress bar, and auto-reconnect. Save as `now-playing.html`, replace `YOUR_TOKEN`, and add in OBS as a **Browser Source** (`460 × 104`, check *Local file*).
+
+::: details Full HTML file (`now-playing.html`)
 ```html
 <!doctype html>
 <html lang="en">
@@ -125,16 +142,13 @@ Save this as `now-playing.html`, replace `YOUR_TOKEN`, and add it in OBS Studio 
 </body>
 </html>
 ```
+:::
 
-## 2. OBS Waveform + Live Local Cover + Audio Levels (`obs-waveform-cover.html`)
+## 2. Waveform + Local Cover + VU Meter
 
-Uses Companion API v2.0 endpoints:
-- Fetches cached cover art directly from `GET /api/v1/artwork/current` (using `Authorization: Bearer` — no external CDN requests in OBS).
-- Draws the track's live SoundCloud waveform from `GET /api/v1/waveform` with a progress playhead.
-- Opts into 5 Hz stereo audio metering via `{ "type": "subscribe", "events": ["track_changed", "track_progress", "audio_levels"] }`.
+Fetches cached cover art from `GET /api/v1/artwork/current` (no external CDN requests in OBS), renders the track waveform from `GET /api/v1/waveform`, and opts into 5 Hz stereo `audio_levels`. Add as an OBS **Browser Source** (`520 × 124`, *Local file*).
 
-Save as `obs-waveform-cover.html`, replace `YOUR_TOKEN`, and add as an OBS **Browser Source** (`520 × 124`, *Local file*).
-
+::: details Full HTML file (`obs-waveform-cover.html`)
 ```html
 <!doctype html>
 <html lang="en">
@@ -294,11 +308,13 @@ Save as `obs-waveform-cover.html`, replace `YOUR_TOKEN`, and add as an OBS **Bro
 </body>
 </html>
 ```
+:::
 
-## 3. AI DJ Live Subtitles Overlay (`obs-dj-subtitles.html`)
+## 3. AI DJ Live Subtitles
 
-Subscribes strictly to `dj_spoke` events and renders live lower-third captions whenever the local AI DJ host speaks. Add as an OBS **Browser Source** (`900 × 120`, *Local file*).
+Subscribes strictly to `dj_spoke` events and renders lower-third captions whenever the local AI DJ speaks. Add as an OBS **Browser Source** (`900 × 120`, *Local file*).
 
+::: details Full HTML file (`obs-dj-subtitles.html`)
 ```html
 <!doctype html>
 <html lang="en">
@@ -369,13 +385,15 @@ Subscribes strictly to `dj_spoke` events and renders live lower-third captions w
 </body>
 </html>
 ```
+:::
 
-## 4. Plaintext Now-Playing (`GET /api/v1/now-playing.txt`), Search & Batch Commands
+## 4. Plaintext, Search & Batch Commands
 
-Use `/api/v1/now-playing.txt` to feed OBS **Text (GDI+)** files, Streamer.bot, or Twitch `!song` commands without parsing JSON:
+Feed OBS **Text (GDI+)** sources, Streamer.bot, Twitch `!song` commands, or Stream Deck buttons:
 
-### curl
-```bash
+::: code-group
+
+```bash [curl]
 # Default plaintext ("Artist — Title", empty when idle)
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   http://127.0.0.1:38471/api/v1/now-playing.txt
@@ -388,7 +406,7 @@ curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   "http://127.0.0.1:38471/api/v1/search?q=synthwave&limit=5"
 
-# Batch up to 16 commands atomically with request IDs
+# Batch up to 16 commands atomically
 curl -sS -X POST \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
@@ -396,8 +414,7 @@ curl -sS -X POST \
   http://127.0.0.1:38471/api/v1/commands
 ```
 
-### Windows PowerShell (Stream Deck / OBS Text File Sync)
-```powershell
+```powershell [PowerShell]
 $headers = @{ Authorization = "Bearer YOUR_TOKEN" }
 
 # Toggle play/pause
@@ -407,18 +424,14 @@ Invoke-RestMethod -Method Post `
   -ContentType "application/json" `
   -Body '{"cmd":"toggle_play_pause"}'
 
-# Write plaintext now-playing to a file for OBS Text (GDI+)
+# Sync plaintext file for OBS Text (GDI+)
 $line = Invoke-RestMethod `
   -Uri "http://127.0.0.1:38471/api/v1/now-playing.txt?fmt={artist} - {title} [{status}]" `
   -Headers $headers
 Set-Content -Path "$env:TEMP\now-playing.txt" -Value $line -Encoding UTF8
 ```
 
-## 5. Python Remote / Event Listener
-
-Zero external deps for polling, search, and batch control (or add `websockets` for live push events):
-
-```python
+```python [Python (stdlib)]
 import json, urllib.parse, urllib.request
 
 BASE = "http://127.0.0.1:38471"
@@ -454,21 +467,21 @@ print(send_batch([
 ]))
 ```
 
-## 6. Live Metadata, Resolve & Synced Lyrics (Companion API v2.1)
+:::
 
-Fetch clean track metadata, album/year, 600 px artwork, and LRC-parsed synced lyrics without maintaining SoundCloud cookies or external API keys:
+## 5. Live Metadata & Synced Lyrics
 
-### curl
-```bash
-# Compact current playback + full ScriptTrackInfo (clean_title, clean_artist, counts, label)
+Fetch clean track metadata, album/year, 600 px cover art, and LRC-parsed synced lyrics without external API keys:
+
+::: code-group
+
+```bash [curl]
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   http://127.0.0.1:38471/api/v1/now-playing
 
-# Enrich currently playing track via iTunes Search + LRCLIB (pass ?lyrics=0 to skip lyrics)
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   http://127.0.0.1:38471/api/v1/metadata/current
 
-# Lookup an arbitrary SoundCloud track ID or resolve a SoundCloud URL
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   http://127.0.0.1:38471/api/v1/tracks/123456789
 
@@ -476,10 +489,7 @@ curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   "http://127.0.0.1:38471/api/v1/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Ftrack"
 ```
 
-### Python Synced Lyrics Ticker
-```python
-import time
-
+```python [Python Ticker]
 np = get_json("/api/v1/now-playing")
 meta = get_json("/api/v1/metadata/current?lyrics=1")
 pos = np.get("position_secs", 0.0)
@@ -494,3 +504,5 @@ print(f"{meta.get('matched_artist') or meta['query_artist']} — {meta.get('matc
 print("Album:", meta.get("album"), meta.get("release_year"))
 print("Current line:", active or ("(Instrumental)" if meta.get("instrumental") else "(No synced lyrics)"))
 ```
+
+:::

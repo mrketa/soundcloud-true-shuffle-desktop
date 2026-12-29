@@ -1,49 +1,77 @@
 # Permissions & Security
 
-Scripts and external tools get broad control over **player features**, while a hard security boundary protects your **SoundCloud account** and your **operating system**.
+Scripts and external tools get broad control over **player features**, while a hard security boundary protects your **SoundCloud account** and **operating system**.
 
-## Hard Guarantees
+::: tip Security at a Glance
+- **Zero Credential Access:** `sc-scripts` has no dependency on `sc-auth` or the OS keyring — tokens, cookies, `track_authorization`, signed CDN stream URLs, and `script_api_token` are never exposed.
+- **Zero OS / Filesystem Access:** Pure-Rust `boa_engine` with `IdleModuleLoader` — no shell, no Node.js modules, no DOM, no filesystem reads/writes, and no dynamic `import()`.
+- **Zero Overhead When Off:** Disabling **Script Engine** immediately terminates `sc-scripts-vm`; disabling **Localhost Companion API** immediately closes the TCP listener.
+- **Write-Only Clipboard:** `ui:clipboard` can copy UTF-8 text (max 16 KB) via `sc.ui.copyText(...)`, never read clipboard contents.
+:::
 
-- **Zero Credential Access:** The `sc-scripts` crate has **no** dependency on `sc-auth` or the OS keyring. Scripts and Companion API clients can never read `oauth_token`, `oauth_refresh_token`, `datadome`, `sc_session`, `track_authorization`, signed CDN stream URLs, or `script_api_token`.
-- **Zero OS Access:** Scripts run in pure-Rust `boa_engine` with `IdleModuleLoader` enabled — no filesystem access, no shell/process spawning, no Node.js modules, no DOM, and no dynamic `import()`.
-- **Write-Only Clipboard Boundary:** `ui:clipboard` permits writing UTF-8 text (capped at 16 KB) via `sc.ui.copyText(...)` only. There is **no** API for scripts or Companion clients to read the OS clipboard, preventing secret/password exfiltration.
-- **Real-Time Audio & UI Isolation:** Scripts execute strictly on a dedicated background thread (`sc-scripts-vm`). Audio callbacks (including lock-free peak/RMS metering atomics) and the Iced UI thread never run JavaScript or allocate on the real-time audio path.
-- **Zero Overhead When Off:** Disabling **Script Engine** immediately terminates `sc-scripts-vm` and clears pending commands. Disabling **Localhost Companion API** closes the TCP listener immediately.
+---
 
-## Permission Keys
+## Permission Keys (12)
 
-Declare the minimal required set of the **12 permission keys** in your script header (`// @permissions ...`):
+Declare the minimal set needed in your script header (`// @permissions ...`):
 
-| Permission Key | Grants Access To |
-| --- | --- |
-| `playback:read` | Read playback state, current track, waveform, live audio levels, EQ/presets/crossfade state, DJ state/voices, and theme name. *(Without `queue:read` or `library:read`, `getState()` omits queue/history/library/stats/top_tracks/playlist_tracks.)* |
-| `playback:control` | Play, pause, toggle, next, prev, seek, volume, mute, shuffle, reshuffle, play track/playlist/likes/feed/search/URL. |
-| `queue:read` | Read queue tracks, `current_index`, and play history. |
-| `queue:write` | Play next, append/add tracks, merge playlists, jump to index, move, remove, clear, reorder (`setOrder`), and `optimizeForDj`. |
-| `audio:write` | Toggle/set 5-band EQ, load/save EQ presets, crossfade (including curves & split fades), auto-level, sleep timer, and output device selection. |
-| `library:read` | Read likes, playlists, cached/loaded playlist tracks, feed, listening stats, top tracks, and run live SoundCloud search (`sc.library.search`). |
-| `dj:speak` | Toggle True DJ, pick archetype, expand queue, configure DJ voice enablement/frequency/volume, and trigger local AI DJ speech (`sc.dj.speak`). |
-| `theme:write` | Switch built-in themes, apply custom hex `PaletteOverride`, and reset palette. |
-| `ui:actions` | Register/unregister sidebar & context-menu actions, bind non-reserved in-app hotkeys, register declarative settings, show toasts, set status badge, navigate views, and toggle mini-player/queue panel. |
-| `ui:clipboard` | **Write-only** system clipboard copy (`sc.ui.copyText`, max 16 KB UTF-8). Cannot read clipboard contents. |
-| `storage` | Persistent per-script JSON key/value store (`sc.storage.*`). |
-| `net:fetch` | Synchronous `https://` requests restricted strictly to domains listed in `// @connect`. |
+| Category | Permission Key | Grants Access To |
+| --- | --- | --- |
+| **Playback** | `playback:read` | State, current track, waveform, live audio levels, EQ/crossfade info, DJ state/voices, and active theme name. *(Omits queue/history/library/stats without `queue:read`/`library:read`.)* |
+| **Playback** | `playback:control` | Play, pause, toggle, next, prev, seek, volume, mute, shuffle, reshuffle, and playing tracks/playlists/likes/feed/search/URLs. |
+| **Queue** | `queue:read` | Read queue tracks, `current_index`, and play history. |
+| **Queue** | `queue:write` | Play next, append/add tracks, merge playlists, jump, move, remove, clear, `setOrder`, and `optimizeForDj`. |
+| **Audio** | `audio:write` | EQ toggle/bands/presets, save custom EQ presets, crossfade (curves & split fades), auto-level, sleep timer, and output device selection. |
+| **Library** | `library:read` | Likes, playlists, cached playlist tracks, feed, stats, top tracks, and live SoundCloud search (`sc.library.search`). |
+| **True DJ** | `dj:speak` | Toggle True DJ, archetype, queue expansion, voice settings, and local AI DJ speech (`sc.dj.speak`). |
+| **Appearance** | `theme:write` | Switch built-in themes, apply hex `PaletteOverride` colors, and reset palette. |
+| **UI** | `ui:actions` | Register sidebar/context-menu actions, non-reserved hotkeys, native settings, toasts, status badge, navigation, and mini-player/queue toggles. |
+| **UI** | `ui:clipboard` | **Write-only** clipboard copy (`sc.ui.copyText`, max 16 KB UTF-8). No read API exists. |
+| **Data** | `storage` | Isolated per-script JSON key/value store (`sc.storage.*`). |
+| **Network** | `net:fetch` | Synchronous `https://` requests restricted strictly to hostnames listed in `// @connect`. |
 
-## SHA-256 Permission Re-Approval
+### SHA-256 Permission Re-Approval
 
-Every script receives a deterministic SHA-256 `permissions_fingerprint` computed from its sorted `@permissions` and sorted `@connect` domains. When you enable a script, the player stores `script_id -> fingerprint`. If the script file is later modified to request any new permission (such as adding `ui:clipboard` or `net:fetch`) or domain, it is automatically paused with **Permissions changed — review and re-enable**.
+Every script gets a deterministic SHA-256 `permissions_fingerprint` computed from its sorted `@permissions` and sorted `@connect` domains. If an edited file adds a new permission or domain, it is automatically paused with **Permissions changed — review and re-enable**.
+
+---
 
 ## In-App Script Hotkeys
 
-Scripts with `ui:actions` can bind keyboard shortcuts via `sc.ui.registerHotkey(shortcut, actionId)` or the 4th argument of `sc.ui.registerAction(...)`, guarded by `validate_script_shortcut`:
+Scripts with `ui:actions` can bind shortcuts via `sc.ui.registerHotkey(shortcut, actionId)` or the 4th argument of `sc.ui.registerAction(...)`:
 
-- **Allowlist:** Must include at least `Ctrl` or `Alt` (with optional `Shift`) plus a single `A-Z`, `0-9`, or `F1`–`F12` key. Shortcuts are canonicalized to `Ctrl+Alt+Shift+<Key>` (e.g. `"shift + alt + f9"` → `"Alt+Shift+F9"`).
-- **Rejected inputs:** Single unmodified keys, `Shift`-only shortcuts, `Meta`/`Super` modifiers, duplicate modifiers, non-alphanumeric keys (`Space`, etc.), and shortcuts longer than 64 characters.
-- **Reserved OS & App Shortcuts (always blocked):**
-  `Ctrl+A`, `Ctrl+B`, `Ctrl+C`, `Ctrl+F`, `Ctrl+K`, `Ctrl+Q`, `Ctrl+V`, `Ctrl+W`, `Ctrl+X`, `Ctrl+Y`, `Ctrl+Z`, and `Alt+F4`.
-- **No Native Hijacking:** Script hotkeys are only active while the player window is focused, are evaluated **after** built-in app shortcuts, ignore key-repeat events, and deliver `hotkey_triggered` strictly to the owning `script_id`.
+- **Allowed:** At least `Ctrl` or `Alt` (plus optional `Shift`) + one key in `A-Z`, `0-9`, or `F1`–`F12`. Canonicalized to `Ctrl+Alt+Shift+<Key>` (e.g. `"shift + alt + f9"` → `"Alt+Shift+F9"`).
+- **Blocked inputs:** Single unmodified keys, `Shift`-only, `Meta`/`Super`, duplicate modifiers, non-alphanumeric keys (`Space`, …), and strings over 64 chars.
+- **Reserved OS & app shortcuts (always rejected):** `Ctrl+A`, `Ctrl+B`, `Ctrl+C`, `Ctrl+F`, `Ctrl+K`, `Ctrl+Q`, `Ctrl+V`, `Ctrl+W`, `Ctrl+X`, `Ctrl+Y`, `Ctrl+Z`, `Alt+F4`.
+- **Window-scoped:** Evaluated only while focused, **after** built-in app shortcuts, ignoring key repeats, and delivered solely to the owning `script_id`.
 
-## Sandbox Limits (`boa_engine`)
+---
+
+## Companion API Hardening (`127.0.0.1`)
+
+- **Disabled by default;** binds strictly to `127.0.0.1:<port>` (never `0.0.0.0` or `[::]`).
+- **Authentication:** Every HTTP route (including `/health`, `/artwork/current`, and `/now-playing.txt`) requires constant-time `Authorization: Bearer <token>`. Query `?token=` is accepted **only** on `GET /api/v1/ws` upgrades.
+- **Auth Failure Rate Limiting (`v0.2.5`):** Repeated failed authentication attempts are throttled and locked out with `429 Too Many Requests` (exponential backoff).
+- **Strict `Host` & `Origin` (`v0.2.5`):**
+  - `Host` must match `127.0.0.1:<port>` or `localhost:<port>`.
+  - `Origin`, if present, allows only `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]`. **`Origin: null` is rejected by default** to block sandboxed-iframe CORS / CSWSH attacks.
+  - `401 Unauthorized` and `429 Too Many Requests` omit `Access-Control-Allow-Origin`.
+- **Response headers:** All HTTP responses set `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Safe route boundaries:**
+  - `GET /api/v1/resolve`: HTTPS `soundcloud.com` / `www.` / `m.` / `on.soundcloud.com` only, no userinfo (max 512 chars), 6 s timeout, 100-track cap.
+  - `GET /api/v1/metadata*` & `sc.library.fetchMetadata`: Dedicated cookie-less, auth-less client (iTunes + LRCLIB), 256 KB body cap, 6 s upstream / 8 s route timeout, 128-entry cache, `https://*.mzstatic.com` artwork only. In JS scripts, requires **both** `library:read` and `net:fetch`.
+  - `GET /api/v1/artwork/current`: Strictly `image/jpeg`, `image/png`, or `image/webp`.
+  - `GET /api/v1/now-playing.txt`: `?fmt=` max 160 chars, strips `\r`, `\n`, `\0` from templates and metadata, single-pass substitution.
+  - `GET /api/v1/search`: `q` 1–200 chars, `limit` 1–25, 5 s timeout, redacted upstream errors.
+  - `POST /api/v1/commands`: Max 16 items per batch, atomic rate-limit debit across all items, optional `id` 1–64 chars.
+  - `GET /api/v1/ws`: `audio_levels` excluded until explicitly subscribed (max 64 event names).
+- `script_api_token` is masked in Settings and automatically scrubbed by the diagnostic logger.
+
+---
+
+## Sandbox, Storage & `sc.net.fetch` Limits
+
+::: details View Sandbox & Runtime Limits (`boa_engine`)
 
 | Limit | Value |
 | --- | --- |
@@ -51,49 +79,28 @@ Scripts with `ui:actions` can bind keyboard shortcuts via `sc.ui.registerHotkey(
 | Loop iteration limit | `200,000` per turn |
 | Recursion limit | `128` calls |
 | Stack size limit | `10,000` slots |
-| Microtask / Promise jobs per turn | `1,000` (`2,000` queued max) |
+| Microtask / Promise jobs | `1,000` per turn (`2,000` queued max) |
 | Command rate limit | `60` commands / second per script |
 | Active timers (`setTimeout` / `setInterval`) | `16` per script (`100 ms` minimum interval) |
-| Event listeners per event | `64` per script |
-| Registered UI actions / settings | `32` actions, `64` settings per script |
-| Select dropdown options | `128` max |
-| `queue.addTracks` / `queue.setOrder` array length | `500` / `10,000` max (sparse-array safe) |
+| Event listeners per event | `64` per script (stored in null-prototype registries against `Array.prototype` pollution) |
+| Registered UI actions / settings | `32` actions, `64` settings (`128` select options max) |
+| `queue.addTracks` / `queue.setOrder` length | `500` / `10,000` max (sparse-array safe) |
 | Pending `library.search` callbacks | `64` per script |
-| `ui.copyText` clipboard payload | `16 KB` max (UTF-8-safe truncation, write-only) |
+| `ui.copyText` payload | `16 KB` max (UTF-8-safe truncation, write-only) |
 | Log ring buffer | `50` lines per script (`512` chars / line) |
+| Storage location & caps | `<scripts_dir>/.storage/<safe_id>.json`, atomic writes, `500` keys / `1 MB` JSON, bounded depth (`64`) & permission checked before serialization |
+| Script ID rules | ASCII `[a-zA-Z0-9_-]`, max 64 chars; Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`) prefixed/rejected safely |
+| Companion API limits | `32` concurrent connections, `5 s` read/write timeouts, `256 KB` HTTP body, `64 KB` WS frame, `60 cmd/s` shared rate limit |
 
-## Per-Script Storage Limits
+:::
 
-- Stored under `<scripts_dir>/.storage/<safe_id>.json` using atomic temp-write + rename.
-- Script IDs are restricted to ASCII `[a-zA-Z0-9_-]` (max 64 chars); Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) are rejected.
-- Max **500 keys** and **1 MB** serialized JSON per script.
-- User setting keys (`__setting:*`) are isolated from `sc.storage.*`.
+::: details View `sc.net.fetch` SSRF & DNS-Rebinding Defenses
 
-## `sc.net.fetch` SSRF & DNS-Rebinding Protection
-
-- Requires both `net:fetch` permission and an explicit hostname in `// @connect`.
-- **Allowed `@connect` values:** lowercase ASCII domains with at least one dot (subdomains match `.domain`). Rejects `*`, wildcards (`*.example.com`), schemes, paths, ports, IP literals, `localhost`, `.local`, and `.internal`.
-- **HTTPS port 443 only** (no credentials, no redirects `Policy::none()`, no cookies).
-- Resolves DNS before connecting and rejects loopback, private, link-local, CGNAT (`100.64.0.0/10`), benchmarking, multicast, broadcast, unspecified, reserved IPv4, and IPv4-embedding IPv6 ranges (`6to4`, `Teredo`, `NAT64`, `::ffff:0:0:0/96`, `fec0::/10`, `2001:db8::/32`).
+- Requires **both** `net:fetch` permission **and** an exact hostname in `// @connect`.
+- **Allowed `@connect` values:** Lowercase ASCII domains with at least one dot (subdomains match `.domain`). Rejects `*`, wildcards (`*.example.com`), schemes, paths, ports, IP literals, `localhost`, `.local`, and `.internal`.
+- **HTTPS port 443 only** — no credentials, no redirects (`Policy::none()`), no cookies, no proxies.
+- Validates all resolved IPv4/IPv6 addresses before connecting (blocks loopback, private, link-local, CGNAT `100.64.0.0/10`, multicast, broadcast, unspecified, reserved IPv4, and IPv4-embedding IPv6 ranges such as `::ffff:0:0/96`, `6to4`, `Teredo`, `NAT64`, `fec0::/10`, `2001:db8::/32`).
 - Pins the validated `SocketAddr` into the request client to defeat DNS-rebinding TOCTOU.
-- Limits: **10 s** timeout (aborted immediately on shutdown), **20 requests / 60 s** per script, **256 KB** request body, **1 MB** response body, max **32** request headers.
+- **Limits:** `10 s` timeout (cancelled immediately on reload or shutdown), `20` requests / `60 s` per script, `256 KB` request body, `1 MB` response body, max `32` headers, bounded header name/value/method checks before allocation.
 
-## Companion API Security (`127.0.0.1`)
-
-- Disabled by default; binds strictly to `127.0.0.1:<port>` (never `0.0.0.0` or `[::]`).
-- Every HTTP endpoint (including `/api/v1/health`, `/api/v1/artwork/current`, `/api/v1/now-playing.txt`, `/api/v1/search`, `/api/v1/diagnostics`, and `/api/v1/commands`) requires constant-time `Authorization: Bearer <token>` matching the 256-bit hex token.
-- `?token=<token>` is accepted **only** on `GET /api/v1/ws` upgrades (for browser/OBS clients that cannot send custom headers).
-- Strict `Host` validation (`127.0.0.1:<port>` or `localhost:<port>`) blocks DNS-rebinding attacks.
-- Strict `Origin` validation allows only absent, `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` (no wildcard `*` CORS).
-- All HTTP responses enforce `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Endpoint-specific v2.0 / v2.1 hardening:**
-  - `GET /api/v1/tracks/<id>` & `GET /api/v1/resolve`: `resolve` accepts only HTTPS `soundcloud.com` / `www.soundcloud.com` / `m.soundcloud.com` / `on.soundcloud.com` URLs without userinfo (max 512 chars) to block SSRF; both enforce the rate limiter, a **6 s** timeout, track list capping (100), and error redaction.
-  - `GET /api/v1/metadata/current` & `GET /api/v1/metadata` (and `sc.library.fetchMetadata`): Uses a dedicated **cookie-less, auth-less** `reqwest::Client` (no SoundCloud headers or tokens ever sent to iTunes/LRCLIB), enforces a **256 KB** response body cap, **6 s** upstream / **8 s** route timeout, 128-entry FIFO cache, and upgrades artwork strictly on `https://*.mzstatic.com`. In JS scripts, `fetchMetadata` requires **both** `library:read` and `net:fetch`.
-  - `GET /api/v1/artwork/current`: Validates the cached MIME type strictly against `image/jpeg`, `image/png`, and `image/webp` (rejecting all other types with `404`), served with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
-  - `GET /api/v1/now-playing.txt`: Bounds `?fmt=` to **160** characters (rejecting duplicates), strips CR (`\r`), LF (`\n`), and NUL (`\0`) from both the template and track metadata to prevent header/log/text-file injection, and performs single-pass token replacement.
-  - `GET /api/v1/search`: Bounds `q` to `1..=200` non-control chars, clamps `limit` to `1..=25`, enforces the command rate limiter and a **5 s** timeout, and redacts upstream errors (`502`).
-  - `GET /api/v1/diagnostics`: Exposes strictly numeric/redacted engine health metrics (zero paths, usernames, or tokens).
-  - `POST /api/v1/commands`: Caps batches at **16** commands, debits the rate limiter atomically for every item (`allow_n`), and validates optional request `id`s (`1..=64` non-control chars).
-  - `GET /api/v1/ws`: Defaults to excluding high-frequency `audio_levels` events until explicitly subscribed (`subscribe` capped at 64 event names matching `[a-z0-9_]` or `*`).
-- Limits: **32** concurrent connections, **5 s** read/write timeouts, **256 KB** HTTP body, **64 KB** WS frame/message size, **60 commands / sec** rate limit, `Transfer-Encoding` and duplicate security headers rejected.
-- `script_api_token` is masked in the UI and automatically redacted by the diagnostic logger.
+:::

@@ -1,4 +1,4 @@
-# SoundCloud True Shuffle Desktop — Complete AI Reference (v0.2.0 / Script API v2.1)
+# SoundCloud True Shuffle Desktop — Complete AI Reference (v0.2.5 / Script API v2.1)
 
 You are writing a plugin script or local integration for SoundCloud True Shuffle Desktop (Script API v2.1).
 
@@ -549,7 +549,7 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 
 ### Read-Only Metadata Constants
 - `sc.apiVersion: string` — Script API version (`"2.1"`).
-- `sc.appVersion: string` — Desktop player version (e.g. `"0.2.0"`).
+- `sc.appVersion: string` — Desktop player version (e.g. `"0.2.5"`).
 - `sc.scriptId: string` — Sanitized script ID derived from the filename.
 
 ### Logging
@@ -870,7 +870,7 @@ Scripts with `ui:actions` can bind keyboard shortcuts via `sc.ui.registerHotkey(
 - Every HTTP endpoint (including `/api/v1/health`, `/api/v1/artwork/current`, `/api/v1/now-playing.txt`, `/api/v1/search`, `/api/v1/diagnostics`, and `/api/v1/commands`) requires constant-time `Authorization: Bearer <token>` matching the 256-bit hex token.
 - `?token=<token>` is accepted **only** on `GET /api/v1/ws` upgrades (for browser/OBS clients that cannot send custom headers).
 - Strict `Host` validation (`127.0.0.1:<port>` or `localhost:<port>`) blocks DNS-rebinding attacks.
-- Strict `Origin` validation allows only absent, `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` (no wildcard `*` CORS).
+- Strict `Origin` validation allows only absent, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` (`Origin: null` is rejected by default to block sandboxed-iframe CORS/CSWSH, no wildcard `*` CORS). `401`/`429` omit `Access-Control-Allow-Origin`, and repeated failed auth attempts trigger exponential `429` rate limiting.
 - All HTTP responses enforce `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Endpoint-specific v2.0 / v2.1 hardening:**
   - `GET /api/v1/tracks/<id>` & `GET /api/v1/resolve`: `resolve` accepts only HTTPS `soundcloud.com` / `www.soundcloud.com` / `m.soundcloud.com` / `on.soundcloud.com` URLs without userinfo (max 512 chars) to block SSRF; both enforce the rate limiter, a **6 s** timeout, track list capping (100), and error redaction.
@@ -904,7 +904,7 @@ Authorization: Bearer YOUR_TOKEN
 
 - **WebSocket only:** `/api/v1/ws` also accepts `?token=YOUR_TOKEN` for browser/OBS clients that cannot set custom headers. Normal HTTP routes do **not** accept `?token=`.
 - **Host header:** Must match `127.0.0.1:<port>` or `localhost:<port>`.
-- **Origin header:** If present, only `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` are allowed.
+- **Origin header:** If present, only `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` are allowed (`Origin: null` is rejected by default).
 - **Response headers:** All HTTP responses set `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Unsupported HTTP methods on known paths return `405 Method Not Allowed`.
 - **Limits:** **32** concurrent connections, **5 s** read/write/search timeout, **256 KB** HTTP body, **64 KB** WS frame/message size, **60 commands / sec** rate limit (shared across `/api/v1/command`, `/api/v1/commands` per command, `/api/v1/search`, and WebSocket commands), max **16** commands per `/api/v1/commands` batch.
 
@@ -973,7 +973,7 @@ Executes a live SoundCloud search through the desktop host.
 Returns strictly redacted numeric audio/runtime telemetry (`CompanionDiagnosticsSnapshot`; `active_backend` is `"native"` or `"drm_webview"`):
 ```json
 {
-  "app_version": "0.2.0",
+  "app_version": "0.2.5",
   "active_backend": "native",
   "sample_rate": 48000,
   "underruns": 0,

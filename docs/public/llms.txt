@@ -1,21 +1,27 @@
 # SoundCloud True Shuffle Desktop — API Documentation
 
-> Sandboxed ES2022 JavaScript Script API v2.1 (`boa_engine`) and opt-in Localhost HTTP/WebSocket Companion API (`127.0.0.1:38471`) for SoundCloud True Shuffle Desktop v0.2.0.
+> Sandboxed ES2022 JavaScript Script API v2.1 (`boa_engine`) and opt-in Localhost HTTP/WebSocket Companion API (`127.0.0.1:38471`) for SoundCloud True Shuffle Desktop v0.2.5.
 
 ## AI-Ready Full Context
 - [Full Single-File Reference (llms-full.txt)](https://mrketa.github.io/soundcloud-true-shuffle-desktop/llms-full.txt): Complete v2.1 vibecoding prompt, `sc-api.d.ts`, 12 permissions, 17 events, all 20 Companion API endpoints, WebSocket subscriptions & request IDs, all 57 `ScriptCommand` JSON payloads, and starter recipes.
 - [TypeScript Definitions (sc-api.d.ts)](https://mrketa.github.io/soundcloud-true-shuffle-desktop/sc-api.d.ts): Exact v2.1 declarations for `sc.*`, events, and timers.
 
-## Guide
-- [Quickstart](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/quickstart): Enable Script Engine, scripts folder paths, 5 starter scripts, and reloading.
+## Getting Started
+- [Quickstart](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/quickstart): In-App vs Companion API, enable Script Engine, scripts folder paths, 5 starter scripts, and Hello World.
 - [Vibecoding with AI](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/vibecoding): Prompt templates for ChatGPT, Claude, Gemini, and Cursor.
-- [Permissions & Security](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/security): 12 permissions (including write-only `ui:clipboard`), hotkey allowlist/reserved keys, SHA-256 re-approval, sandbox limits, SSRF defenses, and Companion API hardening.
-- [Troubleshooting & Logs](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/troubleshooting): Script errors, hotkey rules, Companion HTTP status codes, rolling redacted logs, and crash reports.
+- [Permissions & Security](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/security): 12 permissions, hotkey rules, SHA-256 re-approval, sandbox limits, SSRF defenses, and `v0.2.5` Companion API hardening (`Origin: null` rejected by default, auth failure throttling).
+- [Troubleshooting & Logs](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/troubleshooting): Script errors, Companion HTTP status codes, rolling redacted logs, and crash reports.
 
-## API Reference
-- [JavaScript Script API](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/script-api): Full v2.1 `sc.*` reference, constants, logging, `sc.on`/`sc.off`/`sc.once`, 17 events, live track/resolve/lyrics enrichment, and timers.
-- [Localhost Companion API](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/companion-api): All 20 HTTP & WebSocket endpoints (now-playing, track info, URL resolve, iTunes/LRCLIB metadata & lyrics, waveform, levels, cover art, plaintext now-playing, search, diagnostics, batch commands), WS `subscribe` + `id` acks, and all 57 `ScriptCommand` JSON payloads.
+## JavaScript Script API (v2.1)
+- [Overview & Events](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/script-api): Header tags, constants, logging, timers, and all 17 events grouped by domain.
+- [Playback, Queue, Audio & DJ](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/script-playback-audio): `sc.playback`, `sc.queue`, `sc.audio`, and `sc.dj`.
+- [Library, UI, Theme, Storage & Net](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/script-library-ui): `sc.library` (incl. `fetchMetadata`), `sc.ui`, `sc.theme`, `sc.storage`, and `sc.net.fetch`.
 
-## Recipes
-- [Script Examples](https://mrketa.github.io/soundcloud-true-shuffle-desktop/recipes/scripts): Night Mode EQ, auto-skip, DJ announcer, artist blocker, genre accent palette, ListenBrainz/Last.fm scrobbler (`track_ended`), hotkey + clipboard copier (`ui:clipboard`), and live lyrics & clean track info (`fetchMetadata`).
-- [OBS Overlay & Bots](https://mrketa.github.io/soundcloud-true-shuffle-desktop/recipes/obs-and-bots): OBS now-playing overlay, live waveform + local cover + VU meter overlay, AI DJ live subtitles (`dj_spoke`), plaintext `/api/v1/now-playing.txt`, metadata/lyrics enrichment (`/api/v1/metadata/current`), batch commands, Python client, curl, and PowerShell.
+## Companion API (HTTP / WS)
+- [Overview & HTTP Endpoints](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/companion-api): Auth, `v0.2.5` `Host`/`Origin` rules, quick test snippets, and all 20 endpoints.
+- [WebSocket & Live Events](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/companion-websocket): 4-step WS lifecycle, `subscribe` filter (`audio_levels` opt-in), `id` correlation, and 17 events.
+- [Command Reference (57)](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/companion-commands): All 57 `ScriptCommand` JSON payloads grouped across 6 categories.
+
+## Recipes & Examples
+- [In-App Script Recipes](https://mrketa.github.io/soundcloud-true-shuffle-desktop/recipes/scripts): 8 copy-paste scripts with a searchable directory table.
+- [OBS Overlays & Bots](https://mrketa.github.io/soundcloud-true-shuffle-desktop/recipes/obs-and-bots): 3 standalone OBS HTML overlays, curl/PowerShell/Python snippets, and synced lyrics ticker.

@@ -10,26 +10,35 @@ hero:
     alt: SoundCloud True Shuffle Desktop
   actions:
     - theme: brand
-      text: Quickstart
+      text: Get Started
       link: /guide/quickstart
     - theme: alt
-      text: Vibecoding with AI
+      text: Vibecode with AI
       link: /guide/vibecoding
     - theme: alt
-      text: Releases on GitHub
+      text: Download v0.2.5
       link: https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases
 
 features:
-  - title: Pure-Rust JS Sandbox (API v2.1)
-    details: Drop-in ES2022 scripts powered by boa_engine on a dedicated background thread — 0 threads and 0 MB RAM when disabled.
-  - title: Hard Security Boundary
-    details: 12 granular permissions (including write-only ui:clipboard) with SHA-256 auto-reapproval. Zero access to SoundCloud tokens, cookies, Keyring, shell, or filesystem.
-  - title: Full Player & Studio Control
-    details: Playback, waveforms, live audio levels, queue merging, custom EQ presets, split crossfade curves, AI DJ voice & subtitles, hotkeys, and custom hex palettes.
-  - title: Localhost Companion API
-    details: Opt-in 127.0.0.1 HTTP & WebSocket API with Bearer auth, live cover art, plaintext now-playing, search, batch commands, and WS event filtering for OBS, bots, and Stream Deck.
-  - title: Built for Vibecoding
-    details: One-click Copy AI Spec inside Settings plus hosted llms-full.txt and sc-api.d.ts so LLMs generate working v2.1 scripts on the first try.
-  - title: Ready-to-Use Recipes
-    details: Copy-paste scripts for scrobbling, hotkey clipboard copying, Night Mode EQ, OBS waveform & AI DJ subtitle overlays, and Python bots.
+  - title: In-App JS Plugins
+    details: Drop-in ES2022 scripts powered by boa_engine (API v2.1) on an isolated background thread — 0 MB RAM when disabled.
+  - title: Localhost HTTP & WebSocket API
+    details: Opt-in 127.0.0.1 API with Bearer auth, live cover art, plaintext now-playing, synced lyrics, waveforms, and 57 commands.
+  - title: Zero Account Access
+    details: 12 granular permissions, SHA-256 auto-reapproval, write-only clipboard, hardened Origin/CORS rules, and zero access to tokens or cookies.
+  - title: Built for AI Vibecoding
+    details: One-click Copy AI Spec in Settings plus hosted llms-full.txt and sc-api.d.ts so LLMs write working plugins on the first try.
 ---
+
+<div class="vp-home-routes vp-doc">
+
+## Choose Your Path
+
+| Goal | Recommended Path | Start Here |
+| --- | --- | --- |
+| Automate EQ, playback, DJ speech, or sidebar buttons inside the app | **In-App JavaScript Script** (no runtime needed) | [Quickstart](/guide/quickstart) |
+| Connect OBS overlays, Stream Deck, Twitch bots, Python, or PowerShell | **Localhost Companion API** (`127.0.0.1:38471`) | [Companion API](/api/companion-api) |
+| Let ChatGPT, Claude, Gemini, or Cursor write a script or overlay for you | **Vibecoding Spec** (`llms-full.txt` / `sc-api.d.ts`) | [Vibecoding with AI](/guide/vibecoding) |
+| Understand permissions, sandbox limits, or debug errors & logs | **Security & Diagnostics** | [Permissions & Security](/guide/security) · [Troubleshooting](/guide/troubleshooting) |
+
+</div>

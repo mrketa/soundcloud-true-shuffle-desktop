@@ -17,12 +17,17 @@ export default defineConfig({
     logo: '/logo.png',
     siteTitle: 'True Shuffle Docs',
 
+    outline: {
+      level: [2, 3],
+      label: 'On this page',
+    },
+
     search: {
       provider: 'local',
     },
 
     nav: [
-      { text: 'Guide', link: '/guide/quickstart' },
+      { text: 'Quickstart', link: '/guide/quickstart' },
       { text: 'Script API', link: '/api/script-api' },
       { text: 'Companion API', link: '/api/companion-api' },
       { text: 'Recipes', link: '/recipes/scripts' },
@@ -39,7 +44,8 @@ export default defineConfig({
 
     sidebar: [
       {
-        text: 'Guide',
+        text: 'Getting Started',
+        collapsed: false,
         items: [
           { text: 'Quickstart', link: '/guide/quickstart' },
           { text: 'Vibecoding with AI', link: '/guide/vibecoding' },
@@ -48,17 +54,29 @@ export default defineConfig({
         ],
       },
       {
-        text: 'API Reference',
+        text: 'JavaScript Script API (v2.1)',
+        collapsed: false,
         items: [
-          { text: 'JavaScript Script API', link: '/api/script-api' },
-          { text: 'Localhost Companion API', link: '/api/companion-api' },
+          { text: 'Overview & Events', link: '/api/script-api' },
+          { text: 'Playback, Queue, Audio & DJ', link: '/api/script-playback-audio' },
+          { text: 'Library, UI, Theme & Net', link: '/api/script-library-ui' },
         ],
       },
       {
-        text: 'Recipes',
+        text: 'Companion API (HTTP / WS)',
+        collapsed: false,
         items: [
-          { text: 'Script Examples', link: '/recipes/scripts' },
-          { text: 'OBS Overlay & Bots', link: '/recipes/obs-and-bots' },
+          { text: 'Overview & HTTP Endpoints', link: '/api/companion-api' },
+          { text: 'WebSocket & Live Events', link: '/api/companion-websocket' },
+          { text: 'Command Reference (57)', link: '/api/companion-commands' },
+        ],
+      },
+      {
+        text: 'Recipes & Examples',
+        collapsed: false,
+        items: [
+          { text: 'In-App Script Recipes', link: '/recipes/scripts' },
+          { text: 'OBS Overlays & Bots', link: '/recipes/obs-and-bots' },
         ],
       },
     ],
@@ -74,7 +92,7 @@ export default defineConfig({
 
     footer: {
       message: 'Released under the MIT License.',
-      copyright: 'SoundCloud True Shuffle Desktop · v0.2.0',
+      copyright: 'SoundCloud True Shuffle Desktop · v0.2.5',
     },
   },
 });
