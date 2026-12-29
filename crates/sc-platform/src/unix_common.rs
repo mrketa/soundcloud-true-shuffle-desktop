@@ -1,6 +1,6 @@
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -337,9 +337,117 @@ pub fn open_external_url(raw: &str) -> Result<(), PlatformError> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_sw_vers_output(raw: &str) -> Option<String> {
+    let mut name = None;
+    let mut version = None;
+    let mut build = None;
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k.trim() {
+                "ProductName" => name = Some(val),
+                "ProductVersion" => version = Some(val),
+                "BuildVersion" => build = Some(val),
+                _ => {}
+            }
+        }
+    }
+    let name = name.unwrap_or("macOS");
+    match (version, build) {
+        (Some(v), Some(b)) => Some(format!("{name} {v} ({b})")),
+        (Some(v), None) => Some(format!("{name} {v}")),
+        (None, Some(b)) => Some(format!("{name} ({b})")),
+        (None, None) => None,
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn parse_os_release_pretty_name(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            let cleaned = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn os_version_string() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sw_vers").output()
+            && out.status.success()
+            && let Some(parsed) = parse_sw_vers_output(&String::from_utf8_lossy(&out.stdout))
+        {
+            return parsed;
+        }
+        "macOS (unknown version)".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let base = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|s| parse_os_release_pretty_name(&s))
+            .unwrap_or_else(|| "Linux (unknown distro)".to_string());
+        let session_type = std::env::var("XDG_SESSION_TYPE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("WAYLAND_DISPLAY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|_| "wayland".to_string())
+            });
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match (session_type, desktop) {
+            (Some(st), Some(de)) => format!("{base} ({st}, {de})"),
+            (Some(st), None) => format!("{base} ({st})"),
+            (None, Some(de)) => format!("{base} ({de})"),
+            (None, None) => base,
+        }
+    }
+}
+
+pub fn open_local_dir(path: &Path) -> Result<(), PlatformError> {
+    if !path.is_dir() {
+        return Err(PlatformError::Os(format!(
+            "directory does not exist: {}",
+            path.display()
+        )));
+    }
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(cmd)
+        .arg(path)
+        .spawn()
+        .map_err(|e| PlatformError::Os(format!("failed to open directory: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_unix_os_version_strings() {
+        let sw = "ProductName:\tmacOS\nProductVersion:\t15.3.1\nBuildVersion:\t24D70\n";
+        assert_eq!(parse_sw_vers_output(sw).as_deref(), Some("macOS 15.3.1 (24D70)"));
+        let rel = "NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\n";
+        assert_eq!(parse_os_release_pretty_name(rel).as_deref(), Some("Arch Linux"));
+    }
 
     #[test]
     fn parses_lang_tags_and_autostart_formats() {

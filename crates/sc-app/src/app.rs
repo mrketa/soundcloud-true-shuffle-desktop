@@ -348,6 +348,9 @@ pub enum Message {
     CheckUpdatesNow,
     UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
     OpenExternalUrl(String),
+    CopyDiagnosticReport,
+    OpenLogsFolder,
+    ReportBugOnGithub,
 
     // Virtualization scroll offsets
     MainListScrolled(Viewport),
@@ -609,6 +612,8 @@ pub struct App {
     engine_pos_at_seek: f64,
     muted: bool,
     last_persisted_secs: u64,
+    last_logged_stream_errors: u64,
+    last_logged_underruns: u64,
     last_smtc_push: Option<(Option<u64>, bool, u64)>,
     artwork_cache: ArtworkMemoryCache,
 
@@ -667,9 +672,13 @@ fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        let storage = AppStorage::open_default()
-            .ok()
-            .map(|s| Arc::new(Mutex::new(s)));
+        let storage = match AppStorage::open_default() {
+            Ok(s) => Some(Arc::new(Mutex::new(s))),
+            Err(err) => {
+                crate::diagnostics::error("storage", format!("AppStorage::open_default failed: {err}"));
+                None
+            }
+        };
         let mut settings = storage
             .as_ref()
             .and_then(|st| st.lock().ok()?.db.load_settings().ok())
@@ -720,6 +729,7 @@ impl App {
                     dj_pending_cold_open = true;
                 }
                 Err(err) => {
+                    crate::diagnostics::error("dj-voice", format!("boot start failed: {err}"));
                     dj_voice_status = DjVoiceStatus::Error(err);
                 }
             }
@@ -790,6 +800,8 @@ impl App {
             engine_pos_at_seek: 0.0,
             muted: false,
             last_persisted_secs: 0,
+            last_logged_stream_errors: 0,
+            last_logged_underruns: 0,
             last_smtc_push: None,
             artwork_cache: ArtworkMemoryCache::default(),
             xfade_preset_name: String::new(),
@@ -1081,10 +1093,18 @@ impl App {
                 ) {
                     Ok(engine) => {
                         let _ = engine.set_eq(&self.settings.eq);
-                        self.status_line = format!("Audio ready ({})", engine.device_name());
+                        let dev_name = engine.device_name();
+                        crate::diagnostics::info(
+                            "audio",
+                            format!("audio engine started: device='{dev_name}' rate={}Hz", engine.sample_rate()),
+                        );
+                        self.last_logged_stream_errors = 0;
+                        self.last_logged_underruns = 0;
+                        self.status_line = format!("Audio ready ({dev_name})");
                         self.engine = Some(engine);
                     }
                     Err(err) => {
+                        crate::diagnostics::error("audio", format!("audio engine init failed: {err}"));
                         self.status_line = format!("Audio init error: {err}");
                     }
                 }
@@ -1098,6 +1118,7 @@ impl App {
             }
             Message::Tick => self.handle_tick(),
             Message::SignInPressed => {
+                crate::diagnostics::record_breadcrumb("sign-in requested");
                 self.status_line = "Opening SoundCloud sign-in window...".to_string();
                 Task::perform(
                     async move {
@@ -1118,6 +1139,8 @@ impl App {
             }
             Message::SignInFinished(res) => match res {
                 Ok(Some(me)) => {
+                    crate::diagnostics::info("auth", "sign-in succeeded");
+                    crate::diagnostics::record_breadcrumb("sign-in succeeded");
                     self.loaded_playlists.clear();
                     self.status_line = format!("Signed in as {}", me.username);
                     self.me = Some(me);
@@ -1134,11 +1157,14 @@ impl App {
                 }
                 Ok(None) => Task::none(),
                 Err(err) => {
+                    crate::diagnostics::error("auth", format!("sign-in failed: {err}"));
                     self.status_line = format!("Sign-in failed: {err}");
                     Task::none()
                 }
             },
             Message::SignOutPressed => {
+                crate::diagnostics::info("auth", "user signed out");
+                crate::diagnostics::record_breadcrumb("sign-out");
                 let _ = sc_auth::CredentialStore::clear(&KeyringCredentialStore::default());
                 self.reset_session_state();
                 self.status_line =
@@ -1166,8 +1192,14 @@ impl App {
             }
             Message::ActionWindowFinished(res) => {
                 match res {
-                    Ok(msg) => self.status_line = msg,
-                    Err(err) => self.status_line = format!("Action window: {err}"),
+                    Ok(msg) => {
+                        crate::diagnostics::info("auth", "action window closed");
+                        self.status_line = msg;
+                    }
+                    Err(err) => {
+                        crate::diagnostics::error("auth", format!("action window failed: {err}"));
+                        self.status_line = format!("Action window: {err}");
+                    }
                 }
                 Task::none()
             }
@@ -1180,8 +1212,18 @@ impl App {
             } => {
                 self.loading = false;
                 if let Some(err) = error {
+                    crate::diagnostics::error("api", format!("initial load failed: {err}"));
                     self.status_line = err;
                 } else if let Some(ref user) = me {
+                    crate::diagnostics::info(
+                        "library",
+                        format!(
+                            "initial data loaded: likes={} playlists={} feed={}",
+                            likes.len(),
+                            playlists.len(),
+                            feed.len()
+                        ),
+                    );
                     self.status_line = format!(
                         "Loaded {} likes, {} playlists ({})",
                         likes.len(),
@@ -1189,6 +1231,7 @@ impl App {
                         user.username
                     );
                 } else {
+                    crate::diagnostics::info("auth", "started without active session");
                     self.status_line =
                         "Not signed in — click Sign In or use Search / Paste URL".to_string();
                 }
@@ -1659,6 +1702,7 @@ impl App {
                 ])
             }
             Message::ApiError(err) => {
+                crate::diagnostics::error("api", err.as_str());
                 self.loading = false;
                 self.status_line = format!("API error: {err}");
                 Task::none()
@@ -1870,6 +1914,10 @@ impl App {
                             AudioSource::Resolved(stream),
                             al_stats.as_ref(),
                         ) {
+                            crate::diagnostics::warn(
+                                "audio",
+                                format!("standby preload failed (track_id={}): {err}", track.id),
+                            );
                             self.status_line = format!("Standby error: {err}");
                         } else {
                             self.standby_track_id = Some(track.id);
@@ -1889,8 +1937,16 @@ impl App {
                         AudioSource::Resolved(stream),
                         al_stats.as_ref(),
                     ) {
+                        crate::diagnostics::error(
+                            "audio",
+                            format!("load_active failed (track_id={}): {err}", track.id),
+                        );
                         self.status_line = format!("Playback error: {err}");
                     } else {
+                        crate::diagnostics::record_breadcrumb(format!(
+                            "native playback started (track_id={})",
+                            track.id
+                        ));
                         self.status_line =
                             format!("Playing: {} — {}", track.artist_name(), track.title);
                         self.seek_base_secs = 0.0;
@@ -1915,11 +1971,22 @@ impl App {
                     return Task::none();
                 }
                 if drm_only {
+                    crate::diagnostics::warn(
+                        "stream",
+                        format!(
+                            "DRM-only track (track_id={}, webview_enabled={})",
+                            track.id, self.settings.drm_webview_playback_enabled
+                        ),
+                    );
                     if self.settings.drm_webview_playback_enabled {
                         return self.start_drm_track(track);
                     }
                     self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
                 } else {
+                    crate::diagnostics::error(
+                        "stream",
+                        format!("stream resolve failed (track_id={}): {error}", track.id),
+                    );
                     self.playback_notice = Some(PlaybackNotice::StreamError {
                         track,
                         message: error,
@@ -2784,6 +2851,7 @@ impl App {
                         self.persist_settings();
                     }
                     Err(err) => {
+                        crate::diagnostics::error("platform", format!("autostart toggle failed: {err}"));
                         self.status_line = format!("Autostart error: {err}");
                     }
                 }
@@ -2834,6 +2902,10 @@ impl App {
                 Task::none()
             }
             Message::SelectOutputDevice(dev) => {
+                crate::diagnostics::record_breadcrumb(format!(
+                    "select output device: {}",
+                    dev.as_deref().unwrap_or("system default")
+                ));
                 self.settings.preferred_output_device = dev.clone();
                 self.persist_settings();
                 if let Some(handle) = self.rt_handle.clone() {
@@ -2848,13 +2920,23 @@ impl App {
                     ) {
                         Ok(engine) => {
                             let _ = engine.set_eq(&self.settings.eq);
-                            self.status_line = format!("Audio output: {}", engine.device_name());
+                            let dev_name = engine.device_name();
+                            crate::diagnostics::info(
+                                "audio",
+                                format!("switched output device: '{dev_name}' rate={}Hz", engine.sample_rate()),
+                            );
+                            self.last_logged_stream_errors = 0;
+                            self.last_logged_underruns = 0;
+                            self.status_line = format!("Audio output: {dev_name}");
                             self.engine = Some(engine);
                             if let Some(track) = self.current_track.clone() {
                                 return self.start_playing_track(track);
                             }
                         }
-                        Err(err) => self.status_line = format!("Audio switch error: {err}"),
+                        Err(err) => {
+                            crate::diagnostics::error("audio", format!("output device switch failed: {err}"));
+                            self.status_line = format!("Audio switch error: {err}");
+                        }
                     }
                 }
                 Task::none()
@@ -3010,6 +3092,7 @@ impl App {
                         self.update_info = Some(info);
                     }
                     Err(err) => {
+                        crate::diagnostics::warn("updater", format!("update check failed: {err}"));
                         self.update_status = format!("Update check failed: {err}");
                     }
                 }
@@ -3017,9 +3100,42 @@ impl App {
             }
             Message::OpenExternalUrl(url) => {
                 if let Err(err) = sc_platform::open_external_url(&url) {
+                    crate::diagnostics::warn("platform", format!("open_external_url failed: {err}"));
                     self.status_line = format!("Could not open URL: {err}");
                 }
                 Task::none()
+            }
+            Message::CopyDiagnosticReport => {
+                let snap = self.diagnostic_snapshot();
+                let report = crate::diagnostics::build_markdown_report(&snap);
+                let _ = crate::diagnostics::export_report_file(&snap);
+                self.show_toast(self.tr().toast_report_copied.to_string());
+                self.status_line = self.tr().toast_report_copied.to_string();
+                iced::clipboard::write(report)
+            }
+            Message::OpenLogsFolder => {
+                let dir = crate::diagnostics::logs_dir()
+                    .unwrap_or_else(|| sc_storage::default_data_dir().join("logs"));
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(err) = sc_platform::open_local_dir(&dir) {
+                    crate::diagnostics::warn("platform", format!("open_local_dir failed: {err}"));
+                    self.status_line = format!("Could not open logs folder: {err}");
+                }
+                Task::none()
+            }
+            Message::ReportBugOnGithub => {
+                const BUG_ISSUE_URL: &str = "https://github.com/mrketa/soundcloud-true-shuffle-desktop/issues/new?template=bug_report.md";
+                let snap = self.diagnostic_snapshot();
+                let report = crate::diagnostics::build_markdown_report(&snap);
+                let _ = crate::diagnostics::export_report_file(&snap);
+                if let Err(err) = sc_platform::open_external_url(BUG_ISSUE_URL) {
+                    crate::diagnostics::warn("platform", format!("open bug report URL failed: {err}"));
+                    self.status_line = format!("Could not open URL: {err}");
+                } else {
+                    self.show_toast(self.tr().toast_report_copied.to_string());
+                    self.status_line = self.tr().toast_report_copied.to_string();
+                }
+                iced::clipboard::write(report)
             }
             Message::ShowMainFromMini => self.show_or_focus_main(),
             Message::QuitApp => self.shutdown_and_exit(),
@@ -3091,6 +3207,8 @@ impl App {
     }
 
     fn shutdown_and_exit(&mut self) -> Task<Message> {
+        crate::diagnostics::info("shutdown", "shutdown requested");
+        crate::diagnostics::flush();
         self.flush_dirty_settings();
         self.dj_voice_client.shutdown();
         self.drm_deck.shutdown();
@@ -3523,6 +3641,7 @@ impl App {
             if let Some((err_gen, err_msg)) = drm_poll.error
                 && (err_gen == 0 || err_gen == self.playback_generation)
             {
+                crate::diagnostics::error("drm", format!("gen={err_gen}: {err_msg}"));
                 self.status_line = format!("DRM playback error: {err_msg}");
                 if let Some(track) = self.current_track.clone() {
                     self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
@@ -3632,6 +3751,31 @@ impl App {
         }) else {
             return Task::none();
         };
+
+        if tel.stream_errors > self.last_logged_stream_errors {
+            let delta = tel.stream_errors - self.last_logged_stream_errors;
+            self.last_logged_stream_errors = tel.stream_errors;
+            crate::diagnostics::warn(
+                "audio",
+                format!(
+                    "stream errors +{delta} (total={})",
+                    tel.stream_errors
+                ),
+            );
+        }
+        if tel.underruns > self.last_logged_underruns {
+            let delta = tel.underruns - self.last_logged_underruns;
+            self.last_logged_underruns = tel.underruns;
+            if delta >= 3 || self.last_logged_underruns <= 5 {
+                crate::diagnostics::warn(
+                    "audio",
+                    format!(
+                        "audio buffer underruns +{delta} (total={})",
+                        tel.underruns
+                    ),
+                );
+            }
+        }
 
         if !al_reports.is_empty()
             && let Some(storage) = &self.storage
@@ -4058,12 +4202,20 @@ impl App {
             self.drm_deck
                 .load_track(&url, next_gen, self.effective_volume_gain(), self.muted)
         {
+            crate::diagnostics::error(
+                "drm",
+                format!("load_track failed (track_id={}): {err}", track.id),
+            );
             self.active_backend = ActiveBackend::Native;
             self.drm_telemetry = DrmTelemetry::default();
             self.status_line = format!("DRM deck error: {err}");
             self.playback_notice = Some(PlaybackNotice::DrmProtected(track));
             return Task::none();
         }
+        crate::diagnostics::record_breadcrumb(format!(
+            "drm playback started (track_id={})",
+            track.id
+        ));
 
         self.status_line = format!("Loading (DRM): {} — {}", track.artist_name(), track.title);
         self.push_platform_now_playing(true);
@@ -6347,6 +6499,47 @@ impl App {
                             .on_press(Message::ClearArtworkCache)
                             .style(theme::btn_subtle)
                             .padding([6, 14]),
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center),
+                )
+                .padding([14, 18])
+                .width(Length::Fill),
+                row_divider(),
+                container(
+                    row![
+                        column![
+                            text(t.lbl_diagnostics)
+                                .size(13)
+                                .font(FONT_MEDIUM)
+                                .color(p.text_primary),
+                            text(format!(
+                                "{} · {} E / {} W",
+                                t.desc_diagnostics,
+                                crate::diagnostics::error_count(),
+                                crate::diagnostics::warn_count(),
+                            ))
+                            .size(11)
+                            .color(p.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        row![
+                            button(text(t.btn_copy_report).size(11).font(FONT_MEDIUM))
+                                .on_press(Message::CopyDiagnosticReport)
+                                .style(theme::btn_subtle)
+                                .padding([6, 11]),
+                            button(text(t.btn_open_logs).size(11).font(FONT_MEDIUM))
+                                .on_press(Message::OpenLogsFolder)
+                                .style(theme::btn_subtle)
+                                .padding([6, 11]),
+                            button(text(t.btn_report_bug).size(11).font(FONT_MEDIUM))
+                                .on_press(Message::ReportBugOnGithub)
+                                .style(move |th, s| theme::btn_ghost(th, false, s))
+                                .padding([6, 10]),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
                     ]
                     .spacing(16)
                     .align_y(Alignment::Center),
@@ -9570,6 +9763,10 @@ impl App {
                     )
                     .width(Length::Fill)
                     .clip(true),
+                    button(text(t.btn_copy_report).size(11).font(FONT_MEDIUM))
+                        .on_press(Message::CopyDiagnosticReport)
+                        .style(theme::btn_subtle)
+                        .padding([5, 10]),
                     button(text(t.notice_retry).size(11).font(FONT_MEDIUM))
                         .on_press(Message::RetryTrack(track.clone()))
                         .style(theme::btn_subtle)
@@ -9609,6 +9806,72 @@ impl App {
                 })
                 .into(),
         )
+    }
+
+    fn diagnostic_snapshot(&self) -> crate::diagnostics::AppDiagnosticSnapshot {
+        let tel = self.engine.as_ref().map(|e| e.telemetry());
+        let last_error = match self.playback_notice.as_ref() {
+            Some(PlaybackNotice::StreamError { track, message }) => {
+                Some(format!("stream_error (track_id={}): {message}", track.id))
+            }
+            Some(PlaybackNotice::DrmProtected(track)) => {
+                Some(format!("drm_protected (track_id={})", track.id))
+            }
+            None => {
+                let s = self.status_line.to_ascii_lowercase();
+                if s.contains("error") || s.contains("failed") {
+                    Some(self.status_line.clone())
+                } else {
+                    None
+                }
+            }
+        };
+        let dj_voice_status = match &self.dj_voice_status {
+            DjVoiceStatus::Off => "off".to_string(),
+            DjVoiceStatus::Starting => "starting".to_string(),
+            DjVoiceStatus::Downloading { progress, .. } => format!("downloading({progress}%)"),
+            DjVoiceStatus::Loading { .. } => "loading".to_string(),
+            DjVoiceStatus::Ready { .. } => "ready".to_string(),
+            DjVoiceStatus::Error(e) => format!("error: {e}"),
+        };
+        crate::diagnostics::AppDiagnosticSnapshot {
+            app_version: APP_VERSION.to_string(),
+            portable_mode: sc_storage::is_portable_mode(),
+            language: format!("{:?}", self.settings.language),
+            theme: format!("{:?}", self.settings.theme),
+            signed_in: self.me.is_some(),
+            playback_backend: format!("{:?}", self.active_backend),
+            playing: self.is_playing(),
+            track_id: self.current_track.as_ref().map(|t| t.id),
+            track_is_drm: self.current_track.as_ref().is_some_and(is_drm_only_track),
+            audio_device_name: self
+                .engine
+                .as_ref()
+                .map(|e| e.device_name())
+                .or_else(|| self.settings.preferred_output_device.clone()),
+            sample_rate: tel.map(|t| t.sample_rate).unwrap_or(0),
+            active_deck: tel
+                .map(|t| match t.active_deck {
+                    sc_model::DeckId::A => 0,
+                    sc_model::DeckId::B => 1,
+                })
+                .unwrap_or(0),
+            underruns: tel.map(|t| t.underruns).unwrap_or(0),
+            stream_errors: tel.map(|t| t.stream_errors).unwrap_or(0),
+            crossfades_completed: tel.map(|t| t.crossfades_completed).unwrap_or(0),
+            drm_running: self.drm_deck.has_child(),
+            dj_voice_enabled: self.settings.dj_voice_enabled,
+            dj_voice_status,
+            eq_enabled: self.settings.eq.enabled,
+            normalize_enabled: self.settings.auto_level_enabled,
+            crossfade_enabled: self.settings.crossfade_enabled,
+            crossfade_secs: self.settings.crossfade_duration_secs,
+            queue_len: self.queue.len(),
+            playlists_count: self.playlists.len(),
+            likes_count: self.likes.len(),
+            last_error,
+            autostart_enabled: self.settings.autostart_enabled,
+        }
     }
 }
 

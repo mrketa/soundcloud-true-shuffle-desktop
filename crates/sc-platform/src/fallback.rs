@@ -1,4 +1,6 @@
 #[cfg(not(windows))]
+use std::path::Path;
+#[cfg(not(windows))]
 use tokio::sync::mpsc::UnboundedReceiver;
 
 #[cfg(not(windows))]
@@ -84,4 +86,22 @@ pub fn open_external_url(raw: &str) -> Result<(), PlatformError> {
         .spawn()
         .map_err(|e| PlatformError::Os(format!("failed to open browser URL: {e}")))?;
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn os_version_string() -> String {
+    format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+#[cfg(not(windows))]
+pub fn open_local_dir(path: &Path) -> Result<(), PlatformError> {
+    if !path.is_dir() {
+        return Err(PlatformError::Os(format!(
+            "directory does not exist: {}",
+            path.display()
+        )));
+    }
+    Err(PlatformError::Unsupported(
+        "open_local_dir not implemented on this OS".to_string(),
+    ))
 }

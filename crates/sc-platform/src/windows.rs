@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,8 +19,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -811,9 +813,180 @@ pub fn open_external_url(raw: &str) -> Result<(), PlatformError> {
     Ok(())
 }
 
+const NT_VERSION_REG_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+const MAX_REG_STR_BYTES: u32 = 4096;
+
+fn reg_query_string(hkey: HKEY, name: &str) -> Option<String> {
+    let val_w = to_wide_null(name);
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut size = 0u32;
+    let st = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if st.is_err()
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        || size < 2
+        || size > MAX_REG_STR_BYTES
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let mut read_size = size;
+    let st = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut read_size),
+        )
+    };
+    if st.is_err() || read_size < 2 {
+        return None;
+    }
+    let u16_len = (read_size as usize).min(buf.len()) / 2;
+    let units: Vec<u16> = buf[..u16_len * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let trimmed_len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let val = String::from_utf16_lossy(&units[..trimmed_len]).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn reg_query_dword(hkey: HKEY, name: &str) -> Option<u32> {
+    let val_w = to_wide_null(name);
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut buf = [0u8; 4];
+    let mut size = 4u32;
+    let st = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    if st.is_ok() && value_type == REG_DWORD && size == 4 {
+        Some(u32::from_le_bytes(buf))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn format_windows_version_string(
+    product_name: Option<&str>,
+    display_version: Option<&str>,
+    build_number: Option<&str>,
+    ubr: Option<u32>,
+) -> String {
+    let build_num_parsed = build_number.and_then(|s| s.trim().parse::<u32>().ok());
+    let mut product = product_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Windows")
+        .to_string();
+    if build_num_parsed.is_some_and(|b| b >= 22000) && product.starts_with("Windows 10") {
+        product = product.replacen("Windows 10", "Windows 11", 1);
+    }
+
+    let mut out = product;
+    if let Some(dv) = display_version.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(' ');
+        out.push_str(dv);
+    }
+    if let Some(bn) = build_number.map(str::trim).filter(|s| !s.is_empty()) {
+        match ubr {
+            Some(u) => out.push_str(&format!(" (Build {bn}.{u})")),
+            None => out.push_str(&format!(" (Build {bn})")),
+        }
+    } else {
+        out.push_str(" (unknown build)");
+    }
+    out
+}
+
+pub fn os_version_string() -> String {
+    let key_w = to_wide_null(NT_VERSION_REG_KEY);
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_w.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return "Windows (unknown build)".to_string();
+    }
+    let product = reg_query_string(hkey, "ProductName");
+    let display_version = reg_query_string(hkey, "DisplayVersion");
+    let build_number = reg_query_string(hkey, "CurrentBuildNumber");
+    let ubr = reg_query_dword(hkey, "UBR");
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    format_windows_version_string(
+        product.as_deref(),
+        display_version.as_deref(),
+        build_number.as_deref(),
+        ubr,
+    )
+}
+
+pub fn open_local_dir(path: &Path) -> Result<(), PlatformError> {
+    if !path.is_dir() {
+        return Err(PlatformError::Os(format!(
+            "directory does not exist: {}",
+            path.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = canonical.to_string_lossy();
+    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    std::process::Command::new("explorer.exe")
+        .arg(cleaned)
+        .spawn()
+        .map_err(|e| PlatformError::Os(format!("failed to open directory in Explorer: {e}")))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_windows_11_version_from_registry_fields() {
+        assert_eq!(
+            format_windows_version_string(
+                Some("Windows 10 Pro"),
+                Some("24H2"),
+                Some("26100"),
+                Some(2894),
+            ),
+            "Windows 11 Pro 24H2 (Build 26100.2894)"
+        );
+        assert_eq!(
+            format_windows_version_string(Some("Windows 10 Home"), Some("22H2"), Some("19045"), None),
+            "Windows 10 Home 22H2 (Build 19045)"
+        );
+        assert_eq!(
+            format_windows_version_string(None, None, None, None),
+            "Windows (unknown build)"
+        );
+    }
 
     #[test]
     fn single_instance_second_acquire_detects_existing_and_releases_on_drop() {

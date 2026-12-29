@@ -10,6 +10,8 @@ use url::Url;
 use crate::{AuthError, AuthSession, CredentialStore};
 
 const MAX_HELPER_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_HELPER_STDERR_BYTES: usize = 64 * 1024;
+const MAX_HELPER_STDERR_ERROR_CHARS: usize = 800;
 const WEBVIEW2_POLL_INTERVAL: Duration = Duration::from_millis(750);
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -20,6 +22,7 @@ pub struct HelperRunResult {
     pub residual_webview2_procs: usize,
     pub profile_cleaned: bool,
     pub summary_json: String,
+    pub stderr_tail: String,
 }
 
 pub trait InteractiveAuthLauncher: Send + Sync {
@@ -135,7 +138,7 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             .arg("--timeout-secs")
             .arg(timeout_secs.to_string())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         if let Some(url) = action_url {
             cmd.arg("--action-url").arg(url);
         }
@@ -156,7 +159,7 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             }
         };
 
-        // Drain stdout concurrently with a bounded buffer to prevent pipe deadlocks.
+        // Drain stdout and stderr concurrently with bounded buffers to prevent pipe deadlocks.
         let stdout_pipe = child.stdout.take();
         let stdout_thread = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -169,6 +172,27 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
                             if buf.len() < MAX_HELPER_STDOUT_BYTES {
                                 let remaining = MAX_HELPER_STDOUT_BYTES - buf.len();
                                 buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        });
+
+        let stderr_pipe = child.stderr.take();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut stderr) = stderr_pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.len() > MAX_HELPER_STDERR_BYTES {
+                                let drop_n = buf.len() - MAX_HELPER_STDERR_BYTES;
+                                buf.drain(..drop_n);
                             }
                         }
                     }
@@ -193,6 +217,7 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
                 Ok(None) => std::thread::sleep(Duration::from_millis(250)),
                 Err(e) => {
                     let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     let _ = remove_dir_with_retries(&temp_dir);
                     return Err(AuthError::Helper(format!("wait failed: {e}")));
                 }
@@ -202,7 +227,9 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
         let stdout_bytes = stdout_thread
             .join()
             .map_err(|_| AuthError::Helper("helper stdout reader thread panicked".to_string()))?;
+        let stderr_bytes = stderr_thread.join().unwrap_or_default();
         let summary_json = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+        let stderr_tail = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut residual;
@@ -217,9 +244,13 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
 
         let profile_cleaned = remove_dir_with_retries(&temp_dir);
         if !status.success() {
-            return Err(AuthError::Helper(format!(
-                "sc-login-helper exited with status {status}"
-            )));
+            let tail = tail_chars(&stderr_tail, MAX_HELPER_STDERR_ERROR_CHARS);
+            let msg = if tail.is_empty() {
+                format!("sc-login-helper exited with status {status}")
+            } else {
+                format!("sc-login-helper exited with status {status}: {tail}")
+            };
+            return Err(AuthError::Helper(msg));
         }
 
         let session = self.store.load()?;
@@ -229,6 +260,7 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             residual_webview2_procs: residual,
             profile_cleaned,
             summary_json,
+            stderr_tail,
         })
     }
 }
@@ -247,6 +279,21 @@ impl<S: CredentialStore> InteractiveAuthLauncher for WindowsWebViewHelperLaunche
         let validated = validate_soundcloud_action_url(soundcloud_url)?;
         self.run_helper(Some(validated.as_str()), Some(title), timeout_secs)
     }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> &str {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed;
+    }
+    let skip = count - max_chars;
+    let byte_idx = trimmed
+        .char_indices()
+        .nth(skip)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    &trimmed[byte_idx..]
 }
 
 fn remove_dir_with_retries(path: &PathBuf) -> bool {
@@ -317,5 +364,11 @@ mod tests {
         assert!(validate_soundcloud_action_url("https://user:pass@soundcloud.com/").is_err());
         assert!(validate_soundcloud_action_url("https://soundcloud.com:8443/likes").is_err());
         assert!(validate_soundcloud_action_url("file:///C:/Windows/System32").is_err());
+    }
+
+    #[test]
+    fn tail_chars_keeps_suffix_without_splitting_utf8() {
+        assert_eq!(tail_chars("  hello  ", 10), "hello");
+        assert_eq!(tail_chars("abcäöü", 3), "äöü");
     }
 }

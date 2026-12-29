@@ -4,6 +4,7 @@ mod anim;
 mod app;
 mod artwork;
 mod bezier_editor;
+mod diagnostics;
 mod dj_voice_client;
 mod drm_deck;
 mod eq_editor;
@@ -61,13 +62,32 @@ pub fn take_platform_events() -> Option<UnboundedReceiver<PlatformEvent>> {
 }
 
 fn main() -> iced::Result {
+    diagnostics::init(&sc_storage::default_data_dir());
+    diagnostics::install_panic_hook();
+
     let instance_guard = match sc_platform::acquire_single_instance() {
         SingleInstanceOutcome::Primary(guard) => guard,
         SingleInstanceOutcome::AlreadyRunning => {
+            diagnostics::info(
+                "startup",
+                "another instance is already running; signaled existing window and exiting",
+            );
+            diagnostics::flush();
             // Existing instance was signaled via WakeEvent / Unix socket to restore/focus its window.
             return Ok(());
         }
     };
+
+    diagnostics::info(
+        "startup",
+        format!(
+            "starting SoundCloud True Shuffle Desktop v{} on {} ({}) portable={}",
+            env!("CARGO_PKG_VERSION"),
+            sc_platform::os_version_string(),
+            std::env::consts::ARCH,
+            sc_storage::is_portable_mode(),
+        ),
+    );
 
     #[cfg(not(target_os = "macos"))]
     {
@@ -76,13 +96,18 @@ fn main() -> iced::Result {
             .and_then(|st| st.db.load_settings().ok())
             .unwrap_or_default();
 
-        if let Ok((handle, rx)) = sc_platform::start_platform(
+        match sc_platform::start_platform(
             &instance_guard,
             settings.global_hotkeys_enabled,
             settings.discord_rpc_enabled,
         ) {
-            let _ = PLATFORM_HANDLE_CELL.set(Mutex::new(Some(handle)));
-            let _ = PLATFORM_EVENTS_CELL.set(Mutex::new(Some(rx)));
+            Ok((handle, rx)) => {
+                let _ = PLATFORM_HANDLE_CELL.set(Mutex::new(Some(handle)));
+                let _ = PLATFORM_EVENTS_CELL.set(Mutex::new(Some(rx)));
+            }
+            Err(err) => {
+                diagnostics::error("platform", format!("start_platform failed: {err}"));
+            }
         }
     }
 
@@ -118,5 +143,11 @@ fn main() -> iced::Result {
     {
         let _ = slot.take();
     }
+    if let Err(ref err) = result {
+        diagnostics::error("app", format!("iced daemon exited with error: {err}"));
+    } else {
+        diagnostics::info("shutdown", "clean exit");
+    }
+    diagnostics::flush();
     result
 }

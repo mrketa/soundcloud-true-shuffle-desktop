@@ -6,7 +6,8 @@ mod windows;
 #[cfg(target_os = "windows")]
 pub use windows::{
     PlatformHandle, SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
-    is_autostart_enabled, open_external_url, set_autostart, start_platform,
+    is_autostart_enabled, open_external_url, open_local_dir, os_version_string, set_autostart,
+    start_platform,
 };
 
 #[cfg(unix)]
@@ -19,7 +20,7 @@ pub use linux::{PlatformHandle, start_platform};
 #[cfg(target_os = "linux")]
 pub use unix_common::{
     SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
-    is_autostart_enabled, open_external_url, set_autostart,
+    is_autostart_enabled, open_external_url, open_local_dir, os_version_string, set_autostart,
 };
 
 #[cfg(target_os = "macos")]
@@ -29,7 +30,7 @@ pub use macos::{PlatformHandle, start_platform};
 #[cfg(target_os = "macos")]
 pub use unix_common::{
     SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
-    is_autostart_enabled, open_external_url, set_autostart,
+    is_autostart_enabled, open_external_url, open_local_dir, os_version_string, set_autostart,
 };
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
@@ -37,7 +38,8 @@ mod fallback;
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 pub use fallback::{
     PlatformHandle, SingleInstanceGuard, acquire_single_instance, detect_system_language_code,
-    is_autostart_enabled, open_external_url, set_autostart, start_platform,
+    is_autostart_enabled, open_external_url, open_local_dir, os_version_string, set_autostart,
+    start_platform,
 };
 
 pub use icon::generate_tray_rgba_icon;

@@ -212,6 +212,10 @@ impl DrmDeck {
         }
     }
 
+    pub fn has_child(&self) -> bool {
+        self.child.is_some()
+    }
+
     pub fn is_running(&mut self) -> bool {
         let Some(child) = self.child.as_mut() else {
             return false;
@@ -251,12 +255,8 @@ impl DrmDeck {
             .arg("--user-data-dir")
             .arg(&temp_dir)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-
-        #[cfg(debug_assertions)]
-        cmd.stderr(Stdio::inherit());
-        #[cfg(not(debug_assertions))]
-        cmd.stderr(Stdio::null());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         {
@@ -268,12 +268,31 @@ impl DrmDeck {
             Ok(c) => c,
             Err(err) => {
                 let _ = remove_dir_with_retries(&temp_dir);
-                return Err(format!("failed to spawn DRM helper: {err}"));
+                let msg = format!("failed to spawn DRM helper: {err}");
+                crate::diagnostics::error("drm", msg.as_str());
+                return Err(msg);
             }
         };
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = thread::Builder::new()
+                .name("sc-drm-stderr".to_string())
+                .spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().take(200) {
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let clipped: String = trimmed.chars().take(1024).collect();
+                            crate::diagnostics::warn("drm-stderr", clipped);
+                        }
+                    }
+                });
+        }
 
         let shared = Arc::new(Mutex::new(SharedDrmState::default()));
         let shared_t = Arc::clone(&shared);
@@ -338,6 +357,10 @@ impl DrmDeck {
                                     playback_gen,
                                     message,
                                 } => {
+                                    crate::diagnostics::error(
+                                        "drm",
+                                        format!("gen={playback_gen}: {message}"),
+                                    );
                                     if playback_gen == 0 || playback_gen >= guard.telemetry.playback_gen
                                     {
                                         guard.telemetry.playing = false;
@@ -358,7 +381,9 @@ impl DrmDeck {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = remove_dir_with_retries(&temp_dir);
-                    return Err(format!("failed to spawn DRM reader thread: {e}"));
+                    let msg = format!("failed to spawn DRM reader thread: {e}");
+                    crate::diagnostics::error("drm", msg.as_str());
+                    return Err(msg);
                 }
             }
         } else {
@@ -593,7 +618,9 @@ impl DrmDeck {
             self.last_gen = 0;
             out.telemetry.playing = false;
             out.telemetry.buffering = false;
-            out.error = Some((playback_gen, "DRM helper exited unexpectedly".to_string()));
+            let msg = "DRM helper exited unexpectedly".to_string();
+            crate::diagnostics::error("drm", format!("gen={playback_gen}: {msg}"));
+            out.error = Some((playback_gen, msg));
         }
 
         out

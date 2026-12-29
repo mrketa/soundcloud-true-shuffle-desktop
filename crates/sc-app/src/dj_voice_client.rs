@@ -121,7 +121,7 @@ impl DjVoiceClient {
             .arg(model.cli_arg())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         #[cfg(windows)]
         {
@@ -157,11 +157,30 @@ impl DjVoiceClient {
             }
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("Failed to start AI DJ Voice sidecar: {err}"))?;
+        let mut child = cmd.spawn().map_err(|err| {
+            let msg = format!("Failed to start AI DJ Voice sidecar: {err}");
+            crate::diagnostics::error("dj-voice", msg.as_str());
+            msg
+        })?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        if let Some(stderr) = child.stderr.take() {
+            let _ = std::thread::Builder::new()
+                .name("sc-dj-voice-stderr".to_string())
+                .spawn(move || {
+                    let reader = std::io::BufReader::new(stderr);
+                    for line in reader.lines().take(200) {
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            let clipped: String = trimmed.chars().take(1024).collect();
+                            crate::diagnostics::warn("dj-voice-stderr", clipped);
+                        }
+                    }
+                });
+        }
 
         let shared = Arc::new(Mutex::new(SharedVoiceState {
             status: Some(DjVoiceStatus::Starting),
@@ -231,6 +250,10 @@ impl DjVoiceClient {
                                 }
                             }
                             VoiceEvent::Error { id, message } => {
+                                crate::diagnostics::error(
+                                    "dj-voice",
+                                    format!("id={id}: {message}"),
+                                );
                                 // Per-utterance errors (id != 0) leave the engine Ready.
                                 if id == 0
                                     && let Ok(mut g) = shared_t.lock()
