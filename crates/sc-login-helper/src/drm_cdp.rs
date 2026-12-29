@@ -339,7 +339,7 @@ fn configure_child_deathsig(cmd: &mut Command) {
     // Invoked on the main thread before Tokio current-thread runtime runs.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as std::ffi::c_ulong) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() != parent_pid {
@@ -381,8 +381,12 @@ fn spawn_parent_exit_watcher(cmd_tx: mpsc::Sender<DrmCmd>, stop: Arc<AtomicBool>
                 }
                 let ppid = unsafe { getppid() };
                 if ppid != initial_ppid || ppid <= 1 {
-                    let _ = cmd_tx.blocking_send(DrmCmd::Quit);
-                    break;
+                    match cmd_tx.try_send(DrmCmd::Quit) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            eprintln!("Warning: DRM CDP command queue full while forwarding parent-exit Quit; retrying");
+                        }
+                    }
                 }
             }
         });
@@ -395,11 +399,7 @@ fn read_stderr_line_capped<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> Opt
             Ok(0) => return None,
             Ok(_) => return Some(String::from_utf8_lossy(buf).into_owned()),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => {
-                // Keep draining until true EOF on non-interrupted transient read errors.
-                buf.clear();
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Err(_) => return None,
         }
     }
 }
@@ -1539,6 +1539,15 @@ mod tests {
         let line2 = read_stderr_line_capped(&mut reader, &mut buf).expect("second line");
         assert_eq!(parse_devtools_ws_url(&line2).map(|(_, p)| p), Some(45123));
         assert!(read_stderr_line_capped(&mut reader, &mut buf).is_none());
+
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(ErrorKind::BrokenPipe, "pipe broken"))
+            }
+        }
+        let mut broken = BufReader::new(BrokenReader);
+        assert!(read_stderr_line_capped(&mut broken, &mut buf).is_none());
 
         assert!(is_fatal_cdp_error(-32001, "Session with given id not found."));
         assert!(is_fatal_cdp_error(-32000, "Target closed"));

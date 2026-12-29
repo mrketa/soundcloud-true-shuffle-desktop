@@ -485,8 +485,14 @@ impl FallbackFileLock {
             .mode(0o600)
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
             let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             bail!("failed to lock session fallback file: {err}");
         }
         Ok(Self(file))
@@ -547,15 +553,45 @@ fn write_linux_fallback_map_at(path: &std::path::Path, map: &BTreeMap<String, St
     std::fs::create_dir_all(parent)
         .with_context(|| format!("failed to create dir {}", parent.display()))?;
     let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    let seq = FALLBACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!("session.json.{}.{seq}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(map)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("failed to open temp session file {}", tmp.display()))?;
+    let (tmp, mut file) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let seq = FALLBACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                path.with_file_name(format!("session.json.{}.{seq}.tmp", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to open temp session file {}", candidate.display())
+                    });
+                }
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => bail!(
+                "failed to create unique temp session file: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "exhausted retries".to_string())
+            ),
+        }
+    };
     if let Err(err) = file.write_all(&json) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
@@ -642,7 +678,7 @@ fn store_keyring_secret_inner(
                 match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => {
                         #[cfg(target_os = "linux")]
-                        {
+                        if linux_session_fallback_path().is_some_and(|p| p.exists()) {
                             let _ = apply_linux_fallback_entries(&[(key, "")]);
                         }
                         return Ok(true);
@@ -772,7 +808,8 @@ pub(crate) fn load_session_cookie_pairs() -> Vec<(String, String)> {
 
 fn build_cookie_for_webview(name: String, val: String) -> Cookie<'static> {
     let domain = if is_host_prefix_cookie(&name) {
-        // wry's cookie backends require a domain string; omitting the leading dot keeps it host-only.
+        // `wry::cookie::Cookie` has no `url` field and strips leading dots per RFC 6265 §5.2.3;
+        // passing `"soundcloud.com"` without a leading dot keeps `__Host-` cookies compatible with wry.
         "soundcloud.com"
     } else {
         ".soundcloud.com"

@@ -66,10 +66,11 @@ fn configure_child_deathsig(cmd: &mut Command) {
     const SIGTERM: std::ffi::c_int = 15;
     unsafe extern "C" {
         fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn getpid() -> i32;
         fn getppid() -> i32;
         fn raise(sig: std::ffi::c_int) -> std::ffi::c_int;
     }
-    let parent_pid = unsafe { getppid() };
+    let parent_pid = unsafe { getpid() };
     // Safety: pre_exec only invokes async-signal-safe syscalls (prctl, getppid, raise).
     unsafe {
         cmd.pre_exec(move || {

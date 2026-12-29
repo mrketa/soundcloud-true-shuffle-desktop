@@ -581,8 +581,14 @@ impl FallbackFileLock {
                 key: key_for_err.to_string(),
                 message: format!("failed to open session fallback lock file: {e}"),
             })?;
-        if unsafe { flock(file.as_raw_fd(), LOCK_EX) } != 0 {
+        loop {
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+                break;
+            }
             let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             return Err(AuthError::Keyring {
                 key: key_for_err.to_string(),
                 message: format!("failed to lock session fallback file: {err}"),
@@ -627,7 +633,6 @@ fn write_fallback_map_to_path(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    let tmp = unique_fallback_temp_path(path);
     let json = serde_json::to_vec_pretty(map)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -636,10 +641,36 @@ fn write_fallback_map_to_path(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp).map_err(|e| AuthError::Keyring {
-        key: key_for_err.to_string(),
-        message: format!("failed to open temp session fallback file: {e}"),
-    })?;
+    let (tmp, mut file) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let candidate = unique_fallback_temp_path(path);
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        created.ok_or_else(|| AuthError::Keyring {
+            key: key_for_err.to_string(),
+            message: format!(
+                "failed to open temp session fallback file: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "exhausted unique temp names".to_string())
+            ),
+        })?
+    };
     if let Err(e) = file.write_all(&json) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);

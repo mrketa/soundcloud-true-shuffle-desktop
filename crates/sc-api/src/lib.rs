@@ -538,13 +538,15 @@ impl<S: CredentialStore> ScClient<S> {
                     let adopted_newer_token = {
                         let _refresh_guard = oauth_refresh_lock().lock().await;
                         let mut adopted = false;
-                        if let Ok(latest) = self.store.load()
-                            && (latest.is_logged_in()
-                                || latest
+                        if let Ok(latest) = self.store.load() {
+                            if !latest.is_logged_in()
+                                && latest
                                     .refresh_cookies
                                     .as_deref()
-                                    .is_some_and(|s| !s.trim().is_empty()))
-                        {
+                                    .is_none_or(|s| s.trim().is_empty())
+                            {
+                                return Err(ApiError::Unauthorized);
+                            }
                             let latest_tok = latest
                                 .oauth_token
                                 .as_deref()
@@ -572,6 +574,8 @@ impl<S: CredentialStore> ScClient<S> {
                             }
                         }
                         if !adopted {
+                            let prev_cid = self.session.meta.client_id.clone();
+                            let prev_av = self.session.meta.app_version.clone();
                             match self.refresh_token().await {
                                 Ok(outcome) => {
                                     let has_non_empty_token = outcome
@@ -581,6 +585,20 @@ impl<S: CredentialStore> ScClient<S> {
                                         .is_some_and(|t| !t.trim().is_empty());
                                     if outcome.token_changed && has_non_empty_token {
                                         self.session = outcome.updated_session;
+                                        // Reload latest client_id/app_version so a concurrent update isn't overwritten.
+                                        if let Ok(latest) = self.store.load() {
+                                            if latest.meta.client_id.is_some()
+                                                && latest.meta.client_id != prev_cid
+                                            {
+                                                self.session.meta.client_id = latest.meta.client_id;
+                                            }
+                                            if latest.meta.app_version.is_some()
+                                                && latest.meta.app_version != prev_av
+                                            {
+                                                self.session.meta.app_version =
+                                                    latest.meta.app_version;
+                                            }
+                                        }
                                         if let Some(new_cid) = self.session.effective_client_id()
                                             && !self.client_ids.rejected().contains(&new_cid)
                                         {
@@ -598,6 +616,16 @@ impl<S: CredentialStore> ScClient<S> {
                                                 || outcome.updated_session.refresh_cookies
                                                     != self.session.refresh_cookies;
                                         if cookies_changed {
+                                            if let Ok(latest) = self.store.load() {
+                                                if latest.meta.client_id.is_some() {
+                                                    self.session.meta.client_id =
+                                                        latest.meta.client_id;
+                                                }
+                                                if latest.meta.app_version.is_some() {
+                                                    self.session.meta.app_version =
+                                                        latest.meta.app_version;
+                                                }
+                                            }
                                             self.session.datadome_cookie =
                                                 outcome.updated_session.datadome_cookie;
                                             self.session.refresh_cookies =
