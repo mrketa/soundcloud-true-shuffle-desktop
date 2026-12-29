@@ -515,6 +515,7 @@ pub enum Message {
     LyricsScrolled {
         fullscreen: bool,
         y: f32,
+        max_scroll: f32,
     },
     RetryLyricsFetch,
     SeekToSeconds(f64),
@@ -2965,11 +2966,11 @@ impl App {
                                     "native playback started (track_id={})",
                                     track.id
                                 ));
-                                self.status_line = format!(
-                                    "Playing: {} — {}",
-                                    track.artist_name(),
-                                    track.title
-                                );
+                                self.status_line = if pause_after_load {
+                                    format!("Paused: {} — {}", track.artist_name(), track.title)
+                                } else {
+                                    format!("Playing: {} — {}", track.artist_name(), track.title)
+                                };
                                 self.seek_base_secs = 0.0;
                                 self.engine_pos_at_seek = 0.0;
                                 self.push_platform_now_playing(true);
@@ -3168,14 +3169,21 @@ impl App {
                 }
                 Task::none()
             }
-            Message::LyricsScrolled { fullscreen, y } => {
+            Message::LyricsScrolled {
+                fullscreen,
+                y,
+                max_scroll,
+            } => {
                 let last_auto = if fullscreen {
                     self.lyrics_last_auto_scroll_fs
                 } else {
                     self.lyrics_last_auto_scroll_panel
                 };
+                let clamped_max = max_scroll.max(0.0);
                 let is_auto = last_auto.is_some_and(|(auto_y, at)| {
-                    at.elapsed() <= Duration::from_millis(350) && (y - auto_y).abs() <= 2.5
+                    at.elapsed() <= Duration::from_millis(350)
+                        && ((y - auto_y).abs() <= 2.5
+                            || (auto_y >= clamped_max && (y - clamped_max).abs() <= 2.5))
                 });
                 if !is_auto {
                     self.lyrics_manual_scroll_until = Some(Instant::now() + Duration::from_secs(4));
@@ -3617,11 +3625,9 @@ impl App {
                         if let Some(engine) = &self.engine {
                             let _ = engine.pause();
                         }
-                        if self.active_backend == ActiveBackend::DrmWebView
-                            || self.drm_fade_out_deadline.is_some()
-                        {
-                            self.stop_drm_deck_per_policy();
-                        }
+                        self.drm_last_progress_pos = 0.0;
+                        self.drm_telemetry = DrmTelemetry::default();
+                        self.stop_drm_deck_per_policy();
                         self.active_backend = ActiveBackend::Native;
                         self.current_track = None;
                         self.current_waveform = default_waveform();
@@ -8109,19 +8115,21 @@ impl App {
             if let Some(prev_rate) = self.last_audio_sample_rate
                 && prev_rate != tel.sample_rate
             {
-                self.last_audio_sample_rate = Some(tel.sample_rate);
-                crate::diagnostics::warn(
-                    "audio",
-                    format!(
-                        "audio sample rate changed ({prev_rate}Hz -> {}Hz); invalidating standby and reloading active track",
-                        tel.sample_rate
-                    ),
-                );
-                self.invalidate_standby();
                 if self.active_backend == ActiveBackend::Native
                     && !load_pending
+                    && self.playback_notice.is_none()
                     && let Some(track) = self.current_track.clone()
+                    && self.engine_loaded_track_id == Some(track.id)
                 {
+                    self.last_audio_sample_rate = Some(tel.sample_rate);
+                    crate::diagnostics::warn(
+                        "audio",
+                        format!(
+                            "audio sample rate changed ({prev_rate}Hz -> {}Hz); invalidating standby and reloading active track",
+                            tel.sample_rate
+                        ),
+                    );
+                    self.invalidate_standby();
                     let resume_pos = pos_secs.max(0.0);
                     let was_playing = self.expected_playing;
                     self.last_ended_playback_gen = Some(self.playback_generation);
@@ -8132,6 +8140,17 @@ impl App {
                         self.expected_playing = false;
                     }
                     return reload_task;
+                } else if !load_pending
+                    && (self.active_backend != ActiveBackend::Native
+                        || self.current_track.is_none()
+                        || self.playback_notice.is_some()
+                        || self
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|t| self.engine_loaded_track_id != Some(t.id)))
+                {
+                    self.last_audio_sample_rate = Some(tel.sample_rate);
+                    self.invalidate_standby();
                 }
             } else if self.last_audio_sample_rate.is_none() {
                 self.last_audio_sample_rate = Some(tel.sample_rate);
@@ -8848,6 +8867,7 @@ impl App {
     }
 
     fn start_drm_track(&mut self, track: Track) -> Task<Message> {
+        self.pending_mix_autoplay = false;
         self.emit_track_ended_if_needed(false, true);
         if let Some(engine) = &self.engine {
             let _ = engine.pause();
@@ -8949,6 +8969,7 @@ impl App {
     }
 
     fn start_playing_track(&mut self, track: Track) -> Task<Message> {
+        self.pending_mix_autoplay = false;
         self.emit_track_ended_if_needed(false, true);
         if is_drm_only_track(&track) {
             if self.settings.drm_webview_playback_enabled {
@@ -15954,6 +15975,7 @@ impl App {
                 .on_scroll(move |vp| Message::LyricsScrolled {
                     fullscreen: large,
                     y: vp.absolute_offset().y,
+                    max_scroll: (vp.content_bounds().height - vp.bounds().height).max(0.0),
                 })
                 .into();
         }
@@ -19628,5 +19650,73 @@ mod tests {
             }
         }
         assert!(saw_reorder);
+    }
+
+    #[test]
+    fn lyrics_scrolled_handles_clamped_max_scroll_vs_manual_scroll() {
+        let mut app = test_app();
+        // Auto-scroll aimed past max_scroll (900.0 > 420.0) and viewport clamped to 420.0 within 350 ms.
+        app.lyrics_last_auto_scroll_panel = Some((900.0, Instant::now()));
+        let _ = app.update(Message::LyricsScrolled {
+            fullscreen: false,
+            y: 420.0,
+            max_scroll: 420.0,
+        });
+        assert!(app.lyrics_manual_scroll_until.is_none());
+
+        // Real manual scroll away from max_scroll pauses auto-scroll for 4 seconds.
+        let _ = app.update(Message::LyricsScrolled {
+            fullscreen: false,
+            y: 120.0,
+            max_scroll: 420.0,
+        });
+        assert!(
+            app.lyrics_manual_scroll_until
+                .is_some_and(|until| until > Instant::now())
+        );
+
+        // Even at clamped max_scroll, scrolling after the 350 ms window counts as manual.
+        app.lyrics_manual_scroll_until = None;
+        app.lyrics_last_auto_scroll_fs =
+            Some((900.0, Instant::now() - Duration::from_millis(500)));
+        let _ = app.update(Message::LyricsScrolled {
+            fullscreen: true,
+            y: 420.0,
+            max_scroll: 420.0,
+        });
+        assert!(
+            app.lyrics_manual_scroll_until
+                .is_some_and(|until| until > Instant::now())
+        );
+    }
+
+    #[test]
+    fn manual_playback_clears_pending_mix_autoplay_so_late_merge_does_not_hijack() {
+        let mut app = test_app();
+        app.pending_mix_playlists.push((901, "Night PL".to_string()));
+        app.pending_mix_autoplay = true;
+
+        // User manually plays another track while the mix playlist is still loading.
+        let manual = test_track(77, 180_000);
+        app.likes = vec![manual.clone()];
+        app.active_nav = ActiveNav::Likes;
+        let _ = app.update(Message::PlayFromActiveSource(Some(77), false));
+        assert!(!app.pending_mix_autoplay);
+        assert_eq!(app.current_track.as_ref().map(|t| t.id), Some(77));
+
+        // Late PlaylistLoaded { Merge } merges tracks but must NOT hijack current playback.
+        let pl = Playlist {
+            id: 901,
+            title: "Night PL".to_string(),
+            tracks: vec![test_track(10, 180_000), test_track(11, 180_000)],
+            ..Default::default()
+        };
+        let _ = app.update(Message::PlaylistLoaded {
+            playlist: pl,
+            action: PlaylistLoadAction::Merge,
+        });
+        assert!(!app.pending_mix_autoplay);
+        assert!(app.pending_mix_playlists.is_empty());
+        assert_eq!(app.current_track.as_ref().map(|t| t.id), Some(77));
     }
 }
