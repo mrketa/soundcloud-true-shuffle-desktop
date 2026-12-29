@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{
@@ -202,6 +204,10 @@ fn default_dj_voice_volume() -> f32 {
     0.95
 }
 
+fn default_script_api_port() -> u16 {
+    38471
+}
+
 fn sanitize_bezier_point(p: &mut (f32, f32)) {
     p.0 = if p.0.is_finite() {
         p.0.clamp(0.0, 1.0)
@@ -293,6 +299,16 @@ pub struct AppSettings {
     pub keep_drm_engine_warm: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub scripts_enabled: bool,
+    #[serde(default)]
+    pub enabled_scripts: HashMap<String, String>,
+    #[serde(default)]
+    pub script_api_server_enabled: bool,
+    #[serde(default = "default_script_api_port")]
+    pub script_api_port: u16,
+    #[serde(default)]
+    pub script_api_token: String,
 }
 
 impl AppSettings {
@@ -338,6 +354,9 @@ impl AppSettings {
         } else {
             self.artwork_cache_max_mb.clamp(10, 2048)
         };
+        if self.script_api_port < 1024 {
+            self.script_api_port = default_script_api_port();
+        }
     }
 }
 
@@ -374,6 +393,11 @@ impl Default for AppSettings {
             drm_webview_playback_enabled: true,
             keep_drm_engine_warm: false,
             sidebar_collapsed: false,
+            scripts_enabled: false,
+            enabled_scripts: HashMap::new(),
+            script_api_server_enabled: false,
+            script_api_port: default_script_api_port(),
+            script_api_token: String::new(),
         }
     }
 }
@@ -430,6 +454,11 @@ mod tests {
         assert!(settings.drm_webview_playback_enabled);
         assert!(!settings.keep_drm_engine_warm);
         assert!(!settings.sidebar_collapsed);
+        assert!(!settings.scripts_enabled);
+        assert!(settings.enabled_scripts.is_empty());
+        assert!(!settings.script_api_server_enabled);
+        assert_eq!(settings.script_api_port, 38471);
+        assert!(settings.script_api_token.is_empty());
         assert_eq!(builtin_crossfade_presets().len(), 9);
         assert_eq!(builtin_eq_presets().len(), 6);
 
@@ -439,6 +468,13 @@ mod tests {
         settings.drm_webview_playback_enabled = false;
         settings.keep_drm_engine_warm = true;
         settings.sidebar_collapsed = true;
+        settings.scripts_enabled = true;
+        settings
+            .enabled_scripts
+            .insert("night-mode-eq".to_string(), "abc123".to_string());
+        settings.script_api_server_enabled = true;
+        settings.script_api_port = 40123;
+        settings.script_api_token = "tok_test_value".to_string();
         settings.custom_crossfade_presets.push(CrossfadePreset {
             name: "My Curve".to_string(),
             curve: CrossfadeCurve::CustomBezier {
@@ -533,6 +569,11 @@ mod tests {
         assert!(decoded.drm_webview_playback_enabled);
         assert!(!decoded.keep_drm_engine_warm);
         assert!(!decoded.sidebar_collapsed);
+        assert!(!decoded.scripts_enabled);
+        assert!(decoded.enabled_scripts.is_empty());
+        assert!(!decoded.script_api_server_enabled);
+        assert_eq!(decoded.script_api_port, 38471);
+        assert!(decoded.script_api_token.is_empty());
     }
 
     #[test]
@@ -584,8 +625,18 @@ mod tests {
         assert_eq!(s.artwork_cache_max_mb, 10);
 
         s.artwork_cache_max_mb = 9999;
+        s.script_api_port = 80;
         s.sanitize();
         assert_eq!(s.artwork_cache_max_mb, 2048);
+        assert_eq!(s.script_api_port, 38471);
+
+        s.script_api_port = 0;
+        s.sanitize();
+        assert_eq!(s.script_api_port, 38471);
+
+        s.script_api_port = 1024;
+        s.sanitize();
+        assert_eq!(s.script_api_port, 1024);
 
         let partial: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(partial, AppSettings::default());

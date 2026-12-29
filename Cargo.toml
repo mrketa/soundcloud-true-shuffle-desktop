@@ -7,6 +7,7 @@ members = [
     "crates/sc-shuffle",
     "crates/sc-storage",
     "crates/sc-platform",
+    "crates/sc-scripts",
     "crates/sc-login-helper",
     "crates/sc-dj-voice",
     "crates/sc-spike",
@@ -29,12 +30,14 @@ strip = true
 aes = "0.8"
 anyhow = "1.0"
 base64 = "0.23"
+boa_engine = "0.22"
 bytes = "1.10"
 cbc = { version = "0.1", features = ["block-padding"] }
 clap = { version = "4.6", features = ["derive"] }
 cpal = "0.18"
 dirs = "7.0"
 discord-rich-presence = "1.2"
+futures-util = "0.3"
 global-hotkey = "0.11"
 hex = "0.4"
 iced = { version = "0.14", default-features = false, features = [
@@ -77,6 +80,7 @@ sc-audio = { path = "crates/sc-audio" }
 sc-auth = { path = "crates/sc-auth" }
 sc-model = { path = "crates/sc-model" }
 sc-platform = { path = "crates/sc-platform" }
+sc-scripts = { path = "crates/sc-scripts" }
 sc-shuffle = { path = "crates/sc-shuffle" }
 sc-storage = { path = "crates/sc-storage" }
 serde = { version = "1.0", features = ["derive"] }
@@ -95,7 +99,8 @@ symphonia = { version = "0.5", default-features = false, features = [
 ] }
 tao = { version = "0.38", features = ["rwh_06"] }
 thiserror = "2.0"
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "fs"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 url = "2.5"
 windows = { version = "0.62", features = [
