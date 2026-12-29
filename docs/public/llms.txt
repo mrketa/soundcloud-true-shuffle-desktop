@@ -1,0 +1,21 @@
+# SoundCloud True Shuffle Desktop — API Documentation
+
+> Sandboxed ES2022 JavaScript Script API (`boa_engine`) and opt-in Localhost HTTP/WebSocket Companion API (`127.0.0.1:38471`) for SoundCloud True Shuffle Desktop v0.2.0.
+
+## AI-Ready Full Context
+- [Full Single-File Reference (llms-full.txt)](https://mrketa.github.io/soundcloud-true-shuffle-desktop/llms-full.txt): Complete vibecoding prompt, `sc-api.d.ts`, permissions, events, Companion API endpoints, all 37 `ScriptCommand` JSON payloads, and starter recipes.
+- [TypeScript Definitions (sc-api.d.ts)](https://mrketa.github.io/soundcloud-true-shuffle-desktop/sc-api.d.ts): Exact declarations for `sc.*`, events, and timers.
+
+## Guide
+- [Quickstart](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/quickstart): Enable Script Engine, scripts folder paths, starter scripts, and reloading.
+- [Vibecoding with AI](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/vibecoding): Prompt templates for ChatGPT, Claude, Gemini, and Cursor.
+- [Permissions & Security](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/security): 11 permissions, SHA-256 re-approval, sandbox limits, SSRF defenses, and Companion API security.
+- [Troubleshooting & Logs](https://mrketa.github.io/soundcloud-true-shuffle-desktop/guide/troubleshooting): Script errors, Companion HTTP status codes, rolling redacted logs, and crash reports.
+
+## API Reference
+- [JavaScript Script API](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/script-api): Full `sc.*` reference, header metadata tags, events, and timers.
+- [Localhost Companion API](https://mrketa.github.io/soundcloud-true-shuffle-desktop/api/companion-api): HTTP & WebSocket endpoints, auth rules, and all 37 `ScriptCommand` JSON payloads.
+
+## Recipes
+- [Script Examples](https://mrketa.github.io/soundcloud-true-shuffle-desktop/recipes/scripts): Night Mode EQ, auto-skip, DJ announcer, artist blocker, and genre accent palette.
+- [OBS Overlay & Bots](https://mrketa.github.io/soundcloud-true-shuffle-desktop/recipes/obs-and-bots): Standalone OBS Browser Source HTML overlay, Python client, curl, and PowerShell.

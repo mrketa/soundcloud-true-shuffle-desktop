@@ -1,0 +1,219 @@
+# Script Examples
+
+Copy any of these into your `scripts/` folder, click **Reload**, review permissions, and turn the script **ON**.
+
+## 1. Night Mode EQ (`night-mode-eq.js`)
+
+Included with the **Examples** button. Automatically activates the **Late Night** EQ preset after your chosen hour.
+
+```js
+// @name Night Mode EQ
+// @version 1.0.0
+// @author True Shuffle
+// @description Automatically switches to the Late Night EQ preset after your chosen hour.
+// @permissions audio:write, playback:read, ui:actions
+
+sc.ui.registerSetting("enabled", "Enable Night Mode EQ", { type: "toggle" }, true);
+sc.ui.registerSetting(
+  "start_hour",
+  "Start Hour (24h)",
+  { type: "slider", min: 18, max: 23, step: 1 },
+  22,
+);
+
+let nightModeApplied = false;
+
+function checkNightMode() {
+  const enabled = sc.ui.getSetting("enabled") !== false;
+  if (!enabled) {
+    nightModeApplied = false;
+    sc.ui.setStatusBadge(null);
+    return;
+  }
+
+  const rawHour = Number(sc.ui.getSetting("start_hour"));
+  const startHour = Number.isFinite(rawHour) ? rawHour : 22;
+  const hour = new Date().getHours();
+  const isNight = hour >= startHour || hour < 6;
+
+  if (isNight && !nightModeApplied) {
+    sc.audio.setEqEnabled(true);
+    sc.audio.setEqPreset("Late Night");
+    sc.ui.setStatusBadge("Night EQ");
+    sc.ui.toast("Night Mode EQ enabled (Late Night preset)");
+    nightModeApplied = true;
+  } else if (!isNight && nightModeApplied) {
+    sc.audio.setEqPreset("Flat");
+    sc.ui.setStatusBadge(null);
+    nightModeApplied = false;
+  }
+}
+
+sc.on("setting_changed", (data) => {
+  if (data.key === "enabled" || data.key === "start_hour") {
+    nightModeApplied = false;
+    checkNightMode();
+  }
+});
+
+checkNightMode();
+setInterval(checkNightMode, 60000);
+```
+
+## 2. Auto-Skip Short Tracks (`auto-skip-short-tracks.js`)
+
+Included with the **Examples** button. Skips intros/skits shorter than your chosen minimum duration.
+
+```js
+// @name Auto-Skip Short Tracks
+// @version 1.0.0
+// @author True Shuffle
+// @description Skips tracks shorter than a configurable duration in seconds.
+// @permissions playback:control, playback:read, ui:actions
+
+sc.ui.registerSetting("enabled", "Enable Auto-Skip", { type: "toggle" }, true);
+sc.ui.registerSetting(
+  "min_seconds",
+  "Minimum Track Length (s)",
+  { type: "slider", min: 5, max: 90, step: 5 },
+  30,
+);
+
+let lastSkippedId = null;
+
+sc.on("track_changed", (data) => {
+  if (sc.ui.getSetting("enabled") === false) return;
+  const track = data && data.track;
+  if (!track || track.id === lastSkippedId) return;
+
+  const rawMin = Number(sc.ui.getSetting("min_seconds"));
+  const minSeconds = Number.isFinite(rawMin) ? rawMin : 30;
+  if (track.duration_ms > 0 && track.duration_ms < minSeconds * 1000) {
+    lastSkippedId = track.id;
+    const secs = Math.round(track.duration_ms / 1000);
+    sc.ui.toast("Skipping short track (" + secs + "s): " + track.title);
+    sc.playback.next();
+  }
+});
+```
+
+## 3. Custom DJ Announcer (`custom-dj-announcer.js`)
+
+Included with the **Examples** button. Adds a sidebar button to announce the active track via the local AI DJ voice.
+
+```js
+// @name Custom DJ Announcer
+// @version 1.0.0
+// @author True Shuffle
+// @description Adds a sidebar button that asks the DJ voice to announce the current track.
+// @permissions dj:speak, playback:read, ui:actions
+
+sc.ui.registerAction("announce_track", "Announce Current Track", "sidebar");
+
+sc.on("action_triggered", (data) => {
+  if (!data || data.action_id !== "announce_track") return;
+  const track = sc.playback.getCurrentTrack();
+  if (!track) {
+    sc.ui.toast("Nothing is playing right now.");
+    return;
+  }
+  sc.dj.speak("You're listening to " + track.title + " by " + track.artist + ".");
+});
+```
+
+## 4. Artist Blocker (`artist-blocker.js`)
+
+Adds a right-click **Track Context Menu** item that saves an artist to persistent `sc.storage` and automatically skips their tracks whenever they play.
+
+```js
+// @name Artist Blocker
+// @version 1.0.0
+// @author Community
+// @description Right-click any track to block and auto-skip its artist.
+// @permissions playback:read, playback:control, library:read, ui:actions, storage
+
+const KEY = "blocked_artists";
+
+function loadBlocked() {
+  const saved = sc.storage.get(KEY);
+  return Array.isArray(saved) ? saved : [];
+}
+
+function saveBlocked(list) {
+  sc.storage.set(KEY, list);
+  sc.ui.setStatusBadge(list.length > 0 ? "Blocked: " + list.length : null);
+}
+
+sc.ui.registerAction("block_artist", "Block & Skip Artist", "track_context_menu");
+sc.ui.registerSetting("clear_blocked", "Clear Blocklist", { type: "button" }, null);
+
+sc.on("action_triggered", (data) => {
+  if (data.action_id !== "block_artist" || !data.track_id) return;
+  const cur = sc.playback.getCurrentTrack();
+  const track = cur && cur.id === data.track_id
+    ? cur
+    : sc.library.getLikes().find((t) => t.id === data.track_id);
+  if (!track) return;
+
+  const artist = track.artist.toLowerCase();
+  const blocked = loadBlocked();
+  if (!blocked.includes(artist)) {
+    blocked.push(artist);
+    saveBlocked(blocked);
+    sc.ui.toast("Blocked artist: " + track.artist);
+  }
+  if (cur && cur.artist.toLowerCase() === artist) {
+    sc.playback.next();
+  }
+});
+
+sc.on("setting_changed", (data) => {
+  if (data.key === "clear_blocked") {
+    saveBlocked([]);
+    sc.ui.toast("Artist blocklist cleared");
+  }
+});
+
+sc.on("track_changed", (data) => {
+  const track = data && data.track;
+  if (!track) return;
+  if (loadBlocked().includes(track.artist.toLowerCase())) {
+    sc.ui.toast("Auto-skipped blocked artist: " + track.artist);
+    sc.playback.next();
+  }
+});
+
+saveBlocked(loadBlocked());
+```
+
+## 5. Genre Accent Palette (`genre-palette.js`)
+
+Shifts the player's accent color dynamically based on the active track's genre without wiping your base theme.
+
+```js
+// @name Genre Accent Palette
+// @version 1.0.0
+// @author Community
+// @description Changes the accent color based on the active track's genre.
+// @permissions playback:read, theme:write, ui:actions
+
+const GENRE_ACCENTS = {
+  phonk: "#e11d48",
+  techno: "#38bdf8",
+  house: "#f59e0b",
+  dnb: "#22c55e",
+  ambient: "#a78bfa",
+  hiphop: "#ff5500",
+};
+
+sc.on("track_changed", (data) => {
+  const g = ((data && data.track && data.track.genre) || "").toLowerCase();
+  for (const [needle, accent] of Object.entries(GENRE_ACCENTS)) {
+    if (g.includes(needle)) {
+      sc.theme.setCustomPalette({ accent });
+      return;
+    }
+  }
+  sc.theme.resetPalette();
+});
+```

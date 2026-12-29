@@ -1,0 +1,918 @@
+# SoundCloud True Shuffle Desktop — Complete AI Reference (v0.2.0)
+
+You are writing a plugin script or local integration for SoundCloud True Shuffle Desktop.
+
+Rules for In-App JS Scripts:
+1. Output ONLY valid, self-contained ES2022 JavaScript — no TypeScript syntax, no imports/exports, no Node.js APIs (`require`, `fs`, `process`, `Buffer`), and no browser DOM APIs (`window`, `document`, `localStorage`, global `fetch`).
+2. Start the file with `// @tag value` header comments (within first 80 lines): `@name`, `@version`, `@author`, `@description`, `@permissions`, and `@connect` (only if using `net:fetch`).
+3. Keep permissions minimal. Never attempt to bypass the sandbox or access SoundCloud credentials (none are exposed).
+4. Prefer `sc.ui.registerSetting(...)` + `sc.ui.getSetting(...)` + `"setting_changed"` for user-configurable options.
+5. Available timers: `setTimeout`, `clearTimeout`, `setInterval` (min 100 ms), `clearInterval`.
+
+---
+
+## Full TypeScript Definitions (`sc-api.d.ts`)
+
+```ts
+// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions
+//
+// Declare metadata and permissions in leading `// @tag` comments (first 80 lines):
+//   // @name My Script
+//   // @version 1.0.0
+//   // @author Your Name
+//   // @description What this script does.
+//   // @permissions playback:read, playback:control, ui:actions
+//   // @connect api.example.com
+//
+// Valid permission keys:
+//   "playback:read"    - Read playback state and current track
+//   "playback:control" - Play, pause, seek, volume, shuffle, play tracks/playlists/URLs
+//   "queue:read"       - Read queue and play history
+//   "queue:write"      - Modify and reorder the queue, optimize for DJ
+//   "audio:write"      - Control EQ, crossfade, auto-level, sleep timer, output device
+//   "library:read"     - Read likes, playlists, feed, and listening stats
+//   "dj:speak"         - Toggle True DJ, pick archetype, speak via DJ voice
+//   "theme:write"      - Switch theme or set custom palette colors
+//   "ui:actions"       - Register sidebar/context actions, settings, toasts, status badge
+//   "storage"          - Persistent per-script JSON key/value store
+//   "net:fetch"        - HTTPS requests to explicitly approved @connect domains only
+
+type ScriptPermissionKey =
+  | "playback:read"
+  | "playback:control"
+  | "queue:read"
+  | "queue:write"
+  | "audio:write"
+  | "library:read"
+  | "dj:speak"
+  | "theme:write"
+  | "ui:actions"
+  | "storage"
+  | "net:fetch";
+
+interface ScriptTrackInfo {
+  id: number;
+  title: string;
+  artist: string;
+  duration_ms: number;
+  permalink_url: string;
+  artwork_url: string | null;
+  genre: string | null;
+  bpm: number | null;
+  playback_count: number | null;
+  likes_count: number | null;
+  is_drm_only: boolean;
+}
+
+interface ScriptPlaylistInfo {
+  id: number;
+  title: string;
+  creator: string;
+  track_count: number;
+  permalink_url: string;
+}
+
+interface ScriptStatsInfo {
+  total_plays: number;
+  total_played_ms: number;
+  unique_tracks: number;
+}
+
+interface ScriptEqInfo {
+  enabled: boolean;
+  bands_db: [number, number, number, number, number];
+  active_preset: string | null;
+}
+
+interface ScriptCrossfadeInfo {
+  enabled: boolean;
+  duration_secs: number;
+}
+
+interface ScriptStateSnapshot {
+  playing: boolean;
+  position_secs: number;
+  duration_secs: number;
+  volume: number;
+  muted: boolean;
+  shuffle_enabled: boolean;
+  theme: string;
+  current_track: ScriptTrackInfo | null;
+  queue: ScriptTrackInfo[];
+  current_index: number | null;
+  history: ScriptTrackInfo[];
+  likes: ScriptTrackInfo[];
+  playlists: ScriptPlaylistInfo[];
+  feed: ScriptTrackInfo[];
+  stats: ScriptStatsInfo;
+  eq: ScriptEqInfo;
+  crossfade: ScriptCrossfadeInfo;
+  auto_level_enabled: boolean;
+  output_devices: string[];
+  active_output_device: string | null;
+  dj_enabled: boolean;
+  dj_voice_enabled: boolean;
+  dj_archetype: string;
+  sleep_timer_minutes_left: number | null;
+}
+
+type ScriptSettingKind =
+  | { type: "toggle" }
+  | { type: "slider"; min: number; max: number; step: number }
+  | { type: "select"; options: string[] }
+  | { type: "text" }
+  | { type: "button" };
+
+type ScriptSettingValue =
+  | { type: "bool"; value: boolean }
+  | { type: "number"; value: number }
+  | { type: "string"; value: string }
+  | { type: "trigger" };
+
+type ActionLocation = "sidebar" | "track_context_menu";
+
+interface ScriptEventMap {
+  track_changed: { track: ScriptTrackInfo | null };
+  playback_state_changed: { playing: boolean };
+  track_progress: { position_secs: number; duration_secs: number };
+  queue_changed: { len: number; current_index: number | null };
+  volume_changed: { volume: number; muted: boolean };
+  audio_settings_changed: {
+    eq: ScriptEqInfo;
+    crossfade: ScriptCrossfadeInfo;
+    auto_level_enabled: boolean;
+  };
+  theme_changed: { theme: string };
+  action_triggered: {
+    script_id: string;
+    action_id: string;
+    track_id: number | null;
+  };
+  setting_changed: {
+    script_id: string;
+    key: string;
+    value: ScriptSettingValue;
+  };
+}
+
+interface CustomPaletteInput {
+  bg_base?: string | null;
+  bg_island?: string | null;
+  bg_surface?: string | null;
+  bg_elevated?: string | null;
+  text_primary?: string | null;
+  text_muted?: string | null;
+  accent?: string | null;
+}
+
+interface ScriptNetRequestOptions {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+interface ScriptNetResponse {
+  status: number;
+  ok: boolean;
+  headers: Record<string, string>;
+  body: string;
+}
+
+declare const sc: {
+  log(...args: unknown[]): void;
+
+  on<K extends keyof ScriptEventMap>(
+    event: K,
+    handler: (data: ScriptEventMap[K]) => void,
+  ): void;
+
+  playback: {
+    /** Requires "playback:read" */
+    getState(): ScriptStateSnapshot;
+    getCurrentTrack(): ScriptTrackInfo | null;
+    isPlaying(): boolean;
+    getPosition(): number;
+    getDuration(): number;
+    getVolume(): number;
+    isMuted(): boolean;
+    isShuffleEnabled(): boolean;
+    /** Requires "playback:control" */
+    play(): void;
+    pause(): void;
+    togglePlayPause(): void;
+    next(): void;
+    prev(): void;
+    seek(positionSecs: number): void;
+    setVolume(volume: number): void;
+    setMuted(muted: boolean): void;
+    setShuffle(enabled: boolean): void;
+    reshuffle(): void;
+    playTrack(trackId: number): void;
+    playPlaylist(playlistId: number, shuffle?: boolean): void;
+    playLikes(shuffle?: boolean): void;
+    playFeed(shuffle?: boolean): void;
+    searchAndPlay(query: string): void;
+    playUrl(url: string): void;
+  };
+
+  queue: {
+    /** Requires "queue:read" */
+    get(): ScriptTrackInfo[];
+    getCurrentIndex(): number | null;
+    getHistory(): ScriptTrackInfo[];
+    /** Requires "queue:write" */
+    playNext(trackId: number): void;
+    move(from: number, to: number): void;
+    remove(index: number): void;
+    clear(): void;
+    setOrder(trackIds: number[]): void;
+    optimizeForDj(): void;
+  };
+
+  audio: {
+    /** Requires "playback:read" */
+    getEq(): ScriptEqInfo;
+    getCrossfade(): ScriptCrossfadeInfo;
+    isAutoLevelEnabled(): boolean;
+    getOutputDevices(): string[];
+    getActiveOutputDevice(): string | null;
+    getSleepTimerMinutesLeft(): number | null;
+    /** Requires "audio:write" */
+    setEqEnabled(enabled: boolean): void;
+    setEqBands(bandsDb: [number, number, number, number, number]): void;
+    setEqPreset(name: string): void;
+    setCrossfade(enabled: boolean, durationSecs?: number): void;
+    setAutoLevel(enabled: boolean): void;
+    setSleepTimer(minutes: number | null): void;
+    selectOutputDevice(name: string | null): void;
+  };
+
+  library: {
+    /** Requires "library:read" */
+    getLikes(): ScriptTrackInfo[];
+    getPlaylists(): ScriptPlaylistInfo[];
+    getFeed(): ScriptTrackInfo[];
+    getStats(): ScriptStatsInfo;
+  };
+
+  dj: {
+    /** Requires "playback:read" */
+    isEnabled(): boolean;
+    isVoiceEnabled(): boolean;
+    getArchetype(): string;
+    /** Requires "dj:speak" */
+    setEnabled(enabled: boolean): void;
+    setArchetype(archetype: string): void;
+    speak(text: string, voice?: string): void;
+  };
+
+  theme: {
+    /** Requires "playback:read" */
+    get(): string;
+    /** Requires "theme:write" */
+    set(theme: string): void;
+    setCustomPalette(palette: CustomPaletteInput): void;
+    resetPalette(): void;
+  };
+
+  ui: {
+    /** Requires "ui:actions" */
+    registerAction(id: string, label: string, location?: ActionLocation): void;
+    registerSetting(
+      key: string,
+      label: string,
+      kind: ScriptSettingKind,
+      defaultValue?: boolean | number | string | null,
+    ): void;
+    getSetting(key: string): boolean | number | string | null;
+    toast(message: string): void;
+    setStatusBadge(text: string | null): void;
+  };
+
+  storage: {
+    /** Requires "storage" */
+    get(key: string): unknown;
+    set(key: string, value: unknown): void;
+    remove(key: string): void;
+    keys(): string[];
+  };
+
+  net: {
+    /** Requires "net:fetch" and domain listed in `// @connect` */
+    fetch(url: string, options?: ScriptNetRequestOptions): ScriptNetResponse;
+  };
+};
+
+declare function setTimeout(callback: () => void, delayMs: number): number;
+declare function clearTimeout(timerId: number): void;
+declare function setInterval(callback: () => void, intervalMs: number): number;
+declare function clearInterval(timerId: number): void;
+```
+
+---
+
+# Permissions & Security
+
+Scripts and external tools get broad control over **player features**, while a hard security boundary protects your **SoundCloud account** and your **operating system**.
+
+## Hard Guarantees
+
+- **Zero Credential Access:** The `sc-scripts` crate has **no** dependency on `sc-auth` or the OS keyring. Scripts and Companion API clients can never read `oauth_token`, `oauth_refresh_token`, `datadome`, `sc_session`, `track_authorization`, signed CDN stream URLs, or `script_api_token`.
+- **Zero OS Access:** Scripts run in pure-Rust `boa_engine` with `IdleModuleLoader` enabled — no filesystem access, no shell/process spawning, no Node.js modules, no DOM, and no dynamic `import()`.
+- **Real-Time Audio & UI Isolation:** Scripts execute strictly on a dedicated background thread (`sc-scripts-vm`). Audio callbacks and the Iced UI thread never run JavaScript.
+- **Zero Overhead When Off:** Disabling **Script Engine** immediately terminates `sc-scripts-vm` and clears pending commands. Disabling **Localhost Companion API** closes the TCP listener immediately.
+
+## Permission Keys
+
+Declare the minimal required set in your script header (`// @permissions ...`):
+
+| Permission Key | Grants Access To |
+| --- | --- |
+| `playback:read` | Read playback state, current track, audio/EQ/crossfade state, DJ state, and theme name. *(Without `queue:read` or `library:read`, `getState()` omits queue/history/library/stats.)* |
+| `playback:control` | Play, pause, toggle, next, prev, seek, volume, mute, shuffle, reshuffle, play track/playlist/likes/feed/search/URL. |
+| `queue:read` | Read queue tracks, `current_index`, and play history. |
+| `queue:write` | Play next, move, remove, clear, reorder (`setOrder`), and `optimizeForDj`. |
+| `audio:write` | Toggle/set 5-band EQ & presets, crossfade, auto-level, sleep timer, and output device selection. |
+| `library:read` | Read likes, playlists, feed, and listening stats. |
+| `dj:speak` | Toggle True DJ, pick DJ archetype, and trigger local AI DJ voice speech (`sc.dj.speak`). |
+| `theme:write` | Switch built-in themes, apply custom hex `PaletteOverride`, and reset palette. |
+| `ui:actions` | Register sidebar/context-menu actions, register declarative settings, show toasts, and set status badge. |
+| `storage` | Persistent per-script JSON key/value store (`sc.storage.*`). |
+| `net:fetch` | Synchronous `https://` requests restricted strictly to domains listed in `// @connect`. |
+
+## SHA-256 Permission Re-Approval
+
+Every script receives a deterministic SHA-256 `permissions_fingerprint` computed from its sorted `@permissions` and sorted `@connect` domains. When you enable a script, the player stores `script_id -> fingerprint`. If the script file is later modified to request any new permission or domain, it is automatically paused with **Permissions changed — review and re-enable**.
+
+## Sandbox Limits (`boa_engine`)
+
+| Limit | Value |
+| --- | --- |
+| Script file size | `512 KB` max |
+| Loop iteration limit | `200,000` per turn |
+| Recursion limit | `128` calls |
+| Stack size limit | `10,000` slots |
+| Microtask / Promise jobs per turn | `1,000` (`2,000` queued max) |
+| Command rate limit | `60` commands / second per script |
+| Active timers (`setTimeout` / `setInterval`) | `16` per script (`100 ms` minimum interval) |
+| Event listeners per event | `64` per script |
+| Select dropdown options | `128` max |
+| `queue.setOrder` array length | `10,000` max |
+| Log ring buffer | `50` lines per script |
+
+## Per-Script Storage Limits
+
+- Stored under `<scripts_dir>/.storage/<safe_id>.json` using atomic temp-write + rename.
+- Script IDs are restricted to ASCII `[a-zA-Z0-9_-]` (max 64 chars); Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) are rejected.
+- Max **500 keys** and **1 MB** serialized JSON per script.
+- User setting keys (`__setting:*`) are isolated from `sc.storage.*`.
+
+## `sc.net.fetch` SSRF & DNS-Rebinding Protection
+
+- Requires both `net:fetch` permission and an explicit hostname in `// @connect`.
+- **Allowed `@connect` values:** lowercase ASCII domains with at least one dot (subdomains match `.domain`). Rejects `*`, wildcards (`*.example.com`), schemes, paths, ports, IP literals, `localhost`, `.local`, and `.internal`.
+- **HTTPS port 443 only** (no credentials, no redirects `Policy::none()`, no cookies).
+- Resolves DNS before connecting and rejects loopback, private, link-local, CGNAT (`100.64.0.0/10`), benchmarking, multicast, broadcast, unspecified, reserved IPv4, and IPv4-embedding IPv6 ranges (`6to4`, `Teredo`, `NAT64`, `::ffff:0:0:0/96`, `fec0::/10`, `2001:db8::/32`).
+- Pins the validated `SocketAddr` into the request client to defeat DNS-rebinding TOCTOU.
+- Limits: **10 s** timeout (aborted immediately on shutdown), **20 requests / 60 s** per script, **256 KB** request body, **1 MB** response body, max **32** request headers.
+
+## Companion API Security (`127.0.0.1`)
+
+- Disabled by default; binds strictly to `127.0.0.1:<port>` (never `0.0.0.0` or `[::]`).
+- Every HTTP endpoint (including `/api/v1/health`) requires constant-time `Authorization: Bearer <token>` matching the 256-bit hex token.
+- `?token=<token>` is accepted **only** on `GET /api/v1/ws` upgrades (for browser/OBS clients that cannot send custom headers).
+- Strict `Host` validation (`127.0.0.1:<port>` or `localhost:<port>`) blocks DNS-rebinding attacks.
+- Strict `Origin` validation allows only absent, `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` (no wildcard `*` CORS).
+- Limits: **32** concurrent connections, **5 s** read/write timeouts, **256 KB** HTTP body, **64 KB** WS frame/message size, **60 commands / sec** rate limit, `Transfer-Encoding` and duplicate security headers rejected.
+- `script_api_token` is masked in the UI and automatically redacted by the diagnostic logger.
+
+---
+
+# Localhost Companion API
+
+Control SoundCloud True Shuffle Desktop and receive real-time events from **OBS Studio**, **Stream Deck**, **Twitch bots**, **Python**, **PowerShell**, or any local tool.
+
+- **Default bind address:** `http://127.0.0.1:38471`
+- **WebSocket endpoint:** `ws://127.0.0.1:38471/api/v1/ws`
+- **Default state:** Disabled (enable in **Settings → Scripts & API → Localhost Companion API**)
+
+## Authentication & Security Headers
+
+Every HTTP endpoint — including `/api/v1/health` — requires the 256-bit Bearer token shown (masked) in Settings:
+
+```http
+Authorization: Bearer YOUR_TOKEN
+```
+
+- **WebSocket only:** `/api/v1/ws` also accepts `?token=YOUR_TOKEN` for browser/OBS clients that cannot set custom headers. Normal HTTP routes do **not** accept `?token=`.
+- **Host header:** Must match `127.0.0.1:<port>` or `localhost:<port>`.
+- **Origin header:** If present, only `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` are allowed.
+- **Limits:** 32 concurrent connections, 5 s read/write timeout, 256 KB HTTP body, 64 KB WS frame/message size, **60 commands / sec** rate limit.
+
+## HTTP Endpoints
+
+| Method | Path | Response |
+| --- | --- | --- |
+| `GET` | `/api/v1/health` | `{ "ok": true, "version": "1" }` |
+| `GET` | `/api/v1/state` | Full zero-secret `ScriptStateSnapshot` JSON |
+| `GET` | `/api/v1/queue` | `{ "queue": [...], "current_index": ..., "history": [...], "shuffle_enabled": ... }` |
+| `GET` | `/api/v1/library` | `{ "likes": [...], "playlists": [...], "feed": [...] }` |
+| `GET` | `/api/v1/stats` | `{ "total_plays": ..., "total_played_ms": ..., "unique_tracks": ... }` |
+| `GET` | `/api/v1/spec` | `{ "dts": "...", "companion_api_doc": "..." }` |
+| `POST` | `/api/v1/command` | Body: `ScriptCommand` JSON (`{ "cmd": "..." }`). Returns `{ "ok": true }`. |
+| `GET` | `/api/v1/ws` | WebSocket upgrade (real-time events + commands). |
+
+## WebSocket Protocol
+
+1. **On connect**, the server immediately sends:
+   ```json
+   { "type": "hello", "state": { "...": "ScriptStateSnapshot" } }
+   ```
+2. **On every player event**, the server broadcasts:
+   ```json
+   {
+     "type": "event",
+     "payload": {
+       "event": "track_changed",
+       "data": { "track": { "id": 123, "title": "...", "artist": "..." } }
+     }
+   }
+   ```
+3. **To execute a command**, send any `ScriptCommand` JSON text frame. The server replies with:
+   ```json
+   { "type": "ack", "ok": true }
+   ```
+   or on invalid JSON / rate limit:
+   ```json
+   { "type": "error", "message": "..." }
+   ```
+
+---
+
+## Complete `ScriptCommand` JSON Reference (All 37 Commands)
+
+### Transport & Playback
+| Command | JSON Payload |
+| --- | --- |
+| Play | `{ "cmd": "play" }` |
+| Pause | `{ "cmd": "pause" }` |
+| Toggle Play/Pause | `{ "cmd": "toggle_play_pause" }` |
+| Next | `{ "cmd": "next" }` |
+| Previous | `{ "cmd": "prev" }` |
+| Seek | `{ "cmd": "seek", "position_secs": 42.5 }` |
+| Set Volume | `{ "cmd": "set_volume", "volume": 0.65 }` |
+| Set Muted | `{ "cmd": "set_muted", "muted": true }` |
+| Set Shuffle | `{ "cmd": "set_shuffle", "enabled": true }` |
+| Reshuffle | `{ "cmd": "reshuffle" }` |
+| Play Track | `{ "cmd": "play_track", "track_id": 123456 }` |
+| Play Playlist | `{ "cmd": "play_playlist", "playlist_id": 789, "shuffle": true }` |
+| Play Likes | `{ "cmd": "play_likes", "shuffle": true }` |
+| Play Feed | `{ "cmd": "play_feed", "shuffle": false }` |
+| Search & Play | `{ "cmd": "search_and_play", "query": "synthwave" }` |
+| Play URL | `{ "cmd": "play_url", "url": "https://soundcloud.com/..." }` |
+
+### Queue
+| Command | JSON Payload |
+| --- | --- |
+| Play Next | `{ "cmd": "queue_play_next", "track_id": 123456 }` |
+| Move Slot | `{ "cmd": "queue_move", "from": 5, "to": 1 }` |
+| Remove Slot | `{ "cmd": "queue_remove", "index": 3 }` |
+| Clear Queue | `{ "cmd": "queue_clear" }` |
+| Set Order | `{ "cmd": "queue_set_order", "track_ids": [1, 2, 3] }` |
+| Optimize for DJ | `{ "cmd": "queue_optimize_for_dj" }` |
+
+### Audio Studio
+| Command | JSON Payload |
+| --- | --- |
+| Set EQ Enabled | `{ "cmd": "set_eq_enabled", "enabled": true }` |
+| Set EQ Bands | `{ "cmd": "set_eq_bands", "bands_db": [3.0, 1.5, 0.0, 0.5, 1.0] }` |
+| Set EQ Preset | `{ "cmd": "set_eq_preset", "name": "Late Night" }` |
+| Set Crossfade | `{ "cmd": "set_crossfade", "enabled": true, "duration_secs": 4.0 }` |
+| Set Auto-Level | `{ "cmd": "set_auto_level", "enabled": true }` |
+| Set Sleep Timer | `{ "cmd": "set_sleep_timer", "minutes": 30 }` *(or `null`)* |
+| Select Output Device | `{ "cmd": "select_output_device", "name": "Headphones" }` *(or `null`)* |
+
+### True DJ & Voice
+| Command | JSON Payload |
+| --- | --- |
+| Set DJ Enabled | `{ "cmd": "set_dj_enabled", "enabled": true }` |
+| Set DJ Archetype | `{ "cmd": "set_dj_archetype", "archetype": "Deep Flow" }` |
+| Speak | `{ "cmd": "dj_speak", "text": "Coming up next!", "voice": "af_heart" }` *(`voice` optional)* |
+
+### Theme & UI
+| Command | JSON Payload |
+| --- | --- |
+| Set Theme | `{ "cmd": "set_theme", "theme": "Catppuccin Mocha" }` |
+| Set Custom Palette | `{ "cmd": "set_custom_palette", "bg_base": "#090909", "accent": "#ff5500" }` |
+| Reset Palette | `{ "cmd": "reset_palette" }` |
+| Show Toast | `{ "cmd": "show_toast", "message": "Hello from OBS!" }` |
+| Set Status Badge | `{ "cmd": "set_status_badge", "text": "LIVE" }` *(or `null`)* |
+
+---
+
+# Script Examples
+
+Copy any of these into your `scripts/` folder, click **Reload**, review permissions, and turn the script **ON**.
+
+## 1. Night Mode EQ (`night-mode-eq.js`)
+
+Included with the **Examples** button. Automatically activates the **Late Night** EQ preset after your chosen hour.
+
+```js
+// @name Night Mode EQ
+// @version 1.0.0
+// @author True Shuffle
+// @description Automatically switches to the Late Night EQ preset after your chosen hour.
+// @permissions audio:write, playback:read, ui:actions
+
+sc.ui.registerSetting("enabled", "Enable Night Mode EQ", { type: "toggle" }, true);
+sc.ui.registerSetting(
+  "start_hour",
+  "Start Hour (24h)",
+  { type: "slider", min: 18, max: 23, step: 1 },
+  22,
+);
+
+let nightModeApplied = false;
+
+function checkNightMode() {
+  const enabled = sc.ui.getSetting("enabled") !== false;
+  if (!enabled) {
+    nightModeApplied = false;
+    sc.ui.setStatusBadge(null);
+    return;
+  }
+
+  const rawHour = Number(sc.ui.getSetting("start_hour"));
+  const startHour = Number.isFinite(rawHour) ? rawHour : 22;
+  const hour = new Date().getHours();
+  const isNight = hour >= startHour || hour < 6;
+
+  if (isNight && !nightModeApplied) {
+    sc.audio.setEqEnabled(true);
+    sc.audio.setEqPreset("Late Night");
+    sc.ui.setStatusBadge("Night EQ");
+    sc.ui.toast("Night Mode EQ enabled (Late Night preset)");
+    nightModeApplied = true;
+  } else if (!isNight && nightModeApplied) {
+    sc.audio.setEqPreset("Flat");
+    sc.ui.setStatusBadge(null);
+    nightModeApplied = false;
+  }
+}
+
+sc.on("setting_changed", (data) => {
+  if (data.key === "enabled" || data.key === "start_hour") {
+    nightModeApplied = false;
+    checkNightMode();
+  }
+});
+
+checkNightMode();
+setInterval(checkNightMode, 60000);
+```
+
+## 2. Auto-Skip Short Tracks (`auto-skip-short-tracks.js`)
+
+Included with the **Examples** button. Skips intros/skits shorter than your chosen minimum duration.
+
+```js
+// @name Auto-Skip Short Tracks
+// @version 1.0.0
+// @author True Shuffle
+// @description Skips tracks shorter than a configurable duration in seconds.
+// @permissions playback:control, playback:read, ui:actions
+
+sc.ui.registerSetting("enabled", "Enable Auto-Skip", { type: "toggle" }, true);
+sc.ui.registerSetting(
+  "min_seconds",
+  "Minimum Track Length (s)",
+  { type: "slider", min: 5, max: 90, step: 5 },
+  30,
+);
+
+let lastSkippedId = null;
+
+sc.on("track_changed", (data) => {
+  if (sc.ui.getSetting("enabled") === false) return;
+  const track = data && data.track;
+  if (!track || track.id === lastSkippedId) return;
+
+  const rawMin = Number(sc.ui.getSetting("min_seconds"));
+  const minSeconds = Number.isFinite(rawMin) ? rawMin : 30;
+  if (track.duration_ms > 0 && track.duration_ms < minSeconds * 1000) {
+    lastSkippedId = track.id;
+    const secs = Math.round(track.duration_ms / 1000);
+    sc.ui.toast("Skipping short track (" + secs + "s): " + track.title);
+    sc.playback.next();
+  }
+});
+```
+
+## 3. Custom DJ Announcer (`custom-dj-announcer.js`)
+
+Included with the **Examples** button. Adds a sidebar button to announce the active track via the local AI DJ voice.
+
+```js
+// @name Custom DJ Announcer
+// @version 1.0.0
+// @author True Shuffle
+// @description Adds a sidebar button that asks the DJ voice to announce the current track.
+// @permissions dj:speak, playback:read, ui:actions
+
+sc.ui.registerAction("announce_track", "Announce Current Track", "sidebar");
+
+sc.on("action_triggered", (data) => {
+  if (!data || data.action_id !== "announce_track") return;
+  const track = sc.playback.getCurrentTrack();
+  if (!track) {
+    sc.ui.toast("Nothing is playing right now.");
+    return;
+  }
+  sc.dj.speak("You're listening to " + track.title + " by " + track.artist + ".");
+});
+```
+
+## 4. Artist Blocker (`artist-blocker.js`)
+
+Adds a right-click **Track Context Menu** item that saves an artist to persistent `sc.storage` and automatically skips their tracks whenever they play.
+
+```js
+// @name Artist Blocker
+// @version 1.0.0
+// @author Community
+// @description Right-click any track to block and auto-skip its artist.
+// @permissions playback:read, playback:control, library:read, ui:actions, storage
+
+const KEY = "blocked_artists";
+
+function loadBlocked() {
+  const saved = sc.storage.get(KEY);
+  return Array.isArray(saved) ? saved : [];
+}
+
+function saveBlocked(list) {
+  sc.storage.set(KEY, list);
+  sc.ui.setStatusBadge(list.length > 0 ? "Blocked: " + list.length : null);
+}
+
+sc.ui.registerAction("block_artist", "Block & Skip Artist", "track_context_menu");
+sc.ui.registerSetting("clear_blocked", "Clear Blocklist", { type: "button" }, null);
+
+sc.on("action_triggered", (data) => {
+  if (data.action_id !== "block_artist" || !data.track_id) return;
+  const cur = sc.playback.getCurrentTrack();
+  const track = cur && cur.id === data.track_id
+    ? cur
+    : sc.library.getLikes().find((t) => t.id === data.track_id);
+  if (!track) return;
+
+  const artist = track.artist.toLowerCase();
+  const blocked = loadBlocked();
+  if (!blocked.includes(artist)) {
+    blocked.push(artist);
+    saveBlocked(blocked);
+    sc.ui.toast("Blocked artist: " + track.artist);
+  }
+  if (cur && cur.artist.toLowerCase() === artist) {
+    sc.playback.next();
+  }
+});
+
+sc.on("setting_changed", (data) => {
+  if (data.key === "clear_blocked") {
+    saveBlocked([]);
+    sc.ui.toast("Artist blocklist cleared");
+  }
+});
+
+sc.on("track_changed", (data) => {
+  const track = data && data.track;
+  if (!track) return;
+  if (loadBlocked().includes(track.artist.toLowerCase())) {
+    sc.ui.toast("Auto-skipped blocked artist: " + track.artist);
+    sc.playback.next();
+  }
+});
+
+saveBlocked(loadBlocked());
+```
+
+## 5. Genre Accent Palette (`genre-palette.js`)
+
+Shifts the player's accent color dynamically based on the active track's genre without wiping your base theme.
+
+```js
+// @name Genre Accent Palette
+// @version 1.0.0
+// @author Community
+// @description Changes the accent color based on the active track's genre.
+// @permissions playback:read, theme:write, ui:actions
+
+const GENRE_ACCENTS = {
+  phonk: "#e11d48",
+  techno: "#38bdf8",
+  house: "#f59e0b",
+  dnb: "#22c55e",
+  ambient: "#a78bfa",
+  hiphop: "#ff5500",
+};
+
+sc.on("track_changed", (data) => {
+  const g = ((data && data.track && data.track.genre) || "").toLowerCase();
+  for (const [needle, accent] of Object.entries(GENRE_ACCENTS)) {
+    if (g.includes(needle)) {
+      sc.theme.setCustomPalette({ accent });
+      return;
+    }
+  }
+  sc.theme.resetPalette();
+});
+```
+
+---
+
+# OBS Overlay & External Bots
+
+Enable **Settings → Scripts & API → Localhost Companion API** and copy your token with **Copy Token**.
+
+## 1. Standalone OBS Now-Playing Overlay
+
+Save this as `now-playing.html`, replace `YOUR_TOKEN`, and add it in OBS Studio as a **Browser Source** (recommended: `460 × 104`, check *Local file*).
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: transparent;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      color: #f5f5f5;
+      overflow: hidden;
+    }
+    .card {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      width: 440px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: rgba(17, 17, 17, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      transition: opacity 0.25s ease;
+    }
+    .card.hidden { opacity: 0; }
+    img {
+      width: 58px;
+      height: 58px;
+      border-radius: 8px;
+      object-fit: cover;
+      background: #1c1c1c;
+      flex-shrink: 0;
+    }
+    .meta { min-width: 0; flex: 1; }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .artist {
+      font-size: 12px;
+      color: #9e9e9e;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .bar {
+      height: 3px;
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 2px;
+      margin-top: 8px;
+      overflow: hidden;
+    }
+    .fill {
+      height: 100%;
+      width: 0%;
+      background: #ff5500;
+      transition: width 0.25s linear;
+    }
+  </style>
+</head>
+<body>
+  <div id="card" class="card hidden">
+    <img id="art" alt="" />
+    <div class="meta">
+      <div id="title" class="title"></div>
+      <div id="artist" class="artist"></div>
+      <div class="bar"><div id="fill" class="fill"></div></div>
+    </div>
+  </div>
+  <script>
+    const TOKEN = "YOUR_TOKEN";
+    const WS_URL = `ws://127.0.0.1:38471/api/v1/ws?token=${encodeURIComponent(TOKEN)}`;
+    const card = document.getElementById("card");
+    const art = document.getElementById("art");
+    const title = document.getElementById("title");
+    const artist = document.getElementById("artist");
+    const fill = document.getElementById("fill");
+
+    function renderTrack(track) {
+      if (!track) {
+        card.classList.add("hidden");
+        return;
+      }
+      title.textContent = track.title || "";
+      artist.textContent = track.artist || "";
+      if (track.artwork_url) art.src = track.artwork_url;
+      card.classList.remove("hidden");
+    }
+
+    function renderProgress(pos, dur) {
+      const pct = dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
+      fill.style.width = `${pct.toFixed(1)}%`;
+    }
+
+    function connect() {
+      const ws = new WebSocket(WS_URL);
+      ws.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "hello") {
+          renderTrack(msg.state.current_track);
+          renderProgress(msg.state.position_secs, msg.state.duration_secs);
+        } else if (msg.type === "event") {
+          const { event, data } = msg.payload;
+          if (event === "track_changed") renderTrack(data.track);
+          if (event === "track_progress") renderProgress(data.position_secs, data.duration_secs);
+        }
+      };
+      ws.onclose = () => setTimeout(connect, 2000);
+      ws.onerror = () => ws.close();
+    }
+    connect();
+  </script>
+</body>
+</html>
+```
+
+## 2. Python Remote / Event Listener
+
+Zero external deps for polling/control (or add `websockets` for live push events):
+
+```python
+import json, urllib.request
+
+BASE = "http://127.0.0.1:38471"
+TOKEN = "YOUR_TOKEN"
+HEADERS = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+
+def get_state():
+    req = urllib.request.Request(f"{BASE}/api/v1/state", headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def send_cmd(payload: dict):
+    req = urllib.request.Request(
+        f"{BASE}/api/v1/command",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=HEADERS,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+state = get_state()
+cur = state.get("current_track")
+print("Now playing:", f"{cur['artist']} — {cur['title']}" if cur else "Nothing")
+send_cmd({"cmd": "show_toast", "message": "Connected from Python"})
+```
+
+## 3. curl & PowerShell (Stream Deck / Hotkeys)
+
+### curl
+```bash
+# Get current track
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" http://127.0.0.1:38471/api/v1/state
+
+# Skip to next track
+curl -sS -X POST \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cmd":"next"}' \
+  http://127.0.0.1:38471/api/v1/command
+```
+
+### Windows PowerShell
+```powershell
+$headers = @{ Authorization = "Bearer YOUR_TOKEN" }
+Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:38471/api/v1/command" `
+  -Headers $headers `
+  -ContentType "application/json" `
+  -Body '{"cmd":"toggle_play_pause"}'
+```

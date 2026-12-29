@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows x64" />
   <img src="https://img.shields.io/badge/macOS-arm64%20%7C%20x64-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS arm64 and x64" />
   <img src="https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x86_64" />
+  <a href="https://mrketa.github.io/soundcloud-true-shuffle-desktop/"><img src="https://img.shields.io/badge/Docs-Script_%26_Companion_API-FF5500?style=flat-square" alt="API Documentation" /></a>
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License: MIT" />
 </p>
 
@@ -31,7 +32,7 @@
 - **True DJ + Opt-In Local AI DJ Voice** — Harmonic/energy transition optimizer (Camelot key, BPM, genre, artist spacing) with `/related` expansion and 1-click Dock/Queue **Vibe Switch** (Warmup, Peak Energy, Deep Flow, Discovery). Optionally enable local CPU-synthesized DJ voice announcements via `sc-dj-voice.exe` using **Kokoro 82M Studio HD** (~88 MB) or **KittenTTS Nano Fast Lite** (~26 MB) with **7 US/UK hosts** (Xavier, Maya, Bella, Cole, Puck, Emma, George), smooth music ducking, and **0 MB RAM when turned off**.
 - **On-Demand Low-RAM DRM Deck** — Plays SoundCloud Go+ Widevine tracks legally through a stripped, hidden WebView sidecar only when needed (full WebView2 support on Windows; best-effort via WKWebView on macOS / WebKitGTK on Linux, depending on system CDM availability), with overlapping crossfade back to the native engine.
 - **Native Desktop Integration (Windows / macOS / Linux)** — Single-instance launch with wake signaling (Named Mutex/Event on Windows, Unix socket on macOS/Linux), system media controls (SMTC / Now Playing / MPRIS2), tray icon (`ksni` StatusNotifierItem on Linux, AppKit on macOS, Win32 on Windows), global hotkeys (best-effort on X11; pure Wayland restricts global grabs), Always-on-Top Mini-Player, Launch-at-Login toggle, optional Discord Rich Presence (off by default), and Portable Mode (`portable.mode` / `portable.txt`).
-- **Sandboxed Script API & Localhost Companion API** — Pure-Rust `boa_engine` JS sandbox (0 MB RAM when off) with 11 granular permissions, SHA-256 re-approval, isolated KV storage, SSRF-hardened `sc.net.fetch`, opt-in `127.0.0.1` HTTP + WebSocket API for OBS/Stream Deck/bots, 3 starter scripts, and a 1-click **Copy AI Spec** button so anyone can vibecode scripts safely.
+- **Sandboxed Script API & Localhost Companion API** — Pure-Rust `boa_engine` JS sandbox (0 MB RAM when off) with 11 granular permissions, SHA-256 re-approval, isolated KV storage, SSRF-hardened `sc.net.fetch`, opt-in `127.0.0.1` HTTP + WebSocket API for OBS/Stream Deck/bots, 3 starter scripts, and a 1-click **Copy AI Spec** button so anyone can vibecode scripts safely. Full docs: **[Script & Companion API Documentation](https://mrketa.github.io/soundcloud-true-shuffle-desktop/)** (`llms-full.txt` available for AI assistants).
 - **1-Click SHA-256 Auto-Updater & Redacted Diagnostics** — In-app release downloader with streaming `SHA256SUMS.txt` verification and silent/portable/AppImage handoff, plus rolling `5 × 2 MB` redacted logs, forced-backtrace crash reports, sidecar `stderr` capture, and 1-click Markdown bug reports.
 
 ---

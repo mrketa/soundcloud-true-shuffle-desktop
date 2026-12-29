@@ -13,3 +13,6 @@ data/
 dj-voice/
 *.onnx
 *.npz
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
