@@ -1,9 +1,9 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,10 +79,80 @@ pub(crate) fn configure_child_deathsig(cmd: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn configure_child_deathsig(_cmd: &mut Command) {}
 
-/// Best-effort cleanup of stale `sc-desktop-drm-wv2-*` profile directories left behind by crashes.
+fn parse_temp_dir_owner_pid(name: &str) -> Option<u32> {
+    if let Some(rest) = name.strip_prefix("sc-desktop-drm-wv2-") {
+        return rest
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0);
+    }
+    if let Some(rest) = name.strip_prefix("sc-desktop-wv2-") {
+        let mut parts = rest.split('-');
+        let _stamp = parts.next()?;
+        return parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_process_dead(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let mut code = 0u32;
+                let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+                let _ = CloseHandle(handle);
+                ok && code != STILL_ACTIVE.0 as u32
+            }
+            Err(err) => err.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_process_dead(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    if unsafe { kill(pid as i32, 0) } == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let esrch = libc::ESRCH;
+    #[cfg(not(target_os = "linux"))]
+    let esrch = 3;
+    std::io::Error::last_os_error().raw_os_error() == Some(esrch)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_process_dead(_pid: u32) -> bool {
+    false
+}
+
+/// Best-effort cleanup of stale `sc-desktop-drm-wv2-*` and `sc-desktop-wv2-*` profile directories
+/// left behind by crashed processes whose owner PID is confirmed dead.
 pub fn sweep_stale_drm_temp_dirs() {
-    let my_pid = std::process::id().to_string();
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    sweep_stale_drm_temp_dirs_in(&std::env::temp_dir(), STALE_DRM_DIR_MAX_AGE);
+}
+
+fn sweep_stale_drm_temp_dirs_in(base_dir: &Path, max_age: Duration) {
+    let my_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -90,10 +160,9 @@ pub fn sweep_stale_drm_temp_dirs() {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(rest) = name_str.strip_prefix("sc-desktop-drm-wv2-") else {
+        let Some(owner_pid) = parse_temp_dir_owner_pid(name_str) else {
             continue;
         };
-        let owner_pid = rest.split('-').next().unwrap_or("");
         if owner_pid == my_pid {
             continue;
         }
@@ -105,8 +174,8 @@ pub fn sweep_stale_drm_temp_dirs() {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-            .is_some_and(|age| age >= STALE_DRM_DIR_MAX_AGE);
-        if is_old {
+            .is_some_and(|age| age >= max_age);
+        if is_old && is_process_dead(owner_pid) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
@@ -318,6 +387,114 @@ pub enum DrmEvent {
     },
 }
 
+#[derive(Default)]
+struct DrmStdinQueue {
+    control: VecDeque<String>,
+    latest_volume: Option<String>,
+    latest_mute: Option<String>,
+    latest_seek: Option<String>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct DrmStdinMailbox {
+    inner: Arc<(Mutex<DrmStdinQueue>, Condvar)>,
+}
+
+#[derive(Debug)]
+enum StdinSendError {
+    Full,
+    Disconnected,
+}
+
+impl DrmStdinMailbox {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(DrmStdinQueue::default()), Condvar::new())),
+        }
+    }
+
+    fn send(&self, cmd: &DrmCmd<'_>, json: String) -> Result<(), StdinSendError> {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(StdinSendError::Disconnected);
+        }
+        match cmd {
+            DrmCmd::Volume { .. } => {
+                guard.latest_volume = Some(json);
+            }
+            DrmCmd::Mute { .. } => {
+                guard.latest_mute = Some(json);
+            }
+            DrmCmd::Seek { .. } => {
+                guard.latest_seek = Some(json);
+            }
+            DrmCmd::Quit => {
+                guard.control.clear();
+                guard.latest_volume = None;
+                guard.latest_mute = None;
+                guard.latest_seek = None;
+                guard.control.push_back(json);
+            }
+            DrmCmd::Load { .. } | DrmCmd::Stop => {
+                if guard.control.len() >= DRM_STDIN_QUEUE_CAPACITY {
+                    return Err(StdinSendError::Full);
+                }
+                guard.latest_volume = None;
+                guard.latest_mute = None;
+                guard.latest_seek = None;
+                guard.control.push_back(json);
+            }
+            DrmCmd::Cue { .. } | DrmCmd::PlayFromCue { .. } => {
+                if guard.control.len() >= DRM_STDIN_QUEUE_CAPACITY {
+                    return Err(StdinSendError::Full);
+                }
+                guard.latest_seek = None;
+                guard.control.push_back(json);
+            }
+            _ => {
+                if guard.control.len() >= DRM_STDIN_QUEUE_CAPACITY {
+                    return Err(StdinSendError::Full);
+                }
+                guard.control.push_back(json);
+            }
+        }
+        cv.notify_one();
+        Ok(())
+    }
+
+    fn recv(&self) -> Option<String> {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(cmd) = guard.control.pop_front() {
+                return Some(cmd);
+            }
+            if let Some(vol) = guard.latest_volume.take() {
+                return Some(vol);
+            }
+            if let Some(mute) = guard.latest_mute.take() {
+                return Some(mute);
+            }
+            if let Some(seek) = guard.latest_seek.take() {
+                return Some(seek);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        cv.notify_all();
+    }
+}
+
 #[derive(Debug, Default)]
 struct SharedDrmState {
     ready: bool,
@@ -325,6 +502,8 @@ struct SharedDrmState {
     active_cue_gen: u64,
     active_fade_out_gen: u64,
     cued: Option<(u64, f64)>,
+    cued_duration_secs: Option<(u64, f64)>,
+    pending_cue_expected_duration_secs: Option<(u64, f64)>,
     ended_gen: Option<u64>,
     fade_out_done_gen: Option<u64>,
     error: Option<(u64, String)>,
@@ -345,7 +524,7 @@ pub fn serialize_drm_cmd(cmd: &DrmCmd<'_>) -> Result<String, String> {
 
 pub struct DrmDeck {
     child: Option<Child>,
-    stdin_tx: Option<SyncSender<String>>,
+    stdin_tx: Option<DrmStdinMailbox>,
     stdin_broken: Arc<AtomicBool>,
     stdin_handle: Option<JoinHandle<()>>,
     reader_handle: Option<JoinHandle<()>>,
@@ -492,12 +671,13 @@ impl DrmDeck {
 
         let stdin_broken = Arc::new(AtomicBool::new(false));
         let (stdin_tx, stdin_handle) = if let Some(mut stdin_pipe) = stdin {
-            let (tx, rx) = mpsc::sync_channel::<String>(DRM_STDIN_QUEUE_CAPACITY);
+            let mailbox = DrmStdinMailbox::new();
+            let mailbox_t = mailbox.clone();
             let broken_t = Arc::clone(&stdin_broken);
             match thread::Builder::new()
                 .name("sc-drm-stdin".to_string())
                 .spawn(move || {
-                    for line in rx {
+                    while let Some(line) = mailbox_t.recv() {
                         if writeln!(stdin_pipe, "{line}").is_err() || stdin_pipe.flush().is_err() {
                             broken_t.store(true, Ordering::Release);
                             break;
@@ -505,7 +685,7 @@ impl DrmDeck {
                     }
                     drop(stdin_pipe);
                 }) {
-                Ok(h) => (Some(tx), Some(h)),
+                Ok(h) => (Some(mailbox), Some(h)),
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -552,7 +732,19 @@ impl DrmDeck {
                                     duration_secs,
                                 } => {
                                     if playback_gen > 0 && playback_gen == guard.active_cue_gen {
-                                        guard.cued = Some((playback_gen, duration_secs.max(0.0)));
+                                        let resolved_dur =
+                                            if duration_secs.is_finite() && duration_secs > 0.0 {
+                                                duration_secs
+                                            } else {
+                                                guard
+                                                    .pending_cue_expected_duration_secs
+                                                    .filter(|(g, _)| *g == playback_gen)
+                                                    .map(|(_, d)| d)
+                                                    .unwrap_or(0.0)
+                                            };
+                                        guard.cued = Some((playback_gen, resolved_dur));
+                                        guard.cued_duration_secs =
+                                            Some((playback_gen, resolved_dur));
                                     }
                                 }
                                 DrmEvent::State {
@@ -610,7 +802,9 @@ impl DrmDeck {
                 }) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    drop(stdin_tx);
+                    if let Some(tx) = stdin_tx {
+                        tx.close();
+                    }
                     if let Some(h) = stdin_handle {
                         let _ = h.join();
                     }
@@ -664,6 +858,8 @@ impl DrmDeck {
             guard.active_cue_gen = 0;
             guard.active_fade_out_gen = 0;
             guard.cued = None;
+            guard.cued_duration_secs = None;
+            guard.pending_cue_expected_duration_secs = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
             guard.error = None;
@@ -690,6 +886,10 @@ impl DrmDeck {
         if let Ok(mut guard) = self.state.lock() {
             guard.active_cue_gen = playback_gen;
             guard.cued = None;
+            guard.cued_duration_secs = None;
+            guard.pending_cue_expected_duration_secs = expected_duration_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| (playback_gen, (ms as f64) / 1000.0));
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
             guard.error = None;
@@ -718,16 +918,35 @@ impl DrmDeck {
     ) -> Result<(), String> {
         self.last_gen = playback_gen;
         if let Ok(mut guard) = self.state.lock() {
+            let duration_secs = guard
+                .cued_duration_secs
+                .filter(|(g, d)| *g == playback_gen && *d > 0.0)
+                .map(|(_, d)| d)
+                .or_else(|| {
+                    guard
+                        .pending_cue_expected_duration_secs
+                        .filter(|(g, d)| *g == playback_gen && *d > 0.0)
+                        .map(|(_, d)| d)
+                })
+                .unwrap_or_else(|| {
+                    if guard.telemetry.playback_gen == playback_gen {
+                        guard.telemetry.duration_secs
+                    } else {
+                        0.0
+                    }
+                });
             guard.telemetry = DrmTelemetry {
                 playback_gen,
                 playing: true,
                 position_secs: 0.0,
-                duration_secs: guard.telemetry.duration_secs,
+                duration_secs,
                 buffering: false,
             };
             guard.active_cue_gen = 0;
             guard.active_fade_out_gen = 0;
             guard.cued = None;
+            guard.cued_duration_secs = None;
+            guard.pending_cue_expected_duration_secs = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
             guard.error = None;
@@ -790,12 +1009,14 @@ impl DrmDeck {
             guard.active_cue_gen = 0;
             guard.active_fade_out_gen = 0;
             guard.cued = None;
+            guard.cued_duration_secs = None;
+            guard.pending_cue_expected_duration_secs = None;
             guard.ended_gen = None;
             guard.fade_out_done_gen = None;
             guard.error = None;
         }
-        if self.is_running() {
-            let _ = self.send_cmd(&DrmCmd::Stop);
+        if self.is_running() && self.send_cmd(&DrmCmd::Stop).is_err() {
+            self.shutdown();
         }
     }
 
@@ -806,26 +1027,41 @@ impl DrmDeck {
         self.tracks_played = 0;
         if let Some(tx) = self.stdin_tx.take() {
             if let Ok(json) = serialize_drm_cmd(&DrmCmd::Quit) {
-                let _ = tx.try_send(json);
+                let _ = tx.send(&DrmCmd::Quit, json);
             }
-            drop(tx);
+            tx.close();
         }
-        if let Some(h) = self.stdin_handle.take()
-            && h.is_finished()
-        {
-            let _ = h.join();
-        }
-        if let Some(child) = self.child.as_mut() {
-            let deadline = Instant::now() + Duration::from_millis(400);
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let mut exited = false;
             while Instant::now() < deadline {
                 match child.try_wait() {
                     Ok(Some(_)) => {
-                        self.child = None;
+                        exited = true;
                         break;
                     }
                     Ok(None) => thread::sleep(Duration::from_millis(15)),
                     Err(_) => break,
                 }
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(h) = self.stdin_handle.take() {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                let _ = thread::Builder::new()
+                    .name("sc-drm-stdin-reap".to_string())
+                    .spawn(move || {
+                        let _ = h.join();
+                    });
             }
         }
         self.reap_resources_async();
@@ -877,7 +1113,9 @@ impl DrmDeck {
             let err_gen = self.last_gen;
             self.last_gen = 0;
             if stdout_closed && (self.child.is_some() || self.stdin_tx.is_some()) {
-                drop(self.stdin_tx.take());
+                if let Some(tx) = self.stdin_tx.take() {
+                    tx.close();
+                }
                 self.reap_resources_async();
             }
             if out.error.is_none() {
@@ -949,13 +1187,13 @@ impl DrmDeck {
             }
             return Err("DRM helper stdin is not open".to_string());
         };
-        if let Err(err) = tx.try_send(json) {
+        if let Err(err) = tx.send(cmd, json) {
             let err_gen = self.last_gen;
             match err {
-                mpsc::TrySendError::Full(_) => {
+                StdinSendError::Full => {
                     return Err("DRM helper command queue full".to_string());
                 }
-                mpsc::TrySendError::Disconnected(_) => {
+                StdinSendError::Disconnected => {
                     self.shutdown();
                     if !is_teardown && err_gen > 0 {
                         self.last_gen = err_gen;
@@ -1243,7 +1481,7 @@ mod tests {
         assert!(matches!(child.try_wait(), Ok(Some(_))));
 
         let mut deck = DrmDeck::new();
-        let (tx, _rx) = mpsc::sync_channel(DRM_STDIN_QUEUE_CAPACITY);
+        let tx = DrmStdinMailbox::new();
         deck.child = Some(child);
         deck.stdin_tx = Some(tx);
         deck.last_gen = 7;
@@ -1336,5 +1574,183 @@ mod tests {
         let _ = deck.send_cmd(&DrmCmd::Stop);
         assert!(!deck.has_child());
         assert_eq!(deck.poll().error, None);
+    }
+
+    #[test]
+    fn command_mailbox_coalesces_volume_mute_seek_without_starving_control_cmds() {
+        let mailbox = DrmStdinMailbox::new();
+        for i in 0..50 {
+            mailbox
+                .send(
+                    &DrmCmd::Volume {
+                        volume: (i as f32) / 50.0,
+                    },
+                    format!(r#"{{"cmd":"volume","volume":{i}}}"#),
+                )
+                .unwrap();
+            mailbox
+                .send(
+                    &DrmCmd::Mute { muted: i % 2 == 0 },
+                    format!(r#"{{"cmd":"mute","muted":{}}}"#, i % 2 == 0),
+                )
+                .unwrap();
+            mailbox
+                .send(
+                    &DrmCmd::Seek { secs: i as f64 },
+                    format!(r#"{{"cmd":"seek","secs":{i}}}"#),
+                )
+                .unwrap();
+        }
+        // Control command must still succeed despite 150 rapid drags and drain first.
+        mailbox
+            .send(&DrmCmd::Pause, r#"{"cmd":"pause"}"#.to_string())
+            .unwrap();
+        assert_eq!(mailbox.recv().as_deref(), Some(r#"{"cmd":"pause"}"#));
+        assert_eq!(
+            mailbox.recv().as_deref(),
+            Some(r#"{"cmd":"volume","volume":49}"#)
+        );
+        assert_eq!(
+            mailbox.recv().as_deref(),
+            Some(r#"{"cmd":"mute","muted":false}"#)
+        );
+        assert_eq!(
+            mailbox.recv().as_deref(),
+            Some(r#"{"cmd":"seek","secs":49}"#)
+        );
+
+        // Stale seek/volume/mute are cleared when Load or Stop arrives.
+        mailbox
+            .send(&DrmCmd::Seek { secs: 77.0 }, r#"{"cmd":"seek","secs":77}"#.to_string())
+            .unwrap();
+        mailbox
+            .send(
+                &DrmCmd::Volume { volume: 0.2 },
+                r#"{"cmd":"volume","volume":0.2}"#.to_string(),
+            )
+            .unwrap();
+        mailbox
+            .send(&DrmCmd::Stop, r#"{"cmd":"stop"}"#.to_string())
+            .unwrap();
+        mailbox.close();
+        assert_eq!(mailbox.recv().as_deref(), Some(r#"{"cmd":"stop"}"#));
+        assert_eq!(mailbox.recv(), None);
+
+        // Quit bypasses a completely full control queue.
+        let full = DrmStdinMailbox::new();
+        for _ in 0..DRM_STDIN_QUEUE_CAPACITY {
+            full.send(&DrmCmd::Play, r#"{"cmd":"play"}"#.to_string())
+                .unwrap();
+        }
+        assert!(matches!(
+            full.send(&DrmCmd::Stop, r#"{"cmd":"stop"}"#.to_string()),
+            Err(StdinSendError::Full)
+        ));
+        full.send(&DrmCmd::Quit, r#"{"cmd":"quit"}"#.to_string())
+            .unwrap();
+        full.close();
+        assert_eq!(full.recv().as_deref(), Some(r#"{"cmd":"quit"}"#));
+        assert_eq!(full.recv(), None);
+    }
+
+    #[test]
+    fn play_from_cue_preserves_cued_duration_and_expected_fallback() {
+        let mut deck = DrmDeck::new();
+        let tx = DrmStdinMailbox::new();
+        let child = spawn_sleeping_child();
+        deck.child = Some(child);
+        deck.stdin_tx = Some(tx);
+
+        // Case 1: explicit cued duration wins over previous track telemetry and expected fallback.
+        if let Ok(mut g) = deck.state.lock() {
+            g.telemetry = DrmTelemetry {
+                playback_gen: 4,
+                playing: true,
+                position_secs: 42.0,
+                duration_secs: 300.0,
+                buffering: false,
+            };
+            g.active_cue_gen = 5;
+            g.pending_cue_expected_duration_secs = Some((5, 180.0));
+            // Simulate DrmEvent::Cued with duration 112.71.
+            let resolved_dur = 112.71;
+            g.cued = Some((5, resolved_dur));
+            g.cued_duration_secs = Some((5, resolved_dur));
+        }
+        deck.play_from_cue(5, 0.8, false, 0.0, &CrossfadeCurve::Smooth)
+            .unwrap();
+        assert_eq!(deck.poll().telemetry.duration_secs, 112.71);
+
+        // Case 2: cued before Cued event arrives falls back to expected_duration_ms.
+        if let Ok(mut g) = deck.state.lock() {
+            g.active_cue_gen = 6;
+            g.cued = None;
+            g.cued_duration_secs = None;
+            g.pending_cue_expected_duration_secs = Some((6, 95.5));
+        }
+        deck.play_from_cue(6, 0.8, false, 0.0, &CrossfadeCurve::Smooth)
+            .unwrap();
+        assert_eq!(deck.poll().telemetry.duration_secs, 95.5);
+
+        // Case 3: play_from_cue with no cued or expected duration for gen 7 does not inherit gen 6.
+        deck.play_from_cue(7, 0.8, false, 0.0, &CrossfadeCurve::Smooth)
+            .unwrap();
+        assert_eq!(deck.poll().telemetry.duration_secs, 0.0);
+
+        deck.shutdown();
+    }
+
+    #[test]
+    fn stop_idle_falls_back_to_shutdown_when_stop_cannot_be_delivered() {
+        let mut deck = DrmDeck::new();
+        let tx = DrmStdinMailbox::new();
+        for _ in 0..DRM_STDIN_QUEUE_CAPACITY {
+            tx.send(&DrmCmd::Play, r#"{"cmd":"play"}"#.to_string())
+                .unwrap();
+        }
+        deck.child = Some(spawn_sleeping_child());
+        deck.stdin_tx = Some(tx);
+        deck.last_gen = 11;
+
+        deck.stop_idle();
+        assert!(!deck.has_child());
+        assert_eq!(deck.poll().error, None);
+    }
+
+    #[test]
+    fn parses_temp_dir_owner_pids_and_skips_active_instance() {
+        assert_eq!(
+            parse_temp_dir_owner_pid("sc-desktop-drm-wv2-12345-999999-1"),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_temp_dir_owner_pid("sc-desktop-wv2-999999-67890-2"),
+            Some(67890)
+        );
+        assert_eq!(parse_temp_dir_owner_pid("sc-desktop-wv2-onlyone"), None);
+        assert_eq!(parse_temp_dir_owner_pid("unrelated-123"), None);
+
+        let root = std::env::temp_dir().join(format!(
+            "sc-drm-sweep-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let own_drm = root.join(format!("sc-desktop-drm-wv2-{}-100-1", std::process::id()));
+        let own_wv2 = root.join(format!("sc-desktop-wv2-100-{}-2", std::process::id()));
+        let dead_drm = root.join("sc-desktop-drm-wv2-99999999-100-1");
+        let dead_wv2 = root.join("sc-desktop-wv2-100-99999999-2");
+        let bad_name = root.join("sc-desktop-wv2-notapid");
+        for d in [&own_drm, &own_wv2, &dead_drm, &dead_wv2, &bad_name] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        assert!(is_process_dead(99_999_999));
+        assert!(!is_process_dead(std::process::id()));
+        sweep_stale_drm_temp_dirs_in(&root, Duration::from_secs(0));
+        assert!(own_drm.exists());
+        assert!(own_wv2.exists());
+        assert!(bad_name.exists());
+        assert!(!dead_drm.exists());
+        assert!(!dead_wv2.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

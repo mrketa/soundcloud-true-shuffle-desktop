@@ -2,6 +2,7 @@ pub mod client_id;
 pub mod endpoints;
 pub mod stream_cache;
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
@@ -28,6 +29,19 @@ pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKi
 const MAX_REQUEST_STEPS: usize = 10;
 const MAX_BUNDLE_CANDIDATES: usize = 5;
 const TRANSIENT_BACKOFF_MS: [u64; 2] = [300, 1000];
+
+static OAUTH_REFRESH_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn oauth_refresh_lock() -> &'static tokio::sync::Mutex<()> {
+    OAUTH_REFRESH_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Default)]
+struct RotationState {
+    original_cid: Option<String>,
+    original_app_version: Option<String>,
+    newly_rejected: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthRecoveryMode {
@@ -181,19 +195,41 @@ impl<S: CredentialStore> ScClient<S> {
     }
 
     fn persist_client_id_and_version(&mut self, cid: &str) {
+        let av_opt = self.client_ids.app_version().map(str::to_string);
         let mut dirty = false;
         if self.session.meta.client_id.as_deref() != Some(cid) {
             self.session.meta.client_id = Some(cid.to_string());
             dirty = true;
         }
-        if let Some(av) = self.client_ids.app_version()
-            && self.session.meta.app_version.as_deref() != Some(av)
+        if let Some(ref av) = av_opt
+            && self.session.meta.app_version.as_deref() != Some(av.as_str())
         {
-            self.session.meta.app_version = Some(av.to_string());
+            self.session.meta.app_version = Some(av.clone());
             dirty = true;
         }
-        if dirty {
-            self.persist_session();
+        if !dirty {
+            return;
+        }
+        match self.store.load() {
+            Ok(mut latest) => {
+                let mut latest_dirty = false;
+                if latest.meta.client_id.as_deref() != Some(cid) {
+                    latest.meta.client_id = Some(cid.to_string());
+                    latest_dirty = true;
+                }
+                if let Some(ref av) = av_opt
+                    && latest.meta.app_version.as_deref() != Some(av.as_str())
+                {
+                    latest.meta.app_version = Some(av.clone());
+                    latest_dirty = true;
+                }
+                if latest_dirty && let Err(err) = self.store.save(&latest) {
+                    eprintln!("sc-api: failed to persist session: {err}");
+                }
+            }
+            Err(err) => {
+                eprintln!("sc-api: failed to reload session before persisting client_id: {err}");
+            }
         }
     }
 
@@ -383,13 +419,42 @@ impl<S: CredentialStore> ScClient<S> {
         include_auth: bool,
         recovery: AuthRecoveryMode,
     ) -> Result<ApiRawResponse, ApiError> {
+        let mut rotation = RotationState::default();
+        let result = self
+            .request_json_with_recovery_inner(
+                method,
+                path_or_url,
+                extra_query,
+                include_auth,
+                recovery,
+                &mut rotation,
+            )
+            .await;
+        if result.is_err()
+            && let Some(orig) = rotation.original_cid
+        {
+            self.client_ids.restore_after_exhaustion(
+                orig,
+                rotation.original_app_version,
+                &rotation.newly_rejected,
+            );
+        }
+        result
+    }
+
+    async fn request_json_with_recovery_inner(
+        &mut self,
+        method: Method,
+        path_or_url: &str,
+        extra_query: &[(&str, String)],
+        include_auth: bool,
+        recovery: AuthRecoveryMode,
+        rotation: &mut RotationState,
+    ) -> Result<ApiRawResponse, ApiError> {
         let mut oauth_refreshed = false;
         let mut jwt_fallback_tried = false;
         let mut bundle_discovery_tried = false;
         let mut transient_retries = 0usize;
-        let mut original_cid: Option<String> = None;
-        let mut original_app_version: Option<String> = None;
-        let mut newly_rejected: Vec<String> = Vec::new();
 
         for _attempt in 0..MAX_REQUEST_STEPS {
             let cid = self.ensure_client_id().await?;
@@ -470,15 +535,29 @@ impl<S: CredentialStore> ScClient<S> {
                             .is_some_and(|s| !s.trim().is_empty()))
                 {
                     oauth_refreshed = true;
-                    match self.refresh_token().await {
-                        Ok(outcome) => {
-                            let has_non_empty_token = outcome
-                                .updated_session
+                    let adopted_newer_token = {
+                        let _refresh_guard = oauth_refresh_lock().lock().await;
+                        let mut adopted = false;
+                        if let Ok(latest) = self.store.load()
+                            && (latest.is_logged_in()
+                                || latest
+                                    .refresh_cookies
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty()))
+                        {
+                            let latest_tok = latest
                                 .oauth_token
                                 .as_deref()
-                                .is_some_and(|t| !t.trim().is_empty());
-                            if outcome.token_changed && has_non_empty_token {
-                                self.session = outcome.updated_session;
+                                .filter(|t| !t.trim().is_empty());
+                            let current_tok = self
+                                .session
+                                .oauth_token
+                                .as_deref()
+                                .filter(|t| !t.trim().is_empty());
+                            if let Some(lt) = latest_tok
+                                && Some(lt) != current_tok
+                            {
+                                self.session = latest;
                                 if let Some(new_cid) = self.session.effective_client_id()
                                     && !self.client_ids.rejected().contains(&new_cid)
                                 {
@@ -487,24 +566,66 @@ impl<S: CredentialStore> ScClient<S> {
                                         self.session.meta.app_version.clone(),
                                     );
                                 }
-                                self.persist_session();
-                                continue;
+                                adopted = true;
+                            } else {
+                                self.session = latest;
                             }
                         }
-                        Err(AuthError::ChallengeRequired {
-                            status,
-                            x_dd_b,
-                            challenge_url,
-                        }) => {
-                            return Err(ApiError::ChallengeRequired {
-                                status,
-                                x_dd_b,
-                                challenge_url,
-                            });
+                        if !adopted {
+                            match self.refresh_token().await {
+                                Ok(outcome) => {
+                                    let has_non_empty_token = outcome
+                                        .updated_session
+                                        .oauth_token
+                                        .as_deref()
+                                        .is_some_and(|t| !t.trim().is_empty());
+                                    if outcome.token_changed && has_non_empty_token {
+                                        self.session = outcome.updated_session;
+                                        if let Some(new_cid) = self.session.effective_client_id()
+                                            && !self.client_ids.rejected().contains(&new_cid)
+                                        {
+                                            self.client_ids.set_active(
+                                                new_cid,
+                                                self.session.meta.app_version.clone(),
+                                            );
+                                        }
+                                        self.persist_session();
+                                        adopted = true;
+                                    } else if outcome.ok {
+                                        let cookies_changed =
+                                            outcome.updated_session.datadome_cookie
+                                                != self.session.datadome_cookie
+                                                || outcome.updated_session.refresh_cookies
+                                                    != self.session.refresh_cookies;
+                                        if cookies_changed {
+                                            self.session.datadome_cookie =
+                                                outcome.updated_session.datadome_cookie;
+                                            self.session.refresh_cookies =
+                                                outcome.updated_session.refresh_cookies;
+                                            self.persist_session();
+                                        }
+                                    }
+                                }
+                                Err(AuthError::ChallengeRequired {
+                                    status,
+                                    x_dd_b,
+                                    challenge_url,
+                                }) => {
+                                    return Err(ApiError::ChallengeRequired {
+                                        status,
+                                        x_dd_b,
+                                        challenge_url,
+                                    });
+                                }
+                                Err(err) => {
+                                    eprintln!("sc-api: oauth refresh failed: {err}");
+                                }
+                            }
                         }
-                        Err(err) => {
-                            eprintln!("sc-api: oauth refresh failed: {err}");
-                        }
+                        adopted
+                    };
+                    if adopted_newer_token {
+                        continue;
                     }
                 }
 
@@ -512,12 +633,13 @@ impl<S: CredentialStore> ScClient<S> {
                     return Err(ApiError::Unauthorized);
                 }
 
-                if original_cid.is_none() {
-                    original_cid = Some(cid.clone());
-                    original_app_version = self.client_ids.app_version().map(str::to_string);
+                if rotation.original_cid.is_none() {
+                    rotation.original_cid = Some(cid.clone());
+                    rotation.original_app_version =
+                        self.client_ids.app_version().map(str::to_string);
                 }
                 if !self.client_ids.rejected().contains(&cid) {
-                    newly_rejected.push(cid.clone());
+                    rotation.newly_rejected.push(cid.clone());
                 }
                 self.client_ids.mark_global_failure(&cid, true);
 
@@ -543,14 +665,6 @@ impl<S: CredentialStore> ScClient<S> {
                         }
                     }
                 }
-                // Restore original client_id/app_version and undo newly_rejected if exhausted.
-                if let Some(orig) = original_cid {
-                    self.client_ids.restore_after_exhaustion(
-                        orig,
-                        original_app_version,
-                        &newly_rejected,
-                    );
-                }
                 return Err(ApiError::Unauthorized);
             }
             if raw.status == 401 {
@@ -563,10 +677,6 @@ impl<S: CredentialStore> ScClient<S> {
             });
         }
 
-        if let Some(orig) = original_cid {
-            self.client_ids
-                .restore_after_exhaustion(orig, original_app_version, &newly_rejected);
-        }
         Err(ApiError::Unauthorized)
     }
 }
@@ -588,6 +698,7 @@ pub fn build_api_v2_url(
 
     if url.scheme() != "https"
         || url.host_str() != Some(API_V2_HOST)
+        || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -878,6 +989,7 @@ mod tests {
         assert!(build_api_v2_url("/me", "cid12345", Some("1"), "en", &[]).is_ok());
         assert!(build_api_v2_url("https://evil.example/me", "cid12345", None, "en", &[]).is_err());
         assert!(build_api_v2_url("http://api-v2.soundcloud.com/me", "cid12345", None, "en", &[]).is_err());
+        assert!(build_api_v2_url("https://api-v2.soundcloud.com:8443/me", "cid12345", None, "en", &[]).is_err());
     }
 
     #[test]
@@ -1248,5 +1360,204 @@ mod tests {
         .unwrap_err();
         assert!(!inv.to_string().contains("TOP_SECRET"));
         assert!(inv.to_string().contains("https://evil.example/x"));
+    }
+
+    #[test]
+    fn persist_client_id_merges_without_clobbering_newer_session_fields() {
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some("old_tok".to_string()),
+            datadome_cookie: Some("old_dd".to_string()),
+            refresh_cookies: Some("old_rc".to_string()),
+            meta: SessionMeta {
+                client_id: Some("oldClientId_123456".to_string()),
+                app_version: Some("100".to_string()),
+                ..Default::default()
+            },
+        });
+        let mut stale_client = ScClient::new(store.clone()).unwrap();
+        // Another client updates tokens/cookies in the shared store.
+        store
+            .save(&AuthSession {
+                oauth_token: Some("fresh_tok".to_string()),
+                datadome_cookie: Some("fresh_dd".to_string()),
+                refresh_cookies: Some("fresh_rc".to_string()),
+                meta: SessionMeta {
+                    client_id: Some("oldClientId_123456".to_string()),
+                    app_version: Some("100".to_string()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        stale_client
+            .client_ids
+            .set_active("newClientId_999999".to_string(), Some("200".to_string()));
+        stale_client.persist_client_id_and_version("newClientId_999999");
+
+        let saved = store.load().unwrap();
+        assert_eq!(saved.oauth_token.as_deref(), Some("fresh_tok"));
+        assert_eq!(saved.datadome_cookie.as_deref(), Some("fresh_dd"));
+        assert_eq!(saved.refresh_cookies.as_deref(), Some("fresh_rc"));
+        assert_eq!(saved.meta.client_id.as_deref(), Some("newClientId_999999"));
+        assert_eq!(saved.meta.app_version.as_deref(), Some("200"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_401_refreshes_single_flight_and_adopts_new_token() {
+        let old_tok = fake_jwt(r#"{"client_id":"validClientId_000001","sub":"old"}"#);
+        let new_tok = fake_jwt(r#"{"client_id":"validClientId_000001","sub":"new"}"#);
+        let new_tok_srv = new_tok.clone();
+        let refresh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
+
+        let (base, _) = spawn_mock_server(move |path, req, _| {
+            if path.starts_with("/refresh") {
+                refresh_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return MockResp {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        (
+                            "Set-Cookie".to_string(),
+                            format!("oauth_token={new_tok_srv}; Path=/"),
+                        ),
+                    ],
+                    body: "{}".to_string(),
+                };
+            }
+            if req.contains(&format!("OAuth {new_tok_srv}")) {
+                MockResp::json(200, r#"{"ok":true}"#)
+            } else {
+                MockResp::json(401, "{}")
+            }
+        })
+        .await;
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(old_tok),
+            refresh_cookies: Some("oauth_refresh_token=r1".to_string()),
+            meta: SessionMeta {
+                client_id: Some("validClientId_000001".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let ep = TestEndpoints {
+            api_base: base.clone(),
+            refresh_url: format!("{base}/refresh"),
+            discover_url: format!("{base}/discover"),
+        };
+        let mut c1 = ScClient::new(store.clone())
+            .unwrap()
+            .with_test_endpoints(ep.clone());
+        let mut c2 = ScClient::new(store.clone())
+            .unwrap()
+            .with_test_endpoints(ep);
+
+        let (r1, r2) = tokio::join!(
+            c1.request_json(Method::GET, "/me", &[], true, true),
+            c2.request_json(Method::GET, "/me", &[], true, true),
+        );
+        assert_eq!(r1.unwrap().status, 200);
+        assert_eq!(r2.unwrap().status, 200);
+        assert_eq!(refresh_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            store.load().unwrap().oauth_token.as_deref(),
+            Some(new_tok.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_200_persists_rotated_cookies_when_token_unchanged() {
+        let orig_tok = fake_jwt(r#"{"client_id":"cidA_111111111111"}"#);
+        let (base, _) = spawn_mock_server(move |path, _, _| {
+            if path.starts_with("/refresh") {
+                return MockResp {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("Set-Cookie".to_string(), "datadome=rotated_dd; Path=/".to_string()),
+                        ("Set-Cookie".to_string(), "oauth_refresh_token=rotated_r; Path=/".to_string()),
+                    ],
+                    body: "{}".to_string(),
+                };
+            }
+            MockResp::json(401, "{}")
+        })
+        .await;
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(orig_tok.clone()),
+            datadome_cookie: Some("old_dd".to_string()),
+            refresh_cookies: Some("oauth_refresh_token=old_r".to_string()),
+            meta: SessionMeta {
+                client_id: Some("cidA_111111111111".to_string()),
+                ..Default::default()
+            },
+        });
+        let mut client = ScClient::new(store.clone())
+            .unwrap()
+            .with_test_endpoints(TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let err = client
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Unauthorized));
+        let saved = store.load().unwrap();
+        assert_eq!(saved.oauth_token.as_deref(), Some(orig_tok.as_str()));
+        assert_eq!(saved.datadome_cookie.as_deref(), Some("rotated_dd"));
+        assert_eq!(saved.refresh_cookies.as_deref(), Some("oauth_refresh_token=rotated_r"));
+    }
+
+    #[tokio::test]
+    async fn rotation_restores_original_client_id_on_non_401_early_exit() {
+        let (base, _) = spawn_mock_server(|path, _, _| {
+            if path.starts_with("/refresh") {
+                return MockResp::json(200, "{}");
+            }
+            if path.contains("client_id=jwtClientId_BBBBBBBB") {
+                return MockResp {
+                    status: 403,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("x-dd-b".to_string(), "2".to_string()),
+                    ],
+                    body: r#"{"url":"https://geo.captcha-delivery.com/captcha/?t=fe"}"#.to_string(),
+                };
+            }
+            MockResp::json(401, "{}")
+        })
+        .await;
+
+        let store = MemoryCredentialStore::with_session(AuthSession {
+            oauth_token: Some(fake_jwt(r#"{"client_id":"jwtClientId_BBBBBBBB"}"#)),
+            meta: SessionMeta {
+                client_id: Some("origClientId_AAAAAAAA".to_string()),
+                app_version: Some("111111".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let err = client
+            .request_json(Method::GET, "/me", &[], true, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::ChallengeRequired { status: 403, .. }));
+        assert_eq!(client.client_id(), Some("origClientId_AAAAAAAA"));
+        assert_eq!(client.app_version(), Some("111111"));
+        assert!(client.client_ids.rejected().is_empty());
     }
 }

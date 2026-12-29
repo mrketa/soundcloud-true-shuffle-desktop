@@ -162,9 +162,17 @@ impl<S: CredentialStore> ScClient<S> {
                     true,
                 )
                 .await?;
-            let batch: Vec<Track> =
+            let raw_items: Vec<Value> =
                 serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))?;
-            out.extend(batch);
+            for item in raw_items {
+                match serde_json::from_value::<Track>(item) {
+                    Ok(track) if track.id > 0 => out.push(track),
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("sc-api: skipping malformed track in /tracks batch: {err}");
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -478,6 +486,7 @@ impl<S: CredentialStore> ScClient<S> {
                 remaining
                     .iter()
                     .position(|(t, enc, _)| !t.snipped && *enc == StreamEncryption::Progressive)
+                    .or_else(|| remaining.iter().position(|(t, _, _)| !t.snipped))
                     .or_else(|| {
                         remaining
                             .iter()
@@ -492,6 +501,7 @@ impl<S: CredentialStore> ScClient<S> {
                 remaining
                     .iter()
                     .position(|(t, enc, _)| !t.snipped && *enc == StreamEncryption::HlsPlain)
+                    .or_else(|| remaining.iter().position(|(t, _, _)| !t.snipped))
                     .or_else(|| {
                         remaining
                             .iter()
@@ -1172,5 +1182,129 @@ mod tests {
         assert_eq!(streams[0].url, "https://cf.sndcdn.com/hls_full.m3u8");
         assert_eq!(streams[1].url, "https://cf.sndcdn.com/prog_full.mp3");
         assert!(!seen.lock().unwrap().iter().any(|s| s.starts_with("/media/12/prog_snip")));
+    }
+
+    #[tokio::test]
+    async fn backup_selection_prefers_full_same_protocol_over_snipped_opposite_protocol() {
+        let (base, seen) = crate::tests::spawn_mock_server(|path, _, _| {
+            if path.starts_with("/media/13/hls_primary") {
+                return crate::tests::MockResp::json(
+                    200,
+                    r#"{"url":"https://cf.sndcdn.com/hls_primary.m3u8"}"#,
+                );
+            }
+            if path.starts_with("/media/13/hls_backup") {
+                return crate::tests::MockResp::json(
+                    200,
+                    r#"{"url":"https://cf.sndcdn.com/hls_backup.m3u8"}"#,
+                );
+            }
+            if path.starts_with("/media/13/prog_snip") {
+                panic!("must not select snipped opposite-protocol preview over full same-protocol backup");
+            }
+            crate::tests::MockResp::json(404, "{}")
+        })
+        .await;
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let track = Track {
+            id: 13,
+            title: "Same Protocol Backup".to_string(),
+            media: Some(sc_model::TrackMedia {
+                transcodings: vec![
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/13/hls_primary"),
+                        preset: "aac_160k".to_string(),
+                        snipped: false,
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "hls".to_string(),
+                            mime_type: "audio/mp4".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/13/hls_backup"),
+                        preset: "mp3_1_0".to_string(),
+                        snipped: false,
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "hls".to_string(),
+                            mime_type: "audio/mpeg".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                    sc_model::Transcoding {
+                        url: format!("{base}/media/13/prog_snip"),
+                        preset: "mp3_1_0".to_string(),
+                        snipped: true,
+                        format: Some(sc_model::TranscodingFormat {
+                            protocol: "progressive".to_string(),
+                            mime_type: "audio/mpeg".to_string(),
+                        }),
+                        ..Default::default()
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+
+        let streams = client
+            .resolve_playable_streams(&track, StreamPreference::Auto)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].url, "https://cf.sndcdn.com/hls_primary.m3u8");
+        assert_eq!(streams[1].url, "https://cf.sndcdn.com/hls_backup.m3u8");
+        assert!(!seen.lock().unwrap().iter().any(|s| s.starts_with("/media/13/prog_snip")));
+    }
+
+    #[tokio::test]
+    async fn fetch_tracks_batch_skips_malformed_item_without_failing_chunk() {
+        let (base, _) = crate::tests::spawn_mock_server(|path, _, _| {
+            if path.starts_with("/tracks") {
+                return crate::tests::MockResp::json(
+                    200,
+                    r#"[
+                        {"id": 101, "title": "Good One"},
+                        {"id": "not-a-number", "title": "Broken"},
+                        {"id": 102, "title": "Good Two"}
+                    ]"#,
+                );
+            }
+            crate::tests::MockResp::json(404, "{}")
+        })
+        .await;
+
+        let store = sc_auth::MemoryCredentialStore::with_session(sc_auth::AuthSession {
+            meta: sc_auth::SessionMeta {
+                client_id: Some("validClientId_123456".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut client = ScClient::new(store)
+            .unwrap()
+            .with_test_endpoints(crate::TestEndpoints {
+                api_base: base.clone(),
+                refresh_url: format!("{base}/refresh"),
+                discover_url: format!("{base}/discover"),
+            });
+
+        let tracks = client.fetch_tracks_batch(&[101, 999, 102]).await.unwrap();
+        let ids: Vec<u64> = tracks.into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![101, 102]);
     }
 }

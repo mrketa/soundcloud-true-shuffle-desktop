@@ -13,6 +13,7 @@ struct CacheEntry {
     streams: Vec<ResolvedStream>,
     fetched_at_ms: i64,
     earliest_expires_at_ms: Option<i64>,
+    has_unknown_expiry: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +54,8 @@ impl SignedStreamCache {
         if now_ms < entry.fetched_at_ms {
             return true;
         }
-        let effective_max_age = if entry.earliest_expires_at_ms.is_some() {
+        let effective_max_age = if entry.earliest_expires_at_ms.is_some() && !entry.has_unknown_expiry
+        {
             max_age_ms
         } else {
             max_age_ms.min(DEFAULT_FALLBACK_MAX_AGE_MS)
@@ -119,11 +121,13 @@ impl SignedStreamCache {
         self.entries
             .retain(|_, entry| !Self::entry_is_expired(entry, now_ms, expiry_margin_ms, max_age_ms));
 
+        let has_unknown_expiry = streams.iter().any(|s| s.expires_at_ms.is_none());
         let earliest_expires_at_ms = streams.iter().filter_map(|s| s.expires_at_ms).min();
         let candidate = CacheEntry {
             streams,
             fetched_at_ms: now_ms,
             earliest_expires_at_ms,
+            has_unknown_expiry,
         };
         if self.is_expired(&candidate, now_ms) {
             return;
@@ -242,5 +246,33 @@ mod tests {
         assert!(cache.get_fresh_at(2, StreamPreference::Auto, 1_200).is_none());
         assert!(cache.get_fresh_at(3, StreamPreference::Auto, 1_200).is_some());
         assert!(cache.get_fresh_at(4, StreamPreference::Auto, 1_200).is_some());
+    }
+
+    #[test]
+    fn mixed_none_and_some_expiry_caps_ttl_at_five_minutes() {
+        let mut cache = SignedStreamCache::new(120_000, 1_200_000);
+        cache.insert_at(
+            99,
+            StreamPreference::Auto,
+            vec![
+                sample_stream(Some(5_000_000)),
+                sample_stream(None),
+            ],
+            1_000_000,
+        );
+        assert!(cache.get_fresh_at(99, StreamPreference::Auto, 1_299_999).is_some());
+        assert!(cache.get_fresh_at(99, StreamPreference::Auto, 1_300_000).is_none());
+
+        // All streams having explicit expiry still get the full max_age_ms.
+        cache.insert_at(
+            100,
+            StreamPreference::Auto,
+            vec![
+                sample_stream(Some(5_000_000)),
+                sample_stream(Some(6_000_000)),
+            ],
+            1_000_000,
+        );
+        assert!(cache.get_fresh_at(100, StreamPreference::Auto, 1_500_000).is_some());
     }
 }

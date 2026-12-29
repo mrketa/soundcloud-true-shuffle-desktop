@@ -24,7 +24,7 @@ const KEY_OAUTH_TOKEN: &str = "oauth_token";
 const KEY_DATADOME_COOKIE: &str = "datadome_cookie";
 const KEY_SESSION_META: &str = "session_meta";
 const KEY_REFRESH_COOKIES: &str = "refresh_cookies";
-const MAX_REFRESH_COOKIE_BYTES: usize = 2000;
+const MAX_SECRET_BLOB_UTF16_BYTES: usize = 2400;
 
 const INIT_SCRIPT: &str = r#"(function() {
   if (window.__scDesktopObserverInstalled) return;
@@ -340,6 +340,22 @@ fn is_valid_client_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn validate_blob_size(key: &str, value: &str) -> Result<()> {
+    let utf16_bytes = value.encode_utf16().count() * 2;
+    if utf16_bytes > MAX_SECRET_BLOB_UTF16_BYTES {
+        bail!(
+            "secret '{key}' exceeds safe Credential Manager limit ({utf16_bytes} > {MAX_SECRET_BLOB_UTF16_BYTES} UTF-16 bytes)"
+        );
+    }
+    Ok(())
+}
+
+fn is_host_prefix_cookie(name: &str) -> bool {
+    name.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"__host-"))
+}
+
 fn validate_action_url(raw: &str) -> Result<Url> {
     let parsed = Url::parse(raw.trim()).with_context(|| format!("invalid action URL: {raw}"))?;
     if parsed.scheme() != "https" {
@@ -347,6 +363,9 @@ fn validate_action_url(raw: &str) -> Result<Url> {
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("Action URL must not contain embedded credentials");
+    }
+    if parsed.port().is_some() {
+        bail!("Action URL must not specify a non-default port");
     }
     let host = parsed.host_str().unwrap_or("");
     if !host.eq_ignore_ascii_case("soundcloud.com")
@@ -364,6 +383,9 @@ pub(crate) fn validate_drm_url(raw: &str) -> Result<Url> {
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("DRM URL must not contain embedded credentials");
+    }
+    if parsed.port().is_some() {
+        bail!("DRM URL must not specify a non-default port");
     }
     let host = parsed.host_str().unwrap_or("");
     if host.eq_ignore_ascii_case("soundcloud.com")
@@ -397,28 +419,88 @@ fn is_essential_cookie_name(name: &str) -> bool {
     ) || lower.starts_with("sc_auth")
 }
 
+fn is_low_priority_refresh_cookie(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "sc_anonymous_id" | "sc_tracking_anonymous_id")
+}
+
 fn build_compact_refresh_cookies(all_cookies: &BTreeMap<String, String>) -> (String, Vec<String>) {
+    let mut candidates: Vec<(&String, &String)> = all_cookies
+        .iter()
+        .filter(|(name, val)| {
+            is_essential_cookie_name(name)
+                && !val.is_empty()
+                && !name.eq_ignore_ascii_case("oauth_token")
+                && !name.eq_ignore_ascii_case("datadome")
+        })
+        .collect();
+    // Prioritize auth/refresh/session cookies over anonymous tracking IDs while keeping stable order.
+    candidates.sort_by_key(|(name, _)| is_low_priority_refresh_cookie(name));
+
     let mut header = String::new();
+    let mut header_utf16_bytes = 0usize;
     let mut names = Vec::new();
-    for (name, val) in all_cookies {
-        if !is_essential_cookie_name(name) || val.is_empty() {
-            continue;
-        }
-        if name.eq_ignore_ascii_case("oauth_token") || name.eq_ignore_ascii_case("datadome") {
-            continue;
-        }
+    for (name, val) in candidates {
         let pair = format!("{name}={val}");
-        let sep_len = if header.is_empty() { 0 } else { 2 };
-        if header.len() + sep_len + pair.len() > MAX_REFRESH_COOKIE_BYTES {
+        let sep_utf16_bytes = if header.is_empty() { 0 } else { 4 }; // "; " in UTF-16
+        let pair_utf16_bytes = pair.encode_utf16().count() * 2;
+        if header_utf16_bytes + sep_utf16_bytes + pair_utf16_bytes > MAX_SECRET_BLOB_UTF16_BYTES {
             continue;
         }
         if !header.is_empty() {
             header.push_str("; ");
         }
         header.push_str(&pair);
+        header_utf16_bytes += sep_utf16_bytes + pair_utf16_bytes;
         names.push(name.clone());
     }
     (header, names)
+}
+
+#[cfg(target_os = "linux")]
+static FALLBACK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static FALLBACK_FILE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "linux")]
+struct FallbackFileLock(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl FallbackFileLock {
+    fn lock_exclusive(path: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        let parent = path
+            .parent()
+            .context("session fallback path has no parent directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        let lock_path = path.with_file_name("session.json.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!("failed to lock session fallback file: {err}");
+        }
+        Ok(Self(file))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for FallbackFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -438,45 +520,77 @@ fn linux_session_fallback_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_fallback_map() -> BTreeMap<String, String> {
-    let Some(path) = linux_session_fallback_path() else {
-        return BTreeMap::new();
-    };
-    std::fs::read_to_string(&path)
+fn read_linux_fallback_map_at(path: &std::path::Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
         .unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
-fn write_linux_fallback_map(map: &BTreeMap<String, String>) -> Result<()> {
+fn read_linux_fallback_map() -> BTreeMap<String, String> {
+    let _guard = FALLBACK_FILE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = linux_session_fallback_path() else {
+        return BTreeMap::new();
+    };
+    read_linux_fallback_map_at(&path)
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_fallback_map_at(path: &std::path::Path, map: &BTreeMap<String, String>) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let path = linux_session_fallback_path()
-        .context("could not determine XDG_DATA_HOME or HOME for session fallback")?;
     let parent = path
         .parent()
         .context("session fallback path has no parent directory")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("failed to create dir {}", parent.display()))?;
     let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    let tmp = path.with_file_name(format!("session.json.{}.tmp", std::process::id()));
+    let seq = FALLBACK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("session.json.{}.{seq}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(map)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .with_context(|| format!("failed to open temp session file {}", tmp.display()))?;
-    file.write_all(&json)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(&json) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     drop(file);
     let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("failed to rename session file into {}", path.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("failed to rename session file into {}", path.display()));
+    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_fallback_entries(entries: &[(&str, &str)]) -> Result<()> {
+    let _guard = FALLBACK_FILE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let path = linux_session_fallback_path()
+        .context("could not determine XDG_DATA_HOME or HOME for session fallback")?;
+    let _file_lock = FallbackFileLock::lock_exclusive(&path)?;
+    let mut map = read_linux_fallback_map_at(&path);
+    for &(key, value) in entries {
+        if value.is_empty() {
+            map.remove(key);
+        } else {
+            map.insert(key.to_string(), value.to_string());
+        }
+    }
+    write_linux_fallback_map_at(&path, &map)
 }
 
 #[cfg(target_os = "linux")]
@@ -513,25 +627,33 @@ fn read_keyring_optional(key: &str) -> Option<String> {
     None
 }
 
-fn store_keyring_secret(key: &str, value: &str) -> Result<()> {
+fn store_keyring_secret_inner(
+    key: &str,
+    value: &str,
+    handle_fallback_inline: bool,
+) -> Result<bool> {
+    if !value.is_empty() {
+        validate_blob_size(key, value)?;
+    }
     let entry_res = keyring::Entry::new(KEYRING_SERVICE, key);
     let kr_err = match entry_res {
         Ok(entry) => {
             if value.is_empty() {
-                let del_res = entry.delete_credential();
-                #[cfg(target_os = "linux")]
-                {
-                    let mut map = read_linux_fallback_map();
-                    if map.remove(key).is_some() {
-                        let _ = write_linux_fallback_map(&map);
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = apply_linux_fallback_entries(&[(key, "")]);
+                        }
+                        return Ok(true);
                     }
+                    Err(err) => err,
                 }
-                let _ = del_res;
-                return Ok(());
-            }
-            match entry.set_password(value) {
-                Ok(()) => return Ok(()),
-                Err(err) => err,
+            } else {
+                match entry.set_password(value) {
+                    Ok(()) => return Ok(true),
+                    Err(err) => err,
+                }
             }
         }
         Err(err) => err,
@@ -539,14 +661,15 @@ fn store_keyring_secret(key: &str, value: &str) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     if is_keyring_unavailable(&kr_err) {
-        let mut map = read_linux_fallback_map();
-        if value.is_empty() {
-            map.remove(key);
-        } else {
-            map.insert(key.to_string(), value.to_string());
+        if handle_fallback_inline {
+            apply_linux_fallback_entries(&[(key, value)])?;
+            return Ok(true);
         }
-        return write_linux_fallback_map(&map);
+        return Ok(false);
     }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = handle_fallback_inline;
 
     Err(kr_err).with_context(|| {
         format!(
@@ -554,6 +677,26 @@ fn store_keyring_secret(key: &str, value: &str) -> Result<()> {
             value.len()
         )
     })
+}
+
+fn persist_keyring_entries(entries: &[(&str, &str)]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let mut need_fallback = false;
+    for &(key, value) in entries {
+        let handled = store_keyring_secret_inner(key, value, false)?;
+        #[cfg(target_os = "linux")]
+        if !handled {
+            need_fallback = true;
+            break;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = handled;
+    }
+    #[cfg(target_os = "linux")]
+    if need_fallback {
+        apply_linux_fallback_entries(entries)?;
+    }
+    Ok(())
 }
 
 fn is_soundcloud_cookie_domain(domain: &str) -> bool {
@@ -627,14 +770,27 @@ pub(crate) fn load_session_cookie_pairs() -> Vec<(String, String)> {
     pairs
 }
 
+fn build_cookie_for_webview(name: String, val: String) -> Cookie<'static> {
+    let domain = if is_host_prefix_cookie(&name) {
+        // wry's cookie backends require a domain string; omitting the leading dot keeps it host-only.
+        "soundcloud.com"
+    } else {
+        ".soundcloud.com"
+    };
+    Cookie::build((name, val))
+        .domain(domain)
+        .path("/")
+        .secure(true)
+        .build()
+}
+
 fn seed_session_cookies(wv: &WebView) {
     for (name, val) in load_session_cookie_pairs() {
-        let cookie = Cookie::build((name, val))
-            .domain(".soundcloud.com")
-            .path("/")
-            .secure(true)
-            .build();
-        let _ = wv.set_cookie(&cookie);
+        let cookie_name = name.clone();
+        let cookie = build_cookie_for_webview(name, val);
+        if let Err(err) = wv.set_cookie(&cookie) {
+            eprintln!("Warning: failed to seed cookie '{cookie_name}' in WebView: {err}");
+        }
     }
 }
 
@@ -738,16 +894,31 @@ fn persist_snapshot(
         refresh_cookies = prev;
     }
 
+    let meta_json = serde_json::to_string(&stored_meta)?;
+    // Pre-validate all 4 blobs before writing any keyring entry so saves cannot tear.
     if !final_oauth.is_empty() {
-        store_keyring_secret(KEY_OAUTH_TOKEN, &final_oauth)?;
+        validate_blob_size(KEY_OAUTH_TOKEN, &final_oauth)?;
     }
     if !final_datadome.is_empty() {
-        store_keyring_secret(KEY_DATADOME_COOKIE, &final_datadome)?;
+        validate_blob_size(KEY_DATADOME_COOKIE, &final_datadome)?;
     }
-    store_keyring_secret(KEY_SESSION_META, &serde_json::to_string(&stored_meta)?)?;
+    validate_blob_size(KEY_SESSION_META, &meta_json)?;
     if !refresh_cookies.is_empty() {
-        store_keyring_secret(KEY_REFRESH_COOKIES, &refresh_cookies)?;
+        validate_blob_size(KEY_REFRESH_COOKIES, &refresh_cookies)?;
     }
+
+    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(4);
+    if !final_oauth.is_empty() || !preserve_existing_on_empty {
+        entries.push((KEY_OAUTH_TOKEN, &final_oauth));
+    }
+    if !final_datadome.is_empty() || !preserve_existing_on_empty {
+        entries.push((KEY_DATADOME_COOKIE, &final_datadome));
+    }
+    entries.push((KEY_SESSION_META, &meta_json));
+    if !refresh_cookies.is_empty() || !preserve_existing_on_empty {
+        entries.push((KEY_REFRESH_COOKIES, &refresh_cookies));
+    }
+    persist_keyring_entries(&entries)?;
 
     Ok(HelperSummary {
         status,
@@ -1976,24 +2147,54 @@ fn run_drm_player(args: Args) -> Result<()> {
         forced,
     } = drm_cdp::resolve_drm_backend()
     {
-        match drm_cdp::try_run_drm_player_cdp(
-            &user_data_dir,
-            owns_user_data_dir,
-            &chrome_path,
-            browser_label,
-            forced,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(err) if !forced && err.to_string().starts_with("CDP_STARTUP_FAILED:") => {
-                eprintln!(
-                    "Warning: CDP DRM backend ({browser_label}) failed to start, falling back to system WebView: {err}"
-                );
+        let cdp_dir = user_data_dir.join("cdp");
+        if let Err(err) = std::fs::create_dir_all(&cdp_dir) {
+            if forced {
+                return Err(err).with_context(|| {
+                    format!("failed to create CDP user data dir {}", cdp_dir.display())
+                });
             }
-            Err(err) => return Err(err),
+            eprintln!(
+                "Warning: failed to create CDP profile dir ({}), falling back to system WebView: {err}",
+                cdp_dir.display()
+            );
+        } else {
+            match drm_cdp::try_run_drm_player_cdp(
+                &cdp_dir,
+                owns_user_data_dir,
+                &chrome_path,
+                browser_label,
+                forced,
+            ) {
+                Ok(()) => {
+                    if owns_user_data_dir {
+                        let _ = std::fs::remove_dir(&user_data_dir);
+                    }
+                    return Ok(());
+                }
+                Err(err) if !forced && err.to_string().starts_with("CDP_STARTUP_FAILED:") => {
+                    eprintln!(
+                        "Warning: CDP DRM backend ({browser_label}) failed to start, falling back to system WebView: {err}"
+                    );
+                }
+                Err(err) => {
+                    if owns_user_data_dir {
+                        let _ = std::fs::remove_dir(&user_data_dir);
+                    }
+                    return Err(err);
+                }
+            }
         }
     }
 
-    run_drm_player_webview(user_data_dir, owns_user_data_dir)
+    let webview_dir = user_data_dir.join("webview");
+    std::fs::create_dir_all(&webview_dir).with_context(|| {
+        format!(
+            "failed to create DRM WebView user data dir {}",
+            webview_dir.display()
+        )
+    })?;
+    run_drm_player_webview(webview_dir, owns_user_data_dir)
 }
 
 fn run_drm_player_webview(user_data_dir: PathBuf, owns_user_data_dir: bool) -> Result<()> {
@@ -2414,6 +2615,11 @@ fn run_drm_player_webview(user_data_dir: PathBuf, owns_user_data_dir: bool) -> R
                 let _ = webview_opt.take();
                 if owns_user_data_dir {
                     let _ = std::fs::remove_dir_all(&user_data_dir);
+                    if user_data_dir.file_name().and_then(|n| n.to_str()) == Some("webview")
+                        && let Some(parent) = user_data_dir.parent()
+                    {
+                        let _ = std::fs::remove_dir(parent);
+                    }
                 }
             }
             _ => {}
@@ -2856,5 +3062,49 @@ mod tests {
 
         let refresh: DrmCmd = serde_json::from_str(r#"{"cmd":"refresh_cookies"}"#).unwrap();
         assert!(matches!(refresh, DrmCmd::RefreshCookies));
+    }
+
+    #[test]
+    fn compact_refresh_cookies_enforces_utf16_limit_and_prioritizes_auth_cookies() {
+        let mut cookies = std::collections::BTreeMap::new();
+        // Anonymous cookies are alphabetically first (`sc_a...` < `sc_r...`), and each exceeds the
+        // remaining budget after auth cookies (while fitting if evaluated first and starving `sc_auth_emoji`).
+        cookies.insert("sc_anonymous_id".to_string(), "a".repeat(1000));
+        cookies.insert("sc_tracking_anonymous_id".to_string(), "b".repeat(1000));
+        cookies.insert("sc_refresh_token".to_string(), "auth_ref_123".to_string());
+        cookies.insert("__Host-session".to_string(), "host_sess_456".to_string());
+        cookies.insert("sc_auth_emoji".to_string(), "😀".repeat(100)); // 400 UTF-16 bytes for value
+
+        let (header, names) = super::build_compact_refresh_cookies(&cookies);
+        assert!(header.encode_utf16().count() * 2 <= super::MAX_SECRET_BLOB_UTF16_BYTES);
+        assert!(names.contains(&"sc_refresh_token".to_string()));
+        assert!(names.contains(&"__Host-session".to_string()));
+        assert!(names.contains(&"sc_auth_emoji".to_string()));
+        assert!(!names.contains(&"sc_anonymous_id".to_string()));
+        assert!(!names.contains(&"sc_tracking_anonymous_id".to_string()));
+    }
+
+    #[test]
+    fn validates_action_and_drm_urls_reject_non_default_ports() {
+        assert!(super::validate_action_url("https://soundcloud.com/artist/track").is_ok());
+        assert!(super::validate_action_url("https://soundcloud.com:8443/artist/track").is_err());
+        assert!(super::validate_drm_url("https://w.soundcloud.com/player/?url=x").is_ok());
+        assert!(super::validate_drm_url("https://w.soundcloud.com:8443/player/?url=x").is_err());
+        assert!(super::validate_drm_url("https://soundcloud.com:9443/artist/track").is_err());
+    }
+
+    #[test]
+    fn webview_cookie_builder_handles_host_prefix_without_leading_dot() {
+        let host_cookie = super::build_cookie_for_webview("__Host-session".to_string(), "v1".to_string());
+        assert_eq!(host_cookie.domain(), Some("soundcloud.com"));
+        assert_eq!(host_cookie.path(), Some("/"));
+        assert_eq!(host_cookie.secure(), Some(true));
+
+        // `cookie::Cookie::domain()` strips leading dots per RFC 6265 §5.2.3, so verify the domain
+        // has no leading dot and retains path/secure attributes for both cookie forms.
+        let regular_cookie = super::build_cookie_for_webview("oauth_token".to_string(), "v2".to_string());
+        assert_eq!(regular_cookie.domain(), Some("soundcloud.com"));
+        assert_eq!(regular_cookie.path(), Some("/"));
+        assert_eq!(regular_cookie.secure(), Some(true));
     }
 }

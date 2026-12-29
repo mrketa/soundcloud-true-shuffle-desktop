@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,83 @@ const MAX_HELPER_STDOUT_BYTES: usize = 1024 * 1024;
 const MAX_HELPER_STDERR_BYTES: usize = 64 * 1024;
 const MAX_HELPER_STDERR_ERROR_CHARS: usize = 800;
 const WEBVIEW2_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const HELPER_TIMEOUT_GRACE_SECS: u64 = 15;
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn attach_child_to_kill_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    static KILL_JOB: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(job_raw) = *KILL_JOB.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            return None;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_err()
+        {
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        Some(job.0 as usize)
+    }) else {
+        return;
+    };
+    unsafe {
+        let job = HANDLE(job_raw as *mut _);
+        let proc_handle = HANDLE(child.as_raw_handle());
+        let _ = AssignProcessToJobObject(job, proc_handle);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_child_to_kill_job(_child: &Child) {}
+
+#[cfg(target_os = "linux")]
+fn configure_child_deathsig(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+    const SIGTERM: std::ffi::c_int = 15;
+    unsafe extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn getppid() -> i32;
+        fn raise(sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let parent_pid = unsafe { getppid() };
+    // Safety: pre_exec only invokes async-signal-safe syscalls (prctl, getppid, raise).
+    unsafe {
+        cmd.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGTERM as std::ffi::c_ulong) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if getppid() != parent_pid {
+                raise(SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_child_deathsig(_cmd: &mut Command) {}
+
+fn helper_wall_timeout(timeout_secs: u64) -> Duration {
+    Duration::from_secs(timeout_secs.max(10).saturating_add(HELPER_TIMEOUT_GRACE_SECS))
+}
 
 #[derive(Debug, Clone)]
 pub struct HelperRunResult {
@@ -143,13 +219,14 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             cmd.arg("--action-url").arg(url);
         }
         if let Some(t) = title {
-            cmd.arg("--window-title").arg(t);
+            cmd.arg(format!("--window-title={t}"));
         }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        configure_child_deathsig(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -158,6 +235,7 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
                 return Err(AuthError::Helper(format!("failed to spawn helper: {e}")));
             }
         };
+        attach_child_to_kill_job(&child);
 
         // Drain stdout and stderr concurrently with bounded buffers to prevent pipe deadlocks.
         let stdout_pipe = child.stdout.take();
@@ -203,6 +281,8 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
 
         let mut peak_new = 0usize;
         let mut last_poll: Option<Instant> = None;
+        let wall_timeout = helper_wall_timeout(timeout_secs);
+        let wall_deadline = Instant::now() + wall_timeout;
         let status = loop {
             if last_poll.is_none_or(|t| t.elapsed() >= WEBVIEW2_POLL_INTERVAL) {
                 last_poll = Some(Instant::now());
@@ -214,8 +294,23 @@ impl<S: CredentialStore> WindowsWebViewHelperLauncher<S> {
             }
             match child.try_wait() {
                 Ok(Some(exit)) => break exit,
-                Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+                Ok(None) => {
+                    if Instant::now() >= wall_deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_thread.join();
+                        let _ = stderr_thread.join();
+                        let _ = remove_dir_with_retries(&temp_dir);
+                        return Err(AuthError::Helper(format!(
+                            "sc-login-helper exceeded host timeout ({}s)",
+                            wall_timeout.as_secs()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
                 Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
                     let _ = remove_dir_with_retries(&temp_dir);
@@ -370,5 +465,12 @@ mod tests {
     fn tail_chars_keeps_suffix_without_splitting_utf8() {
         assert_eq!(tail_chars("  hello  ", 10), "hello");
         assert_eq!(tail_chars("abcäöü", 3), "äöü");
+    }
+
+    #[test]
+    fn helper_wall_timeout_floors_at_10s_plus_15s_grace() {
+        assert_eq!(helper_wall_timeout(0), Duration::from_secs(25));
+        assert_eq!(helper_wall_timeout(10), Duration::from_secs(25));
+        assert_eq!(helper_wall_timeout(60), Duration::from_secs(75));
     }
 }

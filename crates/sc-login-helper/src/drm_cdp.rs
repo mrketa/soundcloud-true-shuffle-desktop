@@ -1,7 +1,12 @@
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -24,6 +29,8 @@ const CDP_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CDP_CMD_QUEUE_CAPACITY: usize = 32;
 const CDP_HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const CDP_GRACEFUL_EXIT_WAIT: Duration = Duration::from_millis(400);
+const MAX_CDP_STDERR_LINE_BYTES: u64 = 16 * 1024;
+const MAX_PENDING_SET_COOKIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DrmBackendSelection {
@@ -246,18 +253,37 @@ pub(crate) fn parse_devtools_ws_url(line: &str) -> Option<(Url, u16)> {
     Some((url, port))
 }
 
+fn is_host_prefix_cookie(name: &str) -> bool {
+    name.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"__host-"))
+}
+
+pub(crate) fn build_cdp_cookie_param(name: &str, value: &str) -> Value {
+    if is_host_prefix_cookie(name) {
+        json!({
+            "name": name,
+            "value": value,
+            "url": "https://soundcloud.com/",
+            "path": "/",
+            "secure": true,
+        })
+    } else {
+        json!({
+            "name": name,
+            "value": value,
+            "domain": ".soundcloud.com",
+            "path": "/",
+            "secure": true,
+        })
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn build_cdp_cookies_payload(pairs: &[(String, String)]) -> Value {
     let cookies: Vec<Value> = pairs
         .iter()
-        .map(|(name, value)| {
-            json!({
-                "name": name,
-                "value": value,
-                "domain": ".soundcloud.com",
-                "path": "/",
-                "secure": true,
-            })
-        })
+        .map(|(name, value)| build_cdp_cookie_param(name, value))
         .collect();
     json!({ "cookies": cookies })
 }
@@ -327,6 +353,71 @@ fn configure_child_deathsig(cmd: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 fn configure_child_deathsig(_cmd: &mut Command) {}
 
+#[cfg(unix)]
+fn signal_process_group(pid: u32, sig: std::ffi::c_int) {
+    unsafe extern "C" {
+        fn killpg(pgrp: i32, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            let _ = killpg(pid as i32, sig);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_parent_exit_watcher(cmd_tx: mpsc::Sender<DrmCmd>, stop: Arc<AtomicBool>) {
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    let initial_ppid = unsafe { getppid() };
+    let _ = std::thread::Builder::new()
+        .name("sc-drm-parent-watch".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop.load(Ordering::Acquire) || cmd_tx.is_closed() {
+                    break;
+                }
+                let ppid = unsafe { getppid() };
+                if ppid != initial_ppid || ppid <= 1 {
+                    let _ = cmd_tx.blocking_send(DrmCmd::Quit);
+                    break;
+                }
+            }
+        });
+}
+
+fn read_stderr_line_capped<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> Option<String> {
+    buf.clear();
+    loop {
+        match reader.by_ref().take(MAX_CDP_STDERR_LINE_BYTES).read_until(b'\n', buf) {
+            Ok(0) => return None,
+            Ok(_) => return Some(String::from_utf8_lossy(buf).into_owned()),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                // Keep draining until true EOF on non-interrupted transient read errors.
+                buf.clear();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn is_fatal_cdp_error(code: i64, message: &str) -> bool {
+    if code == -32001 {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session with given id not found")
+        || lower.contains("target closed")
+        || lower.contains("target crashed")
+        || lower.contains("session closed")
+        || lower.contains("inspected target navigated or closed")
+        || lower.contains("detached")
+        || lower.contains("browser has been closed")
+}
+
 fn remove_dir_with_retries(path: &Path) {
     for attempt in 0..10 {
         if !path.exists() || std::fs::remove_dir_all(path).is_ok() {
@@ -347,6 +438,7 @@ struct ChromiumChildGuard {
 impl ChromiumChildGuard {
     fn wait_graceful_or_kill(&mut self, wait_dur: Duration) {
         if let Some(mut child) = self.child.take() {
+            let pid = child.id();
             let deadline = Instant::now() + wait_dur;
             loop {
                 match child.try_wait() {
@@ -355,6 +447,22 @@ impl ChromiumChildGuard {
                         std::thread::sleep(Duration::from_millis(15));
                     }
                     _ => {
+                        #[cfg(unix)]
+                        {
+                            const SIGTERM: std::ffi::c_int = 15;
+                            const SIGKILL: std::ffi::c_int = 9;
+                            signal_process_group(pid, SIGTERM);
+                            let term_deadline = Instant::now() + Duration::from_millis(150);
+                            while Instant::now() < term_deadline {
+                                if matches!(child.try_wait(), Ok(Some(_))) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            signal_process_group(pid, SIGKILL);
+                        }
+                        #[cfg(not(unix))]
+                        let _ = pid;
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
@@ -369,6 +477,11 @@ impl Drop for ChromiumChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             if matches!(child.try_wait(), Ok(None)) {
+                #[cfg(unix)]
+                {
+                    const SIGKILL: std::ffi::c_int = 9;
+                    signal_process_group(child.id(), SIGKILL);
+                }
                 let _ = child.kill();
             }
             let _ = child.wait();
@@ -468,7 +581,7 @@ impl CdpClient {
         session_id: Option<&str>,
         method: &str,
         params: Value,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let id = self.alloc_id();
         let mut msg = json!({
             "id": id,
@@ -483,263 +596,42 @@ impl CdpClient {
             .await
             .context("CDP notify send timed out")?
             .context("CDP notify send failed")?;
-        Ok(())
+        Ok(id)
     }
 
     async fn eval_js(&mut self, session_id: &str, expression: &str) -> Result<()> {
-        self.send_notify(
-            Some(session_id),
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "awaitPromise": false,
-                "returnByValue": false,
-            }),
-        )
-        .await
+        let _ = self
+            .send_notify(
+                Some(session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "awaitPromise": false,
+                    "returnByValue": false,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn navigate(&mut self, session_id: &str, url: &str) -> Result<()> {
-        self.send_notify(Some(session_id), "Page.navigate", json!({ "url": url }))
-            .await
+        let _ = self
+            .send_notify(Some(session_id), "Page.navigate", json!({ "url": url }))
+            .await?;
+        Ok(())
     }
 }
 
-pub(crate) fn try_run_drm_player_cdp(
-    user_data_dir: &Path,
-    owns_user_data_dir: bool,
-    chrome_path: &Path,
-    browser_label: &'static str,
-    forced_cdp: bool,
-) -> Result<()> {
-    let mut cmd = Command::new(chrome_path);
-    cmd.args(build_chromium_args(user_data_dir))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    configure_child_deathsig(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to launch Chromium binary {}", chrome_path.display()))?;
-    attach_child_to_kill_job(&child);
-
-    let stderr = child.stderr.take();
-    let mut guard = ChromiumChildGuard {
-        child: Some(child),
-        user_data_dir: user_data_dir.to_path_buf(),
-        owns_user_data_dir,
-    };
-
-    let (ws_tx, ws_rx) = oneshot::channel::<Result<(Url, u16)>>();
-    if let Some(err_pipe) = stderr {
-        let _ = std::thread::Builder::new()
-            .name("sc-drm-cdp-stderr".to_string())
-            .spawn(move || {
-                let mut reader = BufReader::new(err_pipe);
-                let mut line = String::new();
-                let mut sender = Some(ws_tx);
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Some(parsed) = parse_devtools_ws_url(&line)
-                                && let Some(tx) = sender.take()
-                            {
-                                let _ = tx.send(Ok(parsed));
-                            }
-                            #[cfg(debug_assertions)]
-                            {
-                                let trimmed = line.trim();
-                                if !trimmed.is_empty() {
-                                    eprintln!("[drm-cdp-stderr] {trimmed}");
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(tx) = sender.take() {
-                    let _ = tx.send(Err(anyhow::anyhow!(
-                        "Chromium exited before reporting DevTools WebSocket URL"
-                    )));
-                }
-            });
-    } else {
-        let _ = ws_tx.send(Err(anyhow::anyhow!("Chromium stderr pipe unavailable")));
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to build Tokio runtime for CDP DRM controller")?;
-
-    let outcome = rt.block_on(async {
-        let (ws_url, port) = timeout(CDP_STARTUP_TIMEOUT, ws_rx)
-            .await
-            .context("timed out waiting for Chromium DevTools endpoint")?
-            .context("Chromium DevTools channel dropped")??;
-
-        let tcp = timeout(
-            CDP_STARTUP_TIMEOUT,
-            TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
-        )
-        .await
-        .context("timed out connecting to Chromium CDP port")?
-        .context("failed to connect to Chromium CDP port")?;
-        let _ = tcp.set_nodelay(true);
-
-        let (ws_stream, _) = timeout(
-            CDP_STARTUP_TIMEOUT,
-            tokio_tungstenite::client_async(ws_url.as_str(), tcp),
-        )
-        .await
-        .context("CDP WebSocket handshake timed out")?
-        .context("CDP WebSocket handshake failed")?;
-
-        let mut client = CdpClient {
-            ws: ws_stream,
-            next_id: 1,
-        };
-
-        let targets = client
-            .send_call(None, "Target.getTargets", json!({}))
-            .await?;
-        let existing_page = targets
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter().find(|t| {
-                    t.get("type").and_then(Value::as_str) == Some("page")
-                        && t.get("targetId").and_then(Value::as_str).is_some()
-                })
-            })
-            .and_then(|t| t.get("targetId").and_then(Value::as_str))
-            .map(ToOwned::to_owned);
-
-        let target_id = if let Some(id) = existing_page {
-            id
-        } else {
-            let created = client
-                .send_call(
-                    None,
-                    "Target.createTarget",
-                    json!({ "url": "about:blank" }),
-                )
-                .await?;
-            created
-                .get("targetId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .context("Target.createTarget did not return targetId")?
-        };
-
-        let attached = client
-            .send_call(
-                None,
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-            )
-            .await?;
-        let session_id = attached
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .context("Target.attachToTarget did not return sessionId")?;
-
-        client
-            .send_call(Some(&session_id), "Page.enable", json!({}))
-            .await?;
-        client
-            .send_call(Some(&session_id), "Runtime.enable", json!({}))
-            .await?;
-        client
-            .send_call(Some(&session_id), "Network.enable", json!({}))
-            .await?;
-        client
-            .send_call(
-                Some(&session_id),
-                "Network.setBlockedURLs",
-                json!({ "urls": DRM_BLOCKED_TRACKER_PATTERNS }),
-            )
-            .await?;
-        client
-            .send_call(
-                Some(&session_id),
-                "Runtime.addBinding",
-                json!({ "name": "__scDrmPostIpc" }),
-            )
-            .await?;
-        client
-            .send_call(
-                Some(&session_id),
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": DRM_BRIDGE_SCRIPT }),
-            )
-            .await?;
-
-        let cookie_pairs = load_session_cookie_pairs();
-        if !cookie_pairs.is_empty() {
-            client
-                .send_call(
-                    Some(&session_id),
-                    "Network.setCookies",
-                    build_cdp_cookies_payload(&cookie_pairs),
-                )
-                .await?;
-        }
-
-        client
-            .send_call(
-                Some(&session_id),
-                "Page.navigate",
-                json!({ "url": "about:blank" }),
-            )
-            .await?;
-
-        // Emit ready only after CDP initialization completely succeeded.
-        emit_drm_stdout(&json!({
-            "type": "ready",
-            "backend": "cdp",
-            "browser": browser_label,
-        }));
-
-        let run_res = run_cdp_event_loop(
-            &mut client,
-            &session_id,
-            &target_id,
-            &mut guard,
-        )
-        .await;
-        Ok::<Result<()>, anyhow::Error>(run_res)
-    });
-
-    match outcome {
-        Ok(post_ready_res) => post_ready_res,
-        Err(startup_err) => {
-            drop(guard);
-            if forced_cdp {
-                Err(startup_err)
-            } else {
-                Err(anyhow::anyhow!("CDP_STARTUP_FAILED: {startup_err:#}"))
-            }
-        }
-    }
+enum StartupOutcome {
+    Quit,
+    Ready {
+        client: CdpClient,
+        session_id: String,
+        target_id: String,
+    },
 }
 
-async fn run_cdp_event_loop(
-    client: &mut CdpClient,
-    session_id: &str,
-    target_id: &str,
-    guard: &mut ChromiumChildGuard,
-) -> Result<()> {
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DrmCmd>(CDP_CMD_QUEUE_CAPACITY);
+fn spawn_stdin_watcher(cmd_tx: mpsc::Sender<DrmCmd>) {
     let _ = std::thread::Builder::new()
         .name("sc-drm-cdp-stdin".to_string())
         .spawn(move || {
@@ -772,16 +664,548 @@ async fn run_cdp_event_loop(
             }
             let _ = cmd_tx.blocking_send(DrmCmd::Quit);
         });
+}
 
+async fn wait_for_startup_quit(
+    cmd_rx: &mut mpsc::Receiver<DrmCmd>,
+    pending_cmds: &mut VecDeque<DrmCmd>,
+) {
+    loop {
+        match cmd_rx.recv().await {
+            None | Some(DrmCmd::Quit) => return,
+            Some(cmd) => {
+                if pending_cmds.len() < CDP_CMD_QUEUE_CAPACITY {
+                    pending_cmds.push_back(cmd);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn try_run_drm_player_cdp(
+    user_data_dir: &Path,
+    owns_user_data_dir: bool,
+    chrome_path: &Path,
+    browser_label: &'static str,
+    forced_cdp: bool,
+) -> Result<()> {
+    // Spawn stdin EOF/Quit watcher BEFORE CDP startup so shutdown aborts startup cleanly.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DrmCmd>(CDP_CMD_QUEUE_CAPACITY);
+    #[cfg(target_os = "macos")]
+    let parent_watch_stop = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    spawn_parent_exit_watcher(cmd_tx.clone(), Arc::clone(&parent_watch_stop));
+    spawn_stdin_watcher(cmd_tx);
+
+    let mut pending_cmds = VecDeque::new();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, DrmCmd::Quit) {
+            #[cfg(target_os = "macos")]
+            parent_watch_stop.store(true, Ordering::Release);
+            if owns_user_data_dir {
+                remove_dir_with_retries(user_data_dir);
+            }
+            return Ok(());
+        }
+        if pending_cmds.len() < CDP_CMD_QUEUE_CAPACITY {
+            pending_cmds.push_back(cmd);
+        }
+    }
+
+    let mut cmd = Command::new(chrome_path);
+    cmd.args(build_chromium_args(user_data_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    configure_child_deathsig(&mut cmd);
+
+    let mut child = match cmd
+        .spawn()
+        .with_context(|| format!("failed to launch Chromium binary {}", chrome_path.display()))
+    {
+        Ok(c) => c,
+        Err(err) => {
+            #[cfg(target_os = "macos")]
+            parent_watch_stop.store(true, Ordering::Release);
+            if owns_user_data_dir {
+                remove_dir_with_retries(user_data_dir);
+            }
+            return Err(err);
+        }
+    };
+    attach_child_to_kill_job(&child);
+
+    let stderr = child.stderr.take();
+    let mut guard = ChromiumChildGuard {
+        child: Some(child),
+        user_data_dir: user_data_dir.to_path_buf(),
+        owns_user_data_dir,
+    };
+
+    let (ws_tx, ws_rx) = oneshot::channel::<Result<(Url, u16)>>();
+    if let Some(err_pipe) = stderr {
+        let _ = std::thread::Builder::new()
+            .name("sc-drm-cdp-stderr".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(err_pipe);
+                let mut buf = Vec::with_capacity(512);
+                let mut sender = Some(ws_tx);
+                while let Some(line) = read_stderr_line_capped(&mut reader, &mut buf) {
+                    if let Some(parsed) = parse_devtools_ws_url(&line)
+                        && let Some(tx) = sender.take()
+                    {
+                        let _ = tx.send(Ok(parsed));
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            eprintln!("[drm-cdp-stderr] {trimmed}");
+                        }
+                    }
+                }
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "Chromium exited before reporting DevTools WebSocket URL"
+                    )));
+                }
+            });
+    } else {
+        let _ = ws_tx.send(Err(anyhow::anyhow!("Chromium stderr pipe unavailable")));
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime for CDP DRM controller")?;
+
+    let outcome: Result<Result<()>> = rt.block_on(async {
+        let startup_res: Result<StartupOutcome> = async {
+            let startup_fut = async {
+                let (ws_url, port) = timeout(CDP_STARTUP_TIMEOUT, ws_rx)
+                    .await
+                    .context("timed out waiting for Chromium DevTools endpoint")?
+                    .context("Chromium DevTools channel dropped")??;
+
+                let tcp = timeout(
+                    CDP_STARTUP_TIMEOUT,
+                    TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+                )
+                .await
+                .context("timed out connecting to Chromium CDP port")?
+                .context("failed to connect to Chromium CDP port")?;
+                let _ = tcp.set_nodelay(true);
+
+                let (ws_stream, _) = timeout(
+                    CDP_STARTUP_TIMEOUT,
+                    tokio_tungstenite::client_async(ws_url.as_str(), tcp),
+                )
+                .await
+                .context("CDP WebSocket handshake timed out")?
+                .context("CDP WebSocket handshake failed")?;
+
+                let mut client = CdpClient {
+                    ws: ws_stream,
+                    next_id: 1,
+                };
+
+                client
+                    .send_call(
+                        None,
+                        "Target.setDiscoverTargets",
+                        json!({ "discover": true }),
+                    )
+                    .await?;
+
+                let targets = client
+                    .send_call(None, "Target.getTargets", json!({}))
+                    .await?;
+                let existing_page = targets
+                    .get("targetInfos")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find(|t| {
+                            t.get("type").and_then(Value::as_str) == Some("page")
+                                && t.get("targetId").and_then(Value::as_str).is_some()
+                        })
+                    })
+                    .and_then(|t| t.get("targetId").and_then(Value::as_str))
+                    .map(ToOwned::to_owned);
+
+                let target_id = if let Some(id) = existing_page {
+                    id
+                } else {
+                    let created = client
+                        .send_call(
+                            None,
+                            "Target.createTarget",
+                            json!({ "url": "about:blank" }),
+                        )
+                        .await?;
+                    created
+                        .get("targetId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .context("Target.createTarget did not return targetId")?
+                };
+
+                let attached = client
+                    .send_call(
+                        None,
+                        "Target.attachToTarget",
+                        json!({ "targetId": target_id, "flatten": true }),
+                    )
+                    .await?;
+                let session_id = attached
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .context("Target.attachToTarget did not return sessionId")?;
+
+                client
+                    .send_call(Some(&session_id), "Inspector.enable", json!({}))
+                    .await?;
+                client
+                    .send_call(Some(&session_id), "Page.enable", json!({}))
+                    .await?;
+                client
+                    .send_call(Some(&session_id), "Runtime.enable", json!({}))
+                    .await?;
+                client
+                    .send_call(Some(&session_id), "Network.enable", json!({}))
+                    .await?;
+                client
+                    .send_call(
+                        Some(&session_id),
+                        "Network.setBlockedURLs",
+                        json!({ "urls": DRM_BLOCKED_TRACKER_PATTERNS }),
+                    )
+                    .await?;
+                client
+                    .send_call(
+                        Some(&session_id),
+                        "Runtime.addBinding",
+                        json!({ "name": "__scDrmPostIpc" }),
+                    )
+                    .await?;
+                client
+                    .send_call(
+                        Some(&session_id),
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": DRM_BRIDGE_SCRIPT }),
+                    )
+                    .await?;
+
+                let cookie_pairs = load_session_cookie_pairs();
+                for (name, value) in &cookie_pairs {
+                    let param = build_cdp_cookie_param(name, value);
+                    match client
+                        .send_call(Some(&session_id), "Network.setCookie", param)
+                        .await
+                    {
+                        Ok(val) => {
+                            if val.get("success").and_then(Value::as_bool) == Some(false) {
+                                eprintln!(
+                                    "Warning: CDP Network.setCookie rejected cookie '{name}'"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg.contains("CDP error in Network.setCookie") {
+                                eprintln!(
+                                    "Warning: CDP Network.setCookie failed for cookie '{name}': {msg}"
+                                );
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+
+                client
+                    .send_call(
+                        Some(&session_id),
+                        "Page.navigate",
+                        json!({ "url": "about:blank" }),
+                    )
+                    .await?;
+
+                Ok(StartupOutcome::Ready {
+                    client,
+                    session_id,
+                    target_id,
+                })
+            };
+
+            tokio::select! {
+                _ = wait_for_startup_quit(&mut cmd_rx, &mut pending_cmds) => {
+                    Ok(StartupOutcome::Quit)
+                }
+                res = startup_fut => res,
+            }
+        }
+        .await;
+
+        let StartupOutcome::Ready {
+            mut client,
+            session_id,
+            target_id,
+        } = startup_res?
+        else {
+            return Ok(Ok(()));
+        };
+
+        // Emit ready only after CDP initialization completely succeeded.
+        emit_drm_stdout(&json!({
+            "type": "ready",
+            "backend": "cdp",
+            "browser": browser_label,
+        }));
+
+        let run_res = run_cdp_event_loop(
+            &mut client,
+            &session_id,
+            &target_id,
+            &mut guard,
+            &mut cmd_rx,
+            pending_cmds,
+        )
+        .await;
+        Ok::<Result<()>, anyhow::Error>(run_res)
+    });
+
+    #[cfg(target_os = "macos")]
+    parent_watch_stop.store(true, Ordering::Release);
+
+    match outcome {
+        Ok(post_ready_res) => post_ready_res,
+        Err(startup_err) => {
+            drop(guard);
+            if forced_cdp {
+                Err(startup_err)
+            } else {
+                Err(anyhow::anyhow!("CDP_STARTUP_FAILED: {startup_err:#}"))
+            }
+        }
+    }
+}
+
+async fn run_cdp_event_loop(
+    client: &mut CdpClient,
+    session_id: &str,
+    target_id: &str,
+    guard: &mut ChromiumChildGuard,
+    cmd_rx: &mut mpsc::Receiver<DrmCmd>,
+    mut pending_cmds: VecDeque<DrmCmd>,
+) -> Result<()> {
     let mut state = CdpPlaybackState::default();
+    let mut pending_set_cookies: HashMap<u64, String> = HashMap::new();
     let mut health_tick = tokio::time::interval(CDP_HEALTH_INTERVAL);
     health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        tokio::select! {
-            maybe_cmd = cmd_rx.recv() => {
-                let cmd = maybe_cmd.unwrap_or(DrmCmd::Quit);
-                match cmd {
+        let next_cmd = if let Some(cmd) = pending_cmds.pop_front() {
+            Some(cmd)
+        } else {
+            tokio::select! {
+                maybe_cmd = cmd_rx.recv() => Some(maybe_cmd.unwrap_or(DrmCmd::Quit)),
+                incoming = client.ws.next() => {
+                    match incoming {
+                        Some(Ok(Message::Text(raw))) => {
+                            let Ok(msg) = serde_json::from_str::<Value>(raw.as_str()) else {
+                                continue;
+                            };
+                            if let Some(err_obj) = msg.get("error") {
+                                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(0);
+                                let message = err_obj.get("message").and_then(Value::as_str).unwrap_or("");
+                                let resp_id = msg.get("id").and_then(Value::as_u64);
+                                if is_fatal_cdp_error(code, message) {
+                                    emit_drm_stdout(&json!({
+                                        "type": "error",
+                                        "gen": state.active_gen,
+                                        "message": format!("CDP session error ({code}): {message}"),
+                                    }));
+                                    bail!("Fatal CDP session error ({code}): {message}");
+                                }
+                                if let Some(cookie_name) = resp_id.and_then(|id| pending_set_cookies.remove(&id)) {
+                                    eprintln!("Warning: CDP Network.setCookie failed for cookie '{cookie_name}': {err_obj}");
+                                    continue;
+                                }
+                                eprintln!("Warning: CDP error response ({code}): {message}");
+                                continue;
+                            }
+                            if let Some(resp_id) = msg.get("id").and_then(Value::as_u64) {
+                                if let Some(cookie_name) = pending_set_cookies.remove(&resp_id)
+                                    && msg
+                                        .get("result")
+                                        .and_then(|r| r.get("success"))
+                                        .and_then(Value::as_bool)
+                                        == Some(false)
+                                {
+                                    eprintln!("Warning: CDP Network.setCookie rejected cookie '{cookie_name}'");
+                                }
+                                continue;
+                            }
+                            let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let params = msg.get("params").unwrap_or(&Value::Null);
+                            match method {
+                                "Runtime.bindingCalled" => {
+                                    if params.get("name").and_then(Value::as_str) != Some("__scDrmPostIpc") {
+                                        continue;
+                                    }
+                                    let Some(payload) = params.get("payload").and_then(Value::as_str) else {
+                                        continue;
+                                    };
+                                    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+                                        continue;
+                                    };
+                                    match val.get("type").and_then(Value::as_str) {
+                                        Some("page_ready") => {
+                                            let href = val.get("href").and_then(Value::as_str).unwrap_or("");
+                                            #[cfg(debug_assertions)]
+                                            eprintln!("[drm-cdp] page_ready href={href}");
+                                            if state.active_gen > 0
+                                                && page_ready_matches_active_url(href, &state.active_url)
+                                            {
+                                                let exp_ms = state.active_expected_duration_ms.unwrap_or(0);
+                                                let js = format!(
+                                                    "window.__scDrmBridge && window.__scDrmBridge.configure({}, {:.4}, {}, true, {}, {exp_ms});",
+                                                    state.active_gen,
+                                                    state.desired_volume,
+                                                    state.desired_muted,
+                                                    state.active_is_cue
+                                                );
+                                                let _ = client.eval_js(session_id, &js).await;
+                                            }
+                                        }
+                                        Some("blank_ready") => {}
+                                        Some("trim_ram") => {
+                                            trim_own_process_tree_working_set();
+                                        }
+                                        Some("cued") => {
+                                            if let Some(gen_val) = val.get("gen").and_then(Value::as_u64) {
+                                                state.cued_gen = gen_val;
+                                            }
+                                            emit_drm_stdout(&val);
+                                            trim_own_process_tree_working_set();
+                                        }
+                                        Some("debug") => {
+                                            #[cfg(debug_assertions)]
+                                            eprintln!(
+                                                "[drm-cdp] {}",
+                                                val.get("msg").and_then(Value::as_str).unwrap_or("")
+                                            );
+                                        }
+                                        Some("state") | Some("ended") | Some("fade_out_done") | Some("error") => {
+                                            emit_drm_stdout(&val);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                "Inspector.targetCrashed" => {
+                                    emit_drm_stdout(&json!({
+                                        "type": "error",
+                                        "gen": state.active_gen,
+                                        "message": "DRM browser tab crashed",
+                                    }));
+                                    bail!("DRM browser tab crashed");
+                                }
+                                "Target.targetCrashed" => {
+                                    if params
+                                        .get("targetId")
+                                        .and_then(Value::as_str)
+                                        .is_none_or(|id| id == target_id)
+                                    {
+                                        emit_drm_stdout(&json!({
+                                            "type": "error",
+                                            "gen": state.active_gen,
+                                            "message": "DRM browser tab crashed",
+                                        }));
+                                        bail!("DRM browser tab crashed");
+                                    }
+                                }
+                                "Target.detachedFromTarget" => {
+                                    if params.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                                        || params.get("targetId").and_then(Value::as_str) == Some(target_id)
+                                    {
+                                        emit_drm_stdout(&json!({
+                                            "type": "error",
+                                            "gen": state.active_gen,
+                                            "message": "DRM browser target detached",
+                                        }));
+                                        bail!("DRM browser target detached");
+                                    }
+                                }
+                                "Target.targetDestroyed" => {
+                                    if params.get("targetId").and_then(Value::as_str) == Some(target_id) {
+                                        emit_drm_stdout(&json!({
+                                            "type": "error",
+                                            "gen": state.active_gen,
+                                            "message": "DRM browser target destroyed",
+                                        }));
+                                        bail!("DRM browser target destroyed");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            let _ = timeout(
+                                Duration::from_secs(2),
+                                client.ws.send(Message::Pong(data)),
+                            )
+                            .await;
+                        }
+                        Some(Ok(Message::Close(_))) | None => {
+                            bail!("Chromium CDP connection closed unexpectedly");
+                        }
+                        Some(Err(err)) => {
+                            return Err(err).context("Chromium CDP WebSocket read error");
+                        }
+                        _ => {}
+                    }
+                    None
+                }
+                _ = health_tick.tick() => {
+                    if let Some(child) = guard.child.as_mut() {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                emit_drm_stdout(&json!({
+                                    "type": "error",
+                                    "gen": state.active_gen,
+                                    "message": format!("DRM browser exited unexpectedly ({status})"),
+                                }));
+                                bail!("Chromium exited unexpectedly ({status})");
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                bail!("failed checking Chromium process status: {err}");
+                            }
+                        }
+                    }
+                    None
+                }
+            }
+        };
+
+        let Some(cmd) = next_cmd else {
+            continue;
+        };
+        match cmd {
                     DrmCmd::Load {
                         url,
                         playback_gen,
@@ -953,12 +1377,22 @@ async fn run_cdp_event_loop(
                     }
                     DrmCmd::RefreshCookies => {
                         let pairs = load_session_cookie_pairs();
-                        if !pairs.is_empty() {
-                            let _ = client.send_notify(
-                                Some(session_id),
-                                "Network.setCookies",
-                                build_cdp_cookies_payload(&pairs),
-                            ).await;
+                        if pending_set_cookies.len() > MAX_PENDING_SET_COOKIES {
+                            pending_set_cookies.clear();
+                        }
+                        for (name, value) in pairs {
+                            let param = build_cdp_cookie_param(&name, &value);
+                            match client
+                                .send_notify(Some(session_id), "Network.setCookie", param)
+                                .await
+                            {
+                                Ok(id) => {
+                                    pending_set_cookies.insert(id, name);
+                                }
+                                Err(err) => {
+                                    return Err(err).context("CDP Network.setCookie notify failed");
+                                }
+                            }
                         }
                     }
                     DrmCmd::Quit => {
@@ -972,122 +1406,6 @@ async fn run_cdp_event_loop(
                         guard.wait_graceful_or_kill(CDP_GRACEFUL_EXIT_WAIT);
                         return Ok(());
                     }
-                }
-            }
-            incoming = client.ws.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(raw))) => {
-                        let Ok(msg) = serde_json::from_str::<Value>(raw.as_str()) else {
-                            continue;
-                        };
-                        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let params = msg.get("params").unwrap_or(&Value::Null);
-                        match method {
-                            "Runtime.bindingCalled" => {
-                                if params.get("name").and_then(Value::as_str) != Some("__scDrmPostIpc") {
-                                    continue;
-                                }
-                                let Some(payload) = params.get("payload").and_then(Value::as_str) else {
-                                    continue;
-                                };
-                                let Ok(val) = serde_json::from_str::<Value>(payload) else {
-                                    continue;
-                                };
-                                match val.get("type").and_then(Value::as_str) {
-                                    Some("page_ready") => {
-                                        let href = val.get("href").and_then(Value::as_str).unwrap_or("");
-                                        #[cfg(debug_assertions)]
-                                        eprintln!("[drm-cdp] page_ready href={href}");
-                                        if state.active_gen > 0
-                                            && page_ready_matches_active_url(href, &state.active_url)
-                                        {
-                                            let exp_ms = state.active_expected_duration_ms.unwrap_or(0);
-                                            let js = format!(
-                                                "window.__scDrmBridge && window.__scDrmBridge.configure({}, {:.4}, {}, true, {}, {exp_ms});",
-                                                state.active_gen,
-                                                state.desired_volume,
-                                                state.desired_muted,
-                                                state.active_is_cue
-                                            );
-                                            let _ = client.eval_js(session_id, &js).await;
-                                        }
-                                    }
-                                    Some("blank_ready") => {}
-                                    Some("trim_ram") => {
-                                        trim_own_process_tree_working_set();
-                                    }
-                                    Some("cued") => {
-                                        if let Some(gen_val) = val.get("gen").and_then(Value::as_u64) {
-                                            state.cued_gen = gen_val;
-                                        }
-                                        emit_drm_stdout(&val);
-                                        trim_own_process_tree_working_set();
-                                    }
-                                    Some("debug") => {
-                                        #[cfg(debug_assertions)]
-                                        eprintln!(
-                                            "[drm-cdp] {}",
-                                            val.get("msg").and_then(Value::as_str).unwrap_or("")
-                                        );
-                                    }
-                                    Some("state") | Some("ended") | Some("fade_out_done") | Some("error") => {
-                                        emit_drm_stdout(&val);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            "Inspector.targetCrashed" => {
-                                emit_drm_stdout(&json!({
-                                    "type": "error",
-                                    "gen": state.active_gen,
-                                    "message": "DRM browser tab crashed",
-                                }));
-                                bail!("DRM browser tab crashed");
-                            }
-                            "Target.targetDestroyed" => {
-                                if params.get("targetId").and_then(Value::as_str) == Some(target_id) {
-                                    bail!("DRM browser target destroyed");
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        let _ = timeout(
-                            Duration::from_secs(2),
-                            client.ws.send(Message::Pong(data)),
-                        )
-                        .await;
-                    }
-                    Some(Ok(Message::Close(_))) | None => {
-                        bail!("Chromium CDP connection closed unexpectedly");
-                    }
-                    Some(Err(err)) => {
-                        return Err(err).context("Chromium CDP WebSocket read error");
-                    }
-                    _ => {}
-                }
-            }
-            _ = health_tick.tick() => {
-                if let Some(child) = guard.child.as_mut() {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            emit_drm_stdout(&json!({
-                                "type": "error",
-                                "gen": state.active_gen,
-                                "message": format!("DRM browser exited unexpectedly ({status})"),
-                            }));
-                            bail!("Chromium exited unexpectedly ({status})");
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            bail!("failed checking Chromium process status: {err}");
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -1188,16 +1506,42 @@ mod tests {
         let pairs = vec![
             ("oauth_token".to_string(), "tok-123".to_string()),
             ("datadome".to_string(), "dd-456".to_string()),
+            ("__Host-session".to_string(), "hs-789".to_string()),
+            ("__host-lower".to_string(), "hl-000".to_string()),
         ];
         let payload = build_cdp_cookies_payload(&pairs);
         let cookies = payload["cookies"].as_array().expect("cookies array");
-        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies.len(), 4);
         assert_eq!(cookies[0]["name"], "oauth_token");
         assert_eq!(cookies[0]["value"], "tok-123");
         assert_eq!(cookies[0]["domain"], ".soundcloud.com");
+        assert!(cookies[0].get("url").is_none());
         assert_eq!(cookies[0]["path"], "/");
         assert_eq!(cookies[0]["secure"], true);
         assert_eq!(cookies[1]["name"], "datadome");
         assert_eq!(cookies[1]["value"], "dd-456");
+
+        for idx in [2usize, 3usize] {
+            assert!(cookies[idx].get("domain").is_none());
+            assert_eq!(cookies[idx]["url"], "https://soundcloud.com/");
+            assert_eq!(cookies[idx]["path"], "/");
+            assert_eq!(cookies[idx]["secure"], true);
+        }
+    }
+
+    #[test]
+    fn stderr_reader_handles_invalid_utf8_and_fatal_error_detection() {
+        let raw: &[u8] = b"prefix \xff\xfe bad\nDevTools listening on ws://127.0.0.1:45123/devtools/browser/x\n";
+        let mut reader = BufReader::new(raw);
+        let mut buf = Vec::new();
+        let line1 = read_stderr_line_capped(&mut reader, &mut buf).expect("first line");
+        assert!(line1.contains("prefix"));
+        let line2 = read_stderr_line_capped(&mut reader, &mut buf).expect("second line");
+        assert_eq!(parse_devtools_ws_url(&line2).map(|(_, p)| p), Some(45123));
+        assert!(read_stderr_line_capped(&mut reader, &mut buf).is_none());
+
+        assert!(is_fatal_cdp_error(-32001, "Session with given id not found."));
+        assert!(is_fatal_cdp_error(-32000, "Target closed"));
+        assert!(!is_fatal_cdp_error(-32602, "Invalid cookie fields"));
     }
 }
