@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use iced::mouse;
-use iced::widget::canvas::{Frame, Geometry, Path, Program, Stroke};
+use iced::widget::canvas::{Frame, Geometry, LineCap, Path, Program, Stroke};
 use iced::widget::image;
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
@@ -423,6 +423,7 @@ pub enum UiIconKind {
     SidebarExpand,
     Copy,
     Filter,
+    Alert,
 }
 
 /// Crisp hairline UI and window-chrome vector icons.
@@ -885,6 +886,26 @@ impl<M> Program<M> for UiIcon {
                         Point::new(cx + s * 0.10, cy + s * 0.22),
                     ),
                     stroke,
+                );
+            }
+            UiIconKind::Alert => {
+                frame.stroke(
+                    &Path::circle(Point::new(cx, cy), s * 0.37),
+                    Stroke::default().with_color(self.color).with_width(1.4),
+                );
+                frame.stroke(
+                    &Path::line(
+                        Point::new(cx, cy - s * 0.18),
+                        Point::new(cx, cy + s * 0.05),
+                    ),
+                    Stroke::default()
+                        .with_color(self.color)
+                        .with_width(1.55)
+                        .with_line_cap(LineCap::Round),
+                );
+                frame.fill(
+                    &Path::circle(Point::new(cx, cy + s * 0.19), (s * 0.062).max(0.95)),
+                    self.color,
                 );
             }
         }

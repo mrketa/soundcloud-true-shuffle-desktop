@@ -379,6 +379,10 @@ pub enum Message {
     CopyDiagnosticReport,
     OpenLogsFolder,
     ReportBugOnGithub,
+    ToggleErrorPopover,
+    CloseErrorPopover,
+    AcknowledgeErrors,
+    IgnoreOverlayClick,
 
     // Virtualization scroll offsets
     MainListScrolled(Viewport),
@@ -740,6 +744,9 @@ pub struct App {
     last_script_auto_level: bool,
     last_script_progress_push: Instant,
     last_script_ui_refresh: Instant,
+    acknowledged_error_count: u64,
+    error_popover_open: bool,
+    last_logged_script_errors: std::collections::HashMap<String, String>,
 }
 
 fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
@@ -960,6 +967,9 @@ impl App {
             last_script_auto_level: initial_script_auto_level,
             last_script_progress_push: Instant::now(),
             last_script_ui_refresh: Instant::now(),
+            acknowledged_error_count: 0,
+            error_popover_open: false,
+            last_logged_script_errors: std::collections::HashMap::new(),
         };
 
         if let Some(platform) = &app.platform {
@@ -1087,6 +1097,7 @@ impl App {
                 self.main_scroll_y = 0.0;
                 self.queue_scroll_y = 0.0;
                 self.context_menu = None;
+                self.error_popover_open = false;
                 self.is_maximized = false;
                 self.is_fullscreen = false;
                 window::size(id).map(move |size| Message::WindowResized(id, size))
@@ -1104,6 +1115,7 @@ impl App {
                             *g = None;
                         }
                         self.context_menu = None;
+                        self.error_popover_open = false;
                         self.main_scroll_y = 0.0;
                         self.queue_scroll_y = 0.0;
                         return window::close(id);
@@ -1119,6 +1131,7 @@ impl App {
             Message::WindowResized(id, size) => {
                 if Some(id) == self.main_window {
                     self.context_menu = None;
+                    self.error_popover_open = false;
                     self.window_size = size;
                     self.main_viewport_h = (size.height - 230.0).max(200.0);
                     self.queue_viewport_h = (size.height - 290.0).max(200.0);
@@ -1208,7 +1221,7 @@ impl App {
                 self.script_manager.set_rt_handle(handle.clone());
                 self.script_manager
                     .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
-                self.script_ui = self.script_manager.ui_snapshot();
+                self.sync_script_ui_snapshot();
                 self.push_script_state_and_event(None);
                 if self.settings.script_api_server_enabled {
                     self.start_companion_server();
@@ -1383,6 +1396,7 @@ impl App {
             }
             Message::SelectNav(nav) => {
                 self.context_menu = None;
+                self.error_popover_open = false;
                 self.list_filter.clear();
                 self.list_filter_open = false;
                 self.track_sort = TrackSort::Default;
@@ -1595,6 +1609,7 @@ impl App {
                 )
             }
             Message::OpenContextMenu(target) => {
+                self.error_popover_open = false;
                 self.context_menu = Some(ContextMenuState {
                     target,
                     pos: load_cursor_pos(),
@@ -3120,6 +3135,10 @@ impl App {
                 if self.context_menu.take().is_some() {
                     return Task::none();
                 }
+                if self.error_popover_open {
+                    self.error_popover_open = false;
+                    return Task::none();
+                }
                 if self.list_filter_open || !self.list_filter.is_empty() {
                     self.list_filter_open = false;
                     self.list_filter.clear();
@@ -3396,6 +3415,24 @@ impl App {
                 }
                 iced::clipboard::write(report)
             }
+            Message::ToggleErrorPopover => {
+                self.context_menu = None;
+                self.error_popover_open = !self.error_popover_open;
+                Task::none()
+            }
+            Message::CloseErrorPopover => {
+                self.error_popover_open = false;
+                Task::none()
+            }
+            Message::AcknowledgeErrors => {
+                self.acknowledged_error_count = crate::diagnostics::error_count();
+                self.error_popover_open = false;
+                if matches!(self.playback_notice, Some(PlaybackNotice::StreamError { .. })) {
+                    self.playback_notice = None;
+                }
+                Task::none()
+            }
+            Message::IgnoreOverlayClick => Task::none(),
             Message::ShowMainFromMini => self.show_or_focus_main(),
             Message::ToggleScriptsEngine => {
                 self.settings.scripts_enabled = !self.settings.scripts_enabled;
@@ -3410,7 +3447,7 @@ impl App {
                     self.push_script_state_and_event(None);
                     self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
                 }
-                self.script_ui = self.script_manager.ui_snapshot();
+                self.sync_script_ui_snapshot();
                 Task::none()
             }
             Message::ToggleScriptEnabled(script_id) => {
@@ -3439,7 +3476,7 @@ impl App {
                     self.persist_settings();
                     self.script_manager
                         .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
-                    self.script_ui = self.script_manager.ui_snapshot();
+                    self.sync_script_ui_snapshot();
                     if self.settings.scripts_enabled {
                         if let Some(item) = self
                             .script_ui
@@ -3458,7 +3495,7 @@ impl App {
             Message::ReloadScripts => {
                 self.script_manager
                     .force_reload(self.settings.scripts_enabled, &self.settings.enabled_scripts);
-                self.script_ui = self.script_manager.ui_snapshot();
+                self.sync_script_ui_snapshot();
                 self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
                 self.status_line = "Scripts reloaded".to_string();
                 self.show_toast("Scripts reloaded");
@@ -3491,7 +3528,7 @@ impl App {
                             self.settings.scripts_enabled,
                             &self.settings.enabled_scripts,
                         );
-                        self.script_ui = self.script_manager.ui_snapshot();
+                        self.sync_script_ui_snapshot();
                         self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
                         let msg = format!("{} (+{count})", self.tr().toast_examples_installed);
                         self.show_toast(msg.clone());
@@ -3532,7 +3569,7 @@ impl App {
                     }
                     self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
                 } else {
-                    self.script_ui = self.script_manager.ui_snapshot();
+                    self.sync_script_ui_snapshot();
                 }
                 Task::none()
             }
@@ -4033,7 +4070,7 @@ impl App {
             }
             if self.last_script_ui_refresh.elapsed() >= SCRIPT_UI_REFRESH_INTERVAL {
                 self.last_script_ui_refresh = Instant::now();
-                self.script_ui = self.script_manager.ui_snapshot();
+                self.sync_script_ui_snapshot();
             }
         }
 
@@ -6170,11 +6207,15 @@ impl App {
             .height(Length::Fill)
             .style(move |_| theme::obsidian_shell_window(mode, frameless_max));
 
+        let error_popover = self.view_error_popover();
         let toast_overlay = self.view_toast();
         let ctx_menu = self.view_context_menu();
 
         if frameless_max {
             let mut s = stack![shell];
+            if let Some(ep) = error_popover {
+                s = s.push(ep);
+            }
             if let Some(t) = toast_overlay {
                 s = s.push(t);
             }
@@ -6257,6 +6298,9 @@ impl App {
         .height(Length::Fill);
 
         let mut s = stack![shell, resize_overlay];
+        if let Some(ep) = error_popover {
+            s = s.push(ep);
+        }
         if let Some(t) = toast_overlay {
             s = s.push(t);
         }
@@ -6724,6 +6768,202 @@ impl App {
         Some(stack![backdrop, popover].into())
     }
 
+    fn sync_script_ui_snapshot(&mut self) {
+        self.script_ui = self.script_manager.ui_snapshot();
+        self.last_logged_script_errors.retain(|id, _| {
+            self.script_ui
+                .scripts
+                .iter()
+                .any(|s| s.manifest.id == *id && s.error.is_some())
+        });
+        for info in &self.script_ui.scripts {
+            if let Some(err) = info.error.as_deref() {
+                let already_logged = self
+                    .last_logged_script_errors
+                    .get(&info.manifest.id)
+                    .map(String::as_str)
+                    == Some(err);
+                if !already_logged {
+                    self.last_logged_script_errors
+                        .insert(info.manifest.id.clone(), err.to_string());
+                    crate::diagnostics::error("scripts", format!("{}: {err}", info.manifest.id));
+                }
+            }
+        }
+    }
+
+    fn view_error_popover(&self) -> Option<Element<'_, Message>> {
+        if !self.error_popover_open {
+            return None;
+        }
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let entries = crate::diagnostics::recent_errors_since(self.acknowledged_error_count, 12);
+        let stream_notice_fallback = if entries.is_empty() {
+            match &self.playback_notice {
+                Some(PlaybackNotice::StreamError { track, message }) => {
+                    Some((track.title.clone(), message.clone()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let unseen_count = crate::diagnostics::error_count()
+            .saturating_sub(self.acknowledged_error_count)
+            .max(u64::from(stream_notice_fallback.is_some()));
+        let card_w = 368.0_f32.min((self.window_size.width - 24.0).max(240.0));
+        let make_divider = || {
+            container(Space::new().height(1).width(Length::Fill)).style(theme::hairline_divider)
+        };
+
+        let mut header_row = row![
+            canvas(UiIcon {
+                kind: UiIconKind::Alert,
+                color: p.danger,
+            })
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0)),
+            text(t.tip_errors)
+                .size(12)
+                .font(FONT_SEMIBOLD)
+                .color(p.text_primary),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if unseen_count > 0 {
+            header_row = header_row.push(
+                text(format!("· {unseen_count}"))
+                    .size(11)
+                    .color(p.text_muted),
+            );
+        }
+        header_row = header_row
+            .push(Space::new().width(Length::Fill))
+            .push(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::CloseSmall,
+                        color: p.text_muted,
+                    })
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0)),
+                )
+                .on_press(Message::CloseErrorPopover)
+                .style(move |th, s| theme::btn_ghost(th, false, s))
+                .padding([4, 5]),
+            );
+        let header = container(header_row)
+            .padding([10, 12])
+            .width(Length::Fill);
+
+        let mut list_col = column![].spacing(0).width(Length::Fill);
+        if !entries.is_empty() {
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 {
+                    list_col = list_col.push(make_divider());
+                }
+                list_col = list_col.push(
+                    container(
+                        column![
+                            row![
+                                text(format!("[{}]", entry.category))
+                                    .size(10)
+                                    .font(FONT_SEMIBOLD)
+                                    .color(p.danger),
+                                Space::new().width(Length::Fill),
+                                text(format!("+{}", entry.elapsed))
+                                    .size(10)
+                                    .color(p.text_muted),
+                            ]
+                            .align_y(Alignment::Center),
+                            text(truncate_chars(&entry.message, 220))
+                                .size(11)
+                                .color(p.text_primary),
+                        ]
+                        .spacing(3),
+                    )
+                    .padding([8, 12])
+                    .width(Length::Fill),
+                );
+            }
+        } else if let Some((title, msg)) = stream_notice_fallback {
+            list_col = list_col.push(
+                container(
+                    column![
+                        text("[playback]")
+                            .size(10)
+                            .font(FONT_SEMIBOLD)
+                            .color(p.danger),
+                        text(truncate_chars(&format!("{title}: {msg}"), 220))
+                            .size(11)
+                            .color(p.text_primary),
+                    ]
+                    .spacing(3),
+                )
+                .padding([8, 12])
+                .width(Length::Fill),
+            );
+        } else {
+            list_col = list_col.push(
+                container(text(t.err_panel_empty).size(11).color(p.text_muted))
+                    .padding([14, 12])
+                    .width(Length::Fill),
+            );
+        }
+
+        let body = container(scrollable(list_col).style(theme::scrollable_style))
+            .max_height(220.0)
+            .width(Length::Fill);
+
+        let footer = container(
+            row![
+                button(text(t.btn_copy_report).size(11).font(FONT_MEDIUM))
+                    .on_press(Message::CopyDiagnosticReport)
+                    .style(theme::btn_subtle)
+                    .padding([5, 10]),
+                button(text(t.btn_open_logs).size(11).font(FONT_MEDIUM))
+                    .on_press(Message::OpenLogsFolder)
+                    .style(theme::btn_subtle)
+                    .padding([5, 10]),
+                Space::new().width(Length::Fill),
+                button(text(t.btn_dismiss).size(11).font(FONT_MEDIUM))
+                    .on_press(Message::AcknowledgeErrors)
+                    .style(move |th, s| theme::btn_ghost(th, false, s))
+                    .padding([5, 8]),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill);
+
+        let card = mouse_area(
+            container(column![header, make_divider(), body, make_divider(), footer])
+                .width(Length::Fixed(card_w))
+                .style(theme::context_menu_surface),
+        )
+        .on_press(Message::IgnoreOverlayClick);
+
+        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::CloseErrorPopover)
+            .on_right_press(Message::CloseErrorPopover);
+
+        let popover = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .padding(iced::Padding {
+                top: 48.0,
+                right: 14.0,
+                bottom: 14.0,
+                left: 14.0,
+            });
+
+        Some(stack![backdrop, popover].into())
+    }
+
     fn view_title_bar(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
@@ -7001,23 +7241,65 @@ impl App {
             tooltip::Position::Bottom,
         );
 
-        let right_controls = row![
-            queue_btn,
-            profile_btn,
-            settings_btn,
-            divider,
-            win_min,
-            win_max,
-            win_close,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .padding(iced::Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 0.0,
-            left: 8.0,
-        });
+        let total_errors = crate::diagnostics::error_count();
+        let unseen_errors = total_errors.saturating_sub(self.acknowledged_error_count);
+        let stream_notice_err = match &self.playback_notice {
+            Some(PlaybackNotice::StreamError { track, message }) => {
+                Some(format!("{}: {}", track.title, message))
+            }
+            _ => None,
+        };
+        let show_error_indicator =
+            unseen_errors > 0 || stream_notice_err.is_some() || self.error_popover_open;
+
+        let mut right_controls = row![]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 8.0,
+            });
+        if show_error_indicator {
+            let display_count = unseen_errors.max(u64::from(stream_notice_err.is_some()));
+            let latest =
+                crate::diagnostics::last_error_summary_since(self.acknowledged_error_count)
+                    .or(stream_notice_err);
+            let tip_text = if let Some(summary) = latest {
+                format!(
+                    "{display_count} {} — {}",
+                    t.tip_errors,
+                    truncate_chars(&summary, 84)
+                )
+            } else {
+                t.tip_errors.to_string()
+            };
+            let error_btn = icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::Alert,
+                        color: p.danger,
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0)),
+                )
+                .on_press(Message::ToggleErrorPopover)
+                .style(theme::btn_icon_toggle)
+                .padding([6, 7]),
+                tip_text,
+                tooltip::Position::Bottom,
+            );
+            right_controls = right_controls.push(error_btn);
+        }
+        right_controls = right_controls
+            .push(queue_btn)
+            .push(profile_btn)
+            .push(settings_btn)
+            .push(divider)
+            .push(win_min)
+            .push(win_max)
+            .push(win_close);
 
         container(
             row![left_drag, left_spacer, omnibar, right_spacer, right_controls]

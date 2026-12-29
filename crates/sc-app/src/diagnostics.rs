@@ -13,6 +13,7 @@ const MAX_LOG_FILES: usize = 5;
 const MAX_RETAINED_REPORTS: usize = 10;
 const MAX_RETAINED_CRASHES: usize = 10;
 const MAX_LOG_RING_LINES: usize = 400;
+const MAX_ERROR_RING_ENTRIES: usize = 25;
 const MAX_BREADCRUMBS: usize = 40;
 const MAX_CRASH_EXCERPT_CHARS: usize = 6000;
 const MAX_MARKDOWN_LOG_LINES: usize = 80;
@@ -59,6 +60,14 @@ impl Level {
             Level::Fatal => "FATAL",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorEntry {
+    pub seq: u64,
+    pub elapsed: String,
+    pub category: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,6 +170,7 @@ struct DiagnosticsInner {
     logs_dir: Option<PathBuf>,
     file: Option<RollingLogFile>,
     log_ring: VecDeque<String>,
+    error_ring: VecDeque<ErrorEntry>,
     breadcrumbs: VecDeque<String>,
     last_crash_path: Option<PathBuf>,
 }
@@ -172,6 +182,7 @@ impl Default for DiagnosticsInner {
             logs_dir: None,
             file: None,
             log_ring: VecDeque::with_capacity(MAX_LOG_RING_LINES),
+            error_ring: VecDeque::with_capacity(MAX_ERROR_RING_ENTRIES),
             breadcrumbs: VecDeque::with_capacity(MAX_BREADCRUMBS),
             last_crash_path: None,
         }
@@ -222,6 +233,33 @@ pub fn error_count() -> u64 {
     ERROR_COUNT.load(Ordering::Relaxed)
 }
 
+pub fn recent_errors_since(after_seq: u64, limit: usize) -> Vec<ErrorEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    state()
+        .lock()
+        .map(|g| {
+            g.error_ring
+                .iter()
+                .rev()
+                .filter(|e| e.seq > after_seq)
+                .take(limit)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn last_error_summary_since(after_seq: u64) -> Option<String> {
+    state().lock().ok().and_then(|g| {
+        g.error_ring
+            .back()
+            .filter(|e| e.seq > after_seq)
+            .map(|e| format!("[{}] {}", e.category, e.message))
+    })
+}
+
 pub fn flush() {
     if let Ok(mut g) = state().lock()
         && let Some(f) = g.file.as_mut()
@@ -246,15 +284,14 @@ pub fn record_breadcrumb(event: impl Into<String>) {
 }
 
 pub fn log(level: Level, category: &str, message: impl Into<String>) {
-    match level {
+    let error_seq = match level {
         Level::Warn => {
             WARN_COUNT.fetch_add(1, Ordering::Relaxed);
+            None
         }
-        Level::Error | Level::Fatal => {
-            ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
-        Level::Info => {}
-    }
+        Level::Error | Level::Fatal => Some(ERROR_COUNT.fetch_add(1, Ordering::Relaxed) + 1),
+        Level::Info => None,
+    };
 
     let now_utc = format_utc_iso_millis(SystemTime::now());
     let thread_name = std::thread::current()
@@ -266,6 +303,18 @@ pub fn log(level: Level, category: &str, message: impl Into<String>) {
 
     if let Ok(mut g) = state().lock() {
         let elapsed = format_elapsed(g.started_at.elapsed());
+        if let Some(seq) = error_seq {
+            push_capped(
+                &mut g.error_ring,
+                ErrorEntry {
+                    seq,
+                    elapsed: elapsed.clone(),
+                    category: category.to_string(),
+                    message: msg.clone(),
+                },
+                MAX_ERROR_RING_ENTRIES,
+            );
+        }
         let line = format!(
             "{now_utc} [+{elapsed}] [{}] [{category}] [{thread_name}] {msg}",
             level.as_str()
@@ -873,7 +922,7 @@ fn sanitize_single_line(s: &str) -> String {
     s.replace('\r', " ").replace('\n', " | ").trim().to_string()
 }
 
-fn push_capped(deque: &mut VecDeque<String>, item: String, max: usize) {
+fn push_capped<T>(deque: &mut VecDeque<T>, item: T, max: usize) {
     if deque.len() >= max {
         deque.pop_front();
     }
@@ -1083,5 +1132,28 @@ mod tests {
         assert!(!md.contains("topsecret"));
         assert!(md.contains("<details>"));
         assert!(md.contains("48000 Hz"));
+    }
+
+    #[test]
+    fn tracks_recent_errors_newest_first_with_redaction_and_seq_filter() {
+        let base = error_count();
+        error("test-cat-a", "first failure oauth_token=secret_err_test");
+        error("test-cat-b", "second failure");
+
+        let entries = recent_errors_since(base, 10);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].category, "test-cat-b");
+        assert_eq!(entries[0].message, "second failure");
+        assert_eq!(entries[1].category, "test-cat-a");
+        assert!(entries[1].message.contains("[REDACTED]"));
+        assert!(!entries[1].message.contains("secret_err_test"));
+        assert!(entries[0].seq > entries[1].seq);
+
+        let summary = last_error_summary_since(base).unwrap();
+        assert_eq!(summary, "[test-cat-b] second failure");
+
+        let latest = error_count();
+        assert!(recent_errors_since(latest, 10).is_empty());
+        assert!(last_error_summary_since(latest).is_none());
     }
 }
