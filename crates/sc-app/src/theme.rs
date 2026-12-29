@@ -3,7 +3,7 @@ use std::sync::{OnceLock, RwLock};
 use iced::font::{Family, Stretch, Style, Weight};
 use iced::gradient::Linear;
 use iced::overlay::menu;
-use iced::theme::Palette;
+use iced::theme::{Base, Palette};
 use iced::widget::{button, container, pick_list, scrollable, slider, text_input, toggler};
 use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme};
 use sc_model::ThemeMode;
@@ -417,6 +417,10 @@ fn color_approx_eq(a: Color, b: Color) -> bool {
 }
 
 pub fn palette_of(theme: &Theme) -> ThemePalette {
+    let name = theme.name();
+    if let Some(&mode) = ThemeMode::all().iter().find(|m| m.display_name() == name) {
+        return palette(mode);
+    }
     let tp = theme.palette();
     for &mode in ThemeMode::all() {
         let cand = palette(mode);
@@ -1541,5 +1545,26 @@ mod tests {
         assert!(color_approx_eq(reset.bg_base, base.bg_base));
         assert!(color_approx_eq(reset.accent, base.accent));
         assert_eq!(reset.is_light, base.is_light);
+    }
+
+    #[test]
+    fn palette_of_preserves_theme_identity_under_bg_and_accent_override() {
+        let _lock = TEST_PALETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = OverrideGuard;
+        let nord_base = base_palette(ThemeMode::Nord);
+
+        set_palette_override(Some(PaletteOverride {
+            bg_base: parse_hex_color("#121314"),
+            accent: parse_hex_color("#00aaff"),
+            ..Default::default()
+        }));
+
+        let resolved = palette_of(&build_theme(ThemeMode::Nord));
+        assert!(color_approx_eq(resolved.bg_base, rgb(0x121314)));
+        assert!(color_approx_eq(resolved.accent, rgb(0x00aaff)));
+        assert!(color_approx_eq(resolved.bg_island, nord_base.bg_island));
+        assert!(color_approx_eq(resolved.text_primary, nord_base.text_primary));
+
+        set_palette_override(None);
     }
 }

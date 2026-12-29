@@ -120,6 +120,7 @@ impl JobExecutor for BoundedJobExecutor {
 fn new_sandbox_context() -> JsResult<Context> {
     ContextBuilder::new()
         .job_executor(Rc::new(BoundedJobExecutor::new()))
+        .module_loader(Rc::new(boa_engine::module::IdleModuleLoader))
         .build()
 }
 
