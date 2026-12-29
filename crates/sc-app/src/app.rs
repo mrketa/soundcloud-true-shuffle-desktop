@@ -730,6 +730,7 @@ fn handle_app_event(
         modifiers.control()
     };
     let alt = modifiers.alt();
+    let no_extra_ctrl = !cfg!(target_os = "macos") || !modifiers.control();
     match key {
         keyboard::Key::Named(keyboard::key::Named::Space) if !primary && !alt && !repeat => {
             Some(Message::TogglePlayPause)
@@ -761,17 +762,76 @@ fn handle_app_event(
             Some(Message::ToggleFullscreenWindow)
         }
         keyboard::Key::Character(ref c)
-            if primary && !alt && !modifiers.shift() && !repeat && c.eq_ignore_ascii_case("b") =>
+            if cfg!(target_os = "macos")
+                && primary
+                && modifiers.control()
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("f") =>
+        {
+            Some(Message::ToggleFullscreenWindow)
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("q") =>
+        {
+            Some(Message::QuitApp)
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("w") =>
+        {
+            Some(Message::WindowCloseRequested(window_id))
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("m") =>
+        {
+            Some(Message::MinimizeWindow)
+        }
+        keyboard::Key::Character(ref c)
+            if primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("b") =>
         {
             Some(Message::ToggleSidebar)
         }
         keyboard::Key::Character(ref c)
-            if primary && !alt && !modifiers.shift() && !repeat && c.eq_ignore_ascii_case("k") =>
+            if primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("k") =>
         {
             Some(Message::FocusOmnibar)
         }
         keyboard::Key::Character(ref c)
-            if primary && !alt && !modifiers.shift() && !repeat && c.eq_ignore_ascii_case("f") =>
+            if primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("f") =>
         {
             Some(Message::ToggleListFilter)
         }
@@ -16002,6 +16062,128 @@ mod tests {
             ),
             Some(Message::ScriptShortcutPressed(ref s)) if s == "Alt+F11"
         ));
+    }
+
+    #[test]
+    fn macos_standard_shortcuts_dispatch_correctly() {
+        let make_key_event = |key: keyboard::Key,
+                              physical_key: keyboard::key::Physical,
+                              modifiers: keyboard::Modifiers| {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key,
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let win_id = window::Id::unique();
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("q".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyQ),
+                        keyboard::Modifiers::COMMAND,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::QuitApp)
+            ));
+            assert!(matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("w".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyW),
+                        keyboard::Modifiers::COMMAND,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::WindowCloseRequested(id)) if id == win_id
+            ));
+            assert!(matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("m".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyM),
+                        keyboard::Modifiers::COMMAND,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::MinimizeWindow)
+            ));
+            assert!(matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("f".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyF),
+                        keyboard::Modifiers::COMMAND | keyboard::Modifiers::CTRL,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::ToggleFullscreenWindow)
+            ));
+            assert!(matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("f".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyF),
+                        keyboard::Modifiers::COMMAND,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::ToggleListFilter)
+            ));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("q".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyQ),
+                        keyboard::Modifiers::CTRL,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::QuitApp)
+            ));
+            assert!(!matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("w".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyW),
+                        keyboard::Modifiers::CTRL,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::WindowCloseRequested(_))
+            ));
+            assert!(!matches!(
+                handle_app_event(
+                    make_key_event(
+                        keyboard::Key::Character("m".into()),
+                        keyboard::key::Physical::Code(keyboard::key::Code::KeyM),
+                        keyboard::Modifiers::CTRL,
+                    ),
+                    event::Status::Ignored,
+                    win_id,
+                ),
+                Some(Message::MinimizeWindow)
+            ));
+        }
     }
 
     fn test_track(id: u64, duration_ms: u64) -> Track {

@@ -5879,6 +5879,7 @@ dependencies = [
  "cbc",
  "cpal",
  "hex",
+ "libc",
  "m3u8-rs",
  "reqwest",
  "rtrb",

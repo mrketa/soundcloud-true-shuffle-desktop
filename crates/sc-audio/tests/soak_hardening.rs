@@ -140,7 +140,32 @@ fn process_memory_and_handles() -> (f64, u32) {
     (kb as f64 / 1024.0, handles)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn process_memory_and_handles() -> (f64, u32) {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let expected = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    let mem_mb = if ret == expected {
+        let info = unsafe { info.assume_init() };
+        info.pti_resident_size as f64 / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    let handles = std::fs::read_dir("/dev/fd")
+        .map(|iter| iter.filter_map(Result::ok).count() as u32)
+        .unwrap_or(0);
+    (mem_mb, handles)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn process_memory_and_handles() -> (f64, u32) {
     (0.0, 0)
 }
@@ -326,7 +351,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
     assert_eq!(tel.underruns.load(Ordering::Relaxed), 0);
     assert_eq!(total_rt_allocs, 0, "unexpected RT heap allocations");
     assert_eq!(total_rt_deallocs, 0, "unexpected RT heap deallocations");
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         assert!(
             mem_delta_mb < 8.0,

@@ -5,6 +5,9 @@ fn main() {
     if target_os == "linux" {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     }
+    if target_os == "macos" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+    }
     if target_os == "macos" && target_arch == "aarch64" {
         // Prebuilt ONNX Runtime CoreML uses @available(), which references
         // `___isPlatformVersionAtLeast` from Apple clang's compiler-rt.

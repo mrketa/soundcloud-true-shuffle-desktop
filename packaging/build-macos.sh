@@ -81,11 +81,35 @@ cp "$BIN_DIR/sc-dj-voice" "$MACOS_DIR/sc-dj-voice"
 chmod +x "$MACOS_DIR/sc-desktop-player" "$MACOS_DIR/sc-login-helper" "$MACOS_DIR/sc-dj-voice"
 
 # Copy any runtime shared libraries emitted alongside binaries (e.g. libonnxruntime*.dylib).
-shopt -s nullglob
-for dylib in "$BIN_DIR"/*.dylib; do
-  cp -P "$dylib" "$MACOS_DIR/"
-done
-shopt -u nullglob
+stage_shared_libs() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  local seen=""
+  shopt -s nullglob
+  for dylib in "$src_dir"/*.dylib; do
+    local real
+    if command -v python3 >/dev/null 2>&1; then
+      real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$dylib")"
+    else
+      real="$(readlink -f "$dylib")"
+    fi
+    [[ -f "$real" ]] || continue
+    local real_base
+    real_base="$(basename "$real")"
+    if [[ ":$seen:" != *":$real_base:"* ]]; then
+      cp -f "$real" "$dst_dir/$real_base"
+      chmod 755 "$dst_dir/$real_base"
+      seen="${seen}:${real_base}"
+    fi
+    local link_name
+    link_name="$(basename "$dylib")"
+    if [[ "$link_name" != "$real_base" ]]; then
+      ln -sfn "$real_base" "$dst_dir/$link_name"
+    fi
+  done
+  shopt -u nullglob
+}
+stage_shared_libs "$BIN_DIR" "$MACOS_DIR"
 
 cp "$ROOT_DIR/LICENSE" "$RESOURCES_DIR/LICENSE"
 if [[ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]]; then
@@ -147,6 +171,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+DANGLING="$(find "$BUNDLE_DIR" -type l ! -exec test -e {} \; -print)"
+if [[ -n "$DANGLING" ]]; then
+  echo "ERROR: dangling symlinks in macOS app bundle:" >&2
+  echo "$DANGLING" >&2
+  exit 1
+fi
 
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$BUNDLE_DIR"

@@ -132,7 +132,39 @@ fn sample_metrics() -> ProcMetrics {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn sample_metrics() -> ProcMetrics {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let expected = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    let (private_mb, threads) = if ret == expected {
+        let info = unsafe { info.assume_init() };
+        (
+            info.pti_resident_size as f64 / (1024.0 * 1024.0),
+            info.pti_threadnum.max(0) as u32,
+        )
+    } else {
+        (0.0, 0)
+    };
+    let handles = std::fs::read_dir("/dev/fd")
+        .map(|iter| iter.filter_map(Result::ok).count() as u32)
+        .unwrap_or(0);
+    ProcMetrics {
+        private_mb,
+        handles,
+        threads,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn sample_metrics() -> ProcMetrics {
     ProcMetrics {
         private_mb: 0.0,

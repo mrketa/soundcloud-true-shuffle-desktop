@@ -1965,7 +1965,15 @@ fn run_drm_player(args: Args) -> Result<()> {
     std::fs::create_dir_all(&user_data_dir)
         .with_context(|| format!("failed to create DRM user data dir {}", user_data_dir.display()))?;
 
-    let event_loop = EventLoopBuilder::<DrmUserEvent>::with_user_event().build();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut event_loop = EventLoopBuilder::<DrmUserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        event_loop.set_dock_visibility(false);
+        event_loop.set_activate_ignoring_other_apps(false);
+    }
     let proxy_ipc = event_loop.create_proxy();
     let proxy_stdin = event_loop.create_proxy();
     let proxy_suspend = event_loop.create_proxy();

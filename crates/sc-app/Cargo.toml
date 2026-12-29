@@ -32,6 +32,9 @@ windows.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 rtrb.workspace = true
 
