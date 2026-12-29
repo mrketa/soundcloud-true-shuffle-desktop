@@ -208,6 +208,14 @@ fn default_script_api_port() -> u16 {
     38471
 }
 
+fn default_playback_speed() -> f32 {
+    1.0
+}
+
+fn default_reverb_room() -> f32 {
+    0.55
+}
+
 fn sanitize_bezier_point(p: &mut (f32, f32)) {
     p.0 = if p.0.is_finite() {
         p.0.clamp(0.0, 1.0)
@@ -309,6 +317,12 @@ pub struct AppSettings {
     pub script_api_port: u16,
     #[serde(default)]
     pub script_api_token: String,
+    #[serde(default = "default_playback_speed")]
+    pub playback_speed: f32,
+    #[serde(default)]
+    pub reverb_mix: f32,
+    #[serde(default = "default_reverb_room")]
+    pub reverb_room: f32,
 }
 
 impl AppSettings {
@@ -357,6 +371,21 @@ impl AppSettings {
         if self.script_api_port < 1024 {
             self.script_api_port = default_script_api_port();
         }
+        self.playback_speed = if self.playback_speed.is_finite() {
+            self.playback_speed.clamp(0.5, 1.75)
+        } else {
+            default_playback_speed()
+        };
+        self.reverb_mix = if self.reverb_mix.is_finite() {
+            self.reverb_mix.clamp(0.0, 0.85)
+        } else {
+            0.0
+        };
+        self.reverb_room = if self.reverb_room.is_finite() {
+            self.reverb_room.clamp(0.15, 0.95)
+        } else {
+            default_reverb_room()
+        };
     }
 }
 
@@ -398,8 +427,65 @@ impl Default for AppSettings {
             script_api_server_enabled: false,
             script_api_port: default_script_api_port(),
             script_api_token: String::new(),
+            playback_speed: default_playback_speed(),
+            reverb_mix: 0.0,
+            reverb_room: default_reverb_room(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlocklistKind {
+    Track,
+    Artist,
+}
+
+impl BlocklistKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Track => "track",
+            Self::Artist => "artist",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "track" => Some(Self::Track),
+            "artist" => Some(Self::Artist),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlocklistEntry {
+    pub kind: BlocklistKind,
+    pub target_id: u64,
+    pub label: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SavedMixSourceKind {
+    Likes,
+    Feed,
+    Playlist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMixSource {
+    pub kind: SavedMixSourceKind,
+    #[serde(default)]
+    pub playlist_id: Option<u64>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMix {
+    pub id: i64,
+    pub name: String,
+    pub sources: Vec<SavedMixSource>,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -640,5 +726,35 @@ mod tests {
 
         let partial: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(partial, AppSettings::default());
+        assert!((partial.playback_speed - 1.0).abs() < 1e-6);
+        assert!((partial.reverb_mix - 0.0).abs() < 1e-6);
+        assert!((partial.reverb_room - 0.55).abs() < 1e-6);
+
+        let mut fx = AppSettings {
+            playback_speed: f32::NAN,
+            reverb_mix: 5.0,
+            reverb_room: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        fx.sanitize();
+        assert!((fx.playback_speed - 1.0).abs() < 1e-6);
+        assert!((fx.reverb_mix - 0.85).abs() < 1e-6);
+        assert!((fx.reverb_room - 0.55).abs() < 1e-6);
+
+        fx.playback_speed = 0.1;
+        fx.reverb_mix = -1.0;
+        fx.reverb_room = 2.0;
+        fx.sanitize();
+        assert!((fx.playback_speed - 0.5).abs() < 1e-6);
+        assert!((fx.reverb_mix - 0.0).abs() < 1e-6);
+        assert!((fx.reverb_room - 0.95).abs() < 1e-6);
+
+        fx.playback_speed = 9.0;
+        fx.reverb_mix = f32::INFINITY;
+        fx.reverb_room = 0.01;
+        fx.sanitize();
+        assert!((fx.playback_speed - 1.75).abs() < 1e-6);
+        assert!((fx.reverb_mix - 0.0).abs() < 1e-6);
+        assert!((fx.reverb_room - 0.15).abs() < 1e-6);
     }
 }

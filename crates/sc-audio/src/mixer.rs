@@ -5,7 +5,10 @@ use cpal::Sample;
 use rtrb::{Consumer, Producer};
 use sc_model::{CrossfadeCurve, DeckId};
 
-use crate::dsp::{AntiClickRamp, FiveBandEq, clamp_finite, evaluate_crossfade_gains, soft_clip};
+use crate::dsp::{
+    AntiClickRamp, FiveBandEq, StereoReverb, clamp_finite, cubic_hermite,
+    evaluate_crossfade_gains, soft_clip,
+};
 
 const MICRO_FADE_MS: u32 = 5;
 
@@ -50,6 +53,11 @@ pub enum MixerCommand {
     SetDeckGain {
         deck: DeckId,
         gain: f32,
+    },
+    SetPlaybackSpeed(f32),
+    SetReverb {
+        mix: f32,
+        room: f32,
     },
     PlayVoiceOverlay {
         consumer: Consumer<f32>,
@@ -114,6 +122,10 @@ struct DeckSlot {
     gain_multiplier: f32,
     env: AntiClickRamp,
     generation: u64,
+    hist_l: [f32; 4],
+    hist_r: [f32; 4],
+    frac_pos: f64,
+    primed: bool,
 }
 
 impl DeckSlot {
@@ -123,7 +135,19 @@ impl DeckSlot {
             gain_multiplier: 1.0,
             env: AntiClickRamp::new(0.0),
             generation: 0,
+            hist_l: [0.0; 4],
+            hist_r: [0.0; 4],
+            frac_pos: 0.0,
+            primed: false,
         }
+    }
+
+    #[inline]
+    fn reset_varispeed(&mut self) {
+        self.hist_l = [0.0; 4];
+        self.hist_r = [0.0; 4];
+        self.frac_pos = 0.0;
+        self.primed = false;
     }
 
     #[inline]
@@ -167,6 +191,86 @@ impl DeckSlot {
                 (0.0, 0.0, false)
             }
         }
+    }
+
+    #[inline]
+    fn pop_stereo_varispeed(&mut self, speed: f32, underruns: &mut u64) -> (f32, f32, u64) {
+        if (speed - 1.0).abs() < 1e-4 && (!self.primed || self.frac_pos < 1e-3) {
+            if self.primed {
+                self.primed = false;
+                self.frac_pos = 0.0;
+            }
+            let (l, r, ok) = self.pop_stereo(underruns);
+            return (l, r, u64::from(ok));
+        }
+
+        let mut consumed = 0u64;
+        if !self.primed {
+            let (l0, r0, ok0) = self.pop_stereo(underruns);
+            if ok0 {
+                consumed += 1;
+            }
+            let (l1, r1, ok1) = self.pop_stereo(underruns);
+            if ok1 {
+                consumed += 1;
+            }
+            let (l2, r2, ok2) = self.pop_stereo(underruns);
+            if ok2 {
+                consumed += 1;
+            }
+            let (l3, r3, ok3) = self.pop_stereo(underruns);
+            if ok3 {
+                consumed += 1;
+            }
+            self.hist_l = [
+                l0,
+                if ok1 { l1 } else { l0 },
+                if ok2 { l2 } else { l0 },
+                if ok3 { l3 } else { l0 },
+            ];
+            self.hist_r = [
+                r0,
+                if ok1 { r1 } else { r0 },
+                if ok2 { r2 } else { r0 },
+                if ok3 { r3 } else { r0 },
+            ];
+            self.frac_pos = 0.0;
+            self.primed = true;
+        }
+
+        self.frac_pos += speed as f64;
+        while self.frac_pos >= 1.0 {
+            let (nl, nr, ok) = self.pop_stereo(underruns);
+            self.hist_l[0] = self.hist_l[1];
+            self.hist_l[1] = self.hist_l[2];
+            self.hist_l[2] = self.hist_l[3];
+            self.hist_l[3] = if ok { nl } else { 0.0 };
+            self.hist_r[0] = self.hist_r[1];
+            self.hist_r[1] = self.hist_r[2];
+            self.hist_r[2] = self.hist_r[3];
+            self.hist_r[3] = if ok { nr } else { 0.0 };
+            if ok {
+                consumed += 1;
+            }
+            self.frac_pos -= 1.0;
+        }
+
+        let frac = self.frac_pos as f32;
+        let out_l = cubic_hermite(
+            self.hist_l[0],
+            self.hist_l[1],
+            self.hist_l[2],
+            self.hist_l[3],
+            frac,
+        );
+        let out_r = cubic_hermite(
+            self.hist_r[0],
+            self.hist_r[1],
+            self.hist_r[2],
+            self.hist_r[3],
+            frac,
+        );
+        (out_l, out_r, consumed)
     }
 }
 
@@ -231,11 +335,14 @@ pub struct DualDeckMixer {
     volume: f32,
     muted: bool,
     volume_ramp: AntiClickRamp,
+    speed_ramp: AntiClickRamp,
     eq: FiveBandEq,
+    reverb: StereoReverb,
     crossfade_active: bool,
     crossfade_curve: CrossfadeCurve,
     crossfade_cursor: u64,
     crossfade_total: u64,
+    crossfade_in_frames: u64,
     solo_fade: SoloFade,
     preempt_pending: bool,
     preempt_fade: AntiClickRamp,
@@ -275,11 +382,14 @@ impl DualDeckMixer {
             volume: vol,
             muted,
             volume_ramp: AntiClickRamp::new(if muted { 0.0 } else { vol }),
+            speed_ramp: AntiClickRamp::new(1.0),
             eq: FiveBandEq::new(sr),
+            reverb: StereoReverb::new(sr),
             crossfade_active: false,
             crossfade_curve: CrossfadeCurve::Smooth,
             crossfade_cursor: 0,
             crossfade_total: 1,
+            crossfade_in_frames: 0,
             solo_fade: SoloFade::None,
             preempt_pending: false,
             preempt_fade: AntiClickRamp::new(1.0),
@@ -300,6 +410,7 @@ impl DualDeckMixer {
         self.out_channels = out_channels.max(1);
         self.micro_fade_frames = ((self.sample_rate * MICRO_FADE_MS) / 1000).max(16) as usize;
         self.eq.set_sample_rate(self.sample_rate);
+        self.reverb.set_sample_rate(self.sample_rate);
     }
 
     #[inline]
@@ -340,6 +451,7 @@ impl DualDeckMixer {
                     let old = self.slot_mut(deck).consumer.replace(consumer);
                     self.retire_consumer(old);
                     let slot = self.slot_mut(deck);
+                    slot.reset_varispeed();
                     slot.gain_multiplier = clamp_finite(auto_level_gain, 0.1, 4.0, 1.0);
                     slot.generation = generation;
                     if make_active {
@@ -383,6 +495,7 @@ impl DualDeckMixer {
                     let micro = self.micro_fade_frames;
                     let old = self.slot_mut(deck).consumer.replace(consumer);
                     self.retire_consumer(old);
+                    self.slot_mut(deck).reset_varispeed();
                     self.slot_mut(deck).env.set_immediate(0.0);
                     self.slot_mut(deck).env.ramp_to(1.0, micro);
                     if deck == self.active_deck {
@@ -398,6 +511,7 @@ impl DualDeckMixer {
                     let old = self.slot_mut(deck).consumer.take();
                     self.retire_consumer(old);
                     let slot = self.slot_mut(deck);
+                    slot.reset_varispeed();
                     slot.env.set_immediate(0.0);
                     slot.generation = slot.generation.wrapping_add(1);
                 }
@@ -421,6 +535,7 @@ impl DualDeckMixer {
                         let dur = clamp_finite(duration_secs, 0.05, 300.0, 2.0);
                         self.crossfade_curve = curve;
                         self.crossfade_cursor = 0;
+                        self.crossfade_in_frames = 0;
                         self.crossfade_total =
                             ((dur * self.sample_rate as f32).round() as u64).max(1);
                         self.crossfade_active = true;
@@ -571,6 +686,13 @@ impl DualDeckMixer {
                 }
                 MixerCommand::SetDeckGain { deck, gain } => {
                     self.slot_mut(deck).gain_multiplier = clamp_finite(gain, 0.1, 4.0, 1.0);
+                }
+                MixerCommand::SetPlaybackSpeed(speed) => {
+                    let clean = clamp_finite(speed, 0.5, 1.75, 1.0);
+                    self.speed_ramp.ramp_to(clean, self.micro_fade_frames * 4);
+                }
+                MixerCommand::SetReverb { mix, room } => {
+                    self.reverb.set_params(mix, room);
                 }
                 MixerCommand::PlayVoiceOverlay {
                     consumer,
@@ -740,22 +862,26 @@ impl DualDeckMixer {
             return (v_out, v_out);
         }
 
+        let speed = self.speed_ramp.next_value();
         let (mut l, mut r) = if self.crossfade_active {
             let progress = (self.crossfade_cursor as f32 / self.crossfade_total.max(1) as f32).min(1.0);
             let (g_out, g_in) = evaluate_crossfade_gains(&self.crossfade_curve, progress);
-            let (out_l, out_r, in_l, in_r) = match self.active_deck {
+            let (out_l, out_r, in_l, in_r, in_consumed) = match self.active_deck {
                 DeckId::A => {
-                    let (al, ar, _) = self.deck_a.pop_stereo(&mut batch.underruns);
-                    let (bl, br, _) = self.deck_b.pop_stereo(&mut batch.underruns);
-                    (al, ar, bl, br)
+                    let (al, ar, _) = self.deck_a.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    let (bl, br, bc) =
+                        self.deck_b.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    (al, ar, bl, br, bc)
                 }
                 DeckId::B => {
-                    let (bl, br, _) = self.deck_b.pop_stereo(&mut batch.underruns);
-                    let (al, ar, _) = self.deck_a.pop_stereo(&mut batch.underruns);
-                    (bl, br, al, ar)
+                    let (bl, br, _) = self.deck_b.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    let (al, ar, ac) =
+                        self.deck_a.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    (bl, br, al, ar, ac)
                 }
             };
             self.crossfade_cursor += 1;
+            self.crossfade_in_frames += in_consumed;
             batch.crossfade_progress_bits = Some(progress.to_bits());
             if self.crossfade_cursor >= self.crossfade_total {
                 let old_active = self.active_deck;
@@ -776,20 +902,20 @@ impl DualDeckMixer {
                 self.telemetry
                     .crossfades_completed
                     .fetch_add(1, Ordering::Relaxed);
-                batch.active_frames_reset = Some(self.crossfade_cursor);
+                batch.active_frames_reset = Some(self.crossfade_in_frames);
                 batch.active_frames_delta = 0;
                 batch.active_deck_drained = Some(false);
             }
             (out_l * g_out + in_l * g_in, out_r * g_out + in_r * g_in)
         } else {
-            let (mut al, mut ar, got_audio, env_g, is_drained) = match self.active_deck {
+            let (mut al, mut ar, consumed, env_g, is_drained) = match self.active_deck {
                 DeckId::A => {
-                    let (x, y, ok) = self.deck_a.pop_stereo(&mut batch.underruns);
-                    (x, y, ok, self.deck_a.env.next_value(), self.deck_a.is_drained())
+                    let (x, y, c) = self.deck_a.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    (x, y, c, self.deck_a.env.next_value(), self.deck_a.is_drained())
                 }
                 DeckId::B => {
-                    let (x, y, ok) = self.deck_b.pop_stereo(&mut batch.underruns);
-                    (x, y, ok, self.deck_b.env.next_value(), self.deck_b.is_drained())
+                    let (x, y, c) = self.deck_b.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    (x, y, c, self.deck_b.env.next_value(), self.deck_b.is_drained())
                 }
             };
             if self.playing && matches!(self.solo_fade, SoloFade::None) && !self.preempt_pending {
@@ -845,13 +971,14 @@ impl DualDeckMixer {
                     self.finish_preempt_swap(Some(batch));
                 }
             }
-            if got_audio {
-                batch.active_frames_delta += 1;
+            if consumed > 0 {
+                batch.active_frames_delta += consumed;
             }
             (al, ar)
         };
 
         (l, r) = self.eq.process_stereo(l, r);
+        (l, r) = self.reverb.process_stereo(l, r);
         let music_gain = master * duck;
         batch.output_frames += 1;
         let out_l = soft_clip((l * music_gain + voice_sample) * vol);

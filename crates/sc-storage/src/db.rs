@@ -2,7 +2,8 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sc_model::{
-    AppSettings, AutoLevelStats, ListeningSummary, QueueSnapshot, TopTrackStat, TrackPlayStats,
+    AppSettings, AutoLevelStats, BlocklistEntry, BlocklistKind, ListeningSummary, QueueSnapshot,
+    SavedMix, SavedMixSource, TopTrackStat, TrackPlayStats,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,25 @@ CREATE INDEX IF NOT EXISTS idx_auto_level_updated ON auto_level_cache (updated_a
 CREATE INDEX IF NOT EXISTS idx_track_meta_updated ON track_meta_cache (updated_at ASC);
 CREATE INDEX IF NOT EXISTS idx_track_stats_rank ON track_stats (play_count DESC, total_played_ms DESC);
 "#;
+
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS blocklist (
+    kind TEXT NOT NULL,
+    target_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS saved_mixes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    sources_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"#;
+
+const MAX_SAVED_MIXES: i64 = 32;
 
 pub const MAX_CACHED_TRACK_ROWS: i64 = 20_000;
 const PRUNE_TRIGGER_ROWS: i64 = MAX_CACHED_TRACK_ROWS + 1_000;
@@ -128,6 +148,12 @@ impl Database {
             let tx = self.conn.transaction()?;
             tx.execute_batch(SCHEMA_V3)?;
             tx.pragma_update(None, "user_version", 3u32)?;
+            tx.commit()?;
+        }
+        if current < 4 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(SCHEMA_V4)?;
+            tx.pragma_update(None, "user_version", 4u32)?;
             tx.commit()?;
         }
         Ok(())
@@ -418,6 +444,146 @@ impl Database {
             .optional()?;
         Ok(row.flatten())
     }
+
+    pub fn load_blocklist(&self) -> Result<Vec<BlocklistEntry>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, target_id, label, created_at
+             FROM blocklist
+             ORDER BY created_at DESC, target_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let kind_str: String = r.get(0)?;
+            let target_id = r.get::<_, i64>(1)?.max(0) as u64;
+            let label: String = r.get(2)?;
+            let created_at = r.get::<_, i64>(3)?.max(0) as u64;
+            Ok(BlocklistKind::from_str_opt(&kind_str).map(|kind| BlocklistEntry {
+                kind,
+                target_id,
+                label,
+                created_at,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(entry) = row? {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn add_blocklist_entry(
+        &self,
+        kind: BlocklistKind,
+        target_id: u64,
+        label: &str,
+        now_unix: u64,
+    ) -> Result<(), StorageError> {
+        let clean_label: String = label.trim().chars().take(160).collect();
+        self.conn.execute(
+            "INSERT INTO blocklist (kind, target_id, label, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(kind, target_id) DO UPDATE SET
+                 label = excluded.label,
+                 created_at = excluded.created_at",
+            params![kind.as_str(), target_id as i64, clean_label, now_unix as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_blocklist_entry(
+        &self,
+        kind: BlocklistKind,
+        target_id: u64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM blocklist WHERE kind = ?1 AND target_id = ?2",
+            params![kind.as_str(), target_id as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn load_saved_mixes(&self) -> Result<Vec<SavedMix>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, sources_json, created_at
+             FROM saved_mixes
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let name: String = r.get(1)?;
+            let json: String = r.get(2)?;
+            let created_at = r.get::<_, i64>(3)?.max(0) as u64;
+            let sources = serde_json::from_str::<Vec<SavedMixSource>>(&json).ok();
+            Ok(sources
+                .filter(|s| !s.is_empty())
+                .map(|sources| SavedMix {
+                    id,
+                    name,
+                    sources,
+                    created_at,
+                }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(mix) = row? {
+                out.push(mix);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_mix(
+        &self,
+        name: &str,
+        sources: &[SavedMixSource],
+        now_unix: u64,
+    ) -> Result<SavedMix, StorageError> {
+        let clean_name: String = name.trim().chars().take(80).collect();
+        if clean_name.is_empty() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "mix name must not be empty",
+            )));
+        }
+        if sources.is_empty() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "mix must contain at least one source",
+            )));
+        }
+        let json = serde_json::to_string(sources)?;
+        self.conn.execute(
+            "INSERT INTO saved_mixes (name, sources_json, created_at) VALUES (?1, ?2, ?3)",
+            params![clean_name, json, now_unix as i64],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM saved_mixes", [], |r| r.get(0))?;
+        if count > MAX_SAVED_MIXES {
+            let excess = count - MAX_SAVED_MIXES;
+            self.conn.execute(
+                "DELETE FROM saved_mixes WHERE id IN (
+                    SELECT id FROM saved_mixes ORDER BY created_at ASC, id ASC LIMIT ?1
+                 )",
+                params![excess],
+            )?;
+        }
+        Ok(SavedMix {
+            id,
+            name: clean_name,
+            sources: sources.to_vec(),
+            created_at: now_unix,
+        })
+    }
+
+    pub fn delete_saved_mix(&self, id: i64) -> Result<bool, StorageError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM saved_mixes WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
 }
 
 fn value_to_finite_f32(val: rusqlite::types::Value) -> Option<f32> {
@@ -437,9 +603,9 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_crud_roundtrips() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 4);
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 4);
 
         let mut settings = AppSettings::default();
         settings.theme = ThemeMode::SoundCloudOrange;
@@ -502,7 +668,7 @@ mod tests {
 
         let mut db = Database { conn };
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 4);
 
         // Existing v1 rows remain intact.
         let summary = db.total_listening_summary().unwrap();
@@ -569,5 +735,56 @@ mod tests {
         db.record_track_play(1, 1000, 10).unwrap();
         assert_eq!(db.top_played_tracks(usize::MAX).unwrap().len(), 1);
         assert_eq!(db.top_played_tracks_with_meta(usize::MAX).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn blocklist_and_saved_mixes_crud_and_cap() {
+        use sc_model::SavedMixSourceKind;
+
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.load_blocklist().unwrap().is_empty());
+        db.add_blocklist_entry(BlocklistKind::Track, 111, "Bad Track", 100)
+            .unwrap();
+        db.add_blocklist_entry(BlocklistKind::Artist, 222, "Bad Artist", 200)
+            .unwrap();
+        // Upsert updates label/timestamp.
+        db.add_blocklist_entry(BlocklistKind::Track, 111, "Updated Track", 300)
+            .unwrap();
+        let bl = db.load_blocklist().unwrap();
+        assert_eq!(bl.len(), 2);
+        assert_eq!(bl[0].target_id, 111);
+        assert_eq!(bl[0].label, "Updated Track");
+        assert_eq!(bl[1].kind, BlocklistKind::Artist);
+        assert!(db.remove_blocklist_entry(BlocklistKind::Track, 111).unwrap());
+        assert!(!db.remove_blocklist_entry(BlocklistKind::Track, 111).unwrap());
+        assert_eq!(db.load_blocklist().unwrap().len(), 1);
+
+        // Saved mixes reject empty name/sources and cap at 32.
+        assert!(db.save_mix("   ", &[], 1).is_err());
+        let src = vec![
+            SavedMixSource {
+                kind: SavedMixSourceKind::Likes,
+                playlist_id: None,
+                label: "Likes".to_string(),
+            },
+            SavedMixSource {
+                kind: SavedMixSourceKind::Playlist,
+                playlist_id: Some(77),
+                label: "Night Drive".to_string(),
+            },
+        ];
+        assert!(db.save_mix("", &src, 1).is_err());
+        assert!(db.save_mix("Empty", &[], 1).is_err());
+        let mut last_id = 0;
+        for i in 0..36u64 {
+            let saved = db.save_mix(&format!("Mix {i}"), &src, 1000 + i).unwrap();
+            last_id = saved.id;
+        }
+        let mixes = db.load_saved_mixes().unwrap();
+        assert_eq!(mixes.len(), 32);
+        assert_eq!(mixes[0].name, "Mix 35");
+        assert_eq!(mixes.last().unwrap().name, "Mix 4");
+        assert!(db.delete_saved_mix(last_id).unwrap());
+        assert_eq!(db.load_saved_mixes().unwrap().len(), 31);
     }
 }

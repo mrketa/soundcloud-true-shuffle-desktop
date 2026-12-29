@@ -1063,3 +1063,56 @@ fn abandoned_consumer_with_orphan_sample_is_drained_active_and_standby() {
         drain_garbage(&mut garb_rx);
     }
 }
+
+#[test]
+fn varispeed_and_reverb_zero_rt_allocs_and_accurate_frame_rate() {
+    let sr = 48_000_u32;
+    let frames_per_pass = 24_000_usize; // 0.5 s rendered
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let tone = fill_sine(sr, 440.0, 0.5, sr as usize * 3);
+    let (mut prod, cons) = RingBuffer::new(sr as usize * 6);
+    push_all(&mut prod, &tone);
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx.push(MixerCommand::SetPlaybackSpeed(0.84)).unwrap();
+    cmd_tx
+        .push(MixerCommand::SetReverb {
+            mix: 0.35,
+            room: 0.78,
+        })
+        .unwrap();
+
+    let mut out = vec![0.0_f32; frames_per_pass * 2];
+    let (a1, d1) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out));
+    assert_eq!((a1, d1), (0, 0), "varispeed 0.84 + reverb must not alloc/dealloc");
+    assert!(out.iter().all(|s| s.is_finite()));
+    assert!(rms(&out[out.len() - 4000..]) > 0.05);
+    let played_slow = tel.active_frames_played.load(Ordering::Relaxed) as f64;
+    let expected_slow = frames_per_pass as f64 * 0.84;
+    assert!(
+        (played_slow - expected_slow).abs() < 800.0,
+        "expected ~{expected_slow:.0} consumed frames at 0.84x, got {played_slow:.0}"
+    );
+
+    let before_fast = tel.active_frames_played.load(Ordering::Relaxed);
+    cmd_tx.push(MixerCommand::SetPlaybackSpeed(1.25)).unwrap();
+    let (a2, d2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut out));
+    assert_eq!((a2, d2), (0, 0), "varispeed 1.25 + reverb must not alloc/dealloc");
+    assert!(out.iter().all(|s| s.is_finite()));
+    let delta_fast = (tel.active_frames_played.load(Ordering::Relaxed) - before_fast) as f64;
+    let expected_fast = frames_per_pass as f64 * 1.25;
+    assert!(
+        (delta_fast - expected_fast).abs() < 800.0,
+        "expected ~{expected_fast:.0} consumed frames at 1.25x, got {delta_fast:.0}"
+    );
+
+    drain_garbage(&mut garb_rx);
+}

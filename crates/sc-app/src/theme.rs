@@ -1440,6 +1440,97 @@ pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> 
     }
 }
 
+pub fn fullscreen_ambient_surface(theme: &Theme, dominant: Option<[u8; 3]>) -> container::Style {
+    let p = palette_of(theme);
+    let bg = if let Some([r, g, b]) = dominant {
+        let dom = Color::from_rgb8(r, g, b);
+        let t = if p.is_light { 0.11 } else { 0.16 };
+        Color {
+            r: (p.bg_base.r * (1.0 - t) + dom.r * t).clamp(0.0, 1.0),
+            g: (p.bg_base.g * (1.0 - t) + dom.g * t).clamp(0.0, 1.0),
+            b: (p.bg_base.b * (1.0 - t) + dom.b * t).clamp(0.0, 1.0),
+            a: 1.0,
+        }
+    } else {
+        p.bg_base
+    };
+    let top_tint = if let Some([r, g, b]) = dominant {
+        let dom = Color::from_rgb8(r, g, b);
+        let t = if p.is_light { 0.22 } else { 0.30 };
+        Color {
+            r: (p.bg_base.r * (1.0 - t) + dom.r * t).clamp(0.0, 1.0),
+            g: (p.bg_base.g * (1.0 - t) + dom.g * t).clamp(0.0, 1.0),
+            b: (p.bg_base.b * (1.0 - t) + dom.b * t).clamp(0.0, 1.0),
+            a: 1.0,
+        }
+    } else {
+        p.bg_island
+    };
+    let grad = Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, top_tint)
+        .add_stop(0.62, bg)
+        .add_stop(1.0, p.bg_base);
+    container::Style {
+        background: Some(grad.into()),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn btn_lyric_line(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if active {
+        Some(Color { a: 0.14, ..p.accent }.into())
+    } else if hover {
+        Some(p.overlay(if p.is_light { 0.06 } else { 0.08 }).into())
+    } else {
+        None
+    };
+    button::Style {
+        background: bg,
+        text_color: if active {
+            p.text_primary
+        } else if hover {
+            p.text_primary
+        } else {
+            p.text_muted
+        },
+        border: Border {
+            color: if active { p.accent } else { Color::TRANSPARENT },
+            width: 0.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn queue_drop_indicator(theme: &Theme) -> container::Style {
+    let p = palette_of(theme);
+    container::Style {
+        background: Some(p.accent.into()),
+        border: Border {
+            radius: 1.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn fx_badge_pill(theme: &Theme) -> container::Style {
+    let p = palette_of(theme);
+    container::Style {
+        background: Some(Color { a: 0.16, ..p.accent }.into()),
+        text_color: Some(p.accent),
+        border: Border {
+            color: Color { a: 0.35, ..p.accent },
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

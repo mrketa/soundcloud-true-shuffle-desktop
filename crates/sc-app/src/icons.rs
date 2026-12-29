@@ -424,6 +424,7 @@ pub enum UiIconKind {
     Copy,
     Filter,
     Alert,
+    Block,
 }
 
 /// Crisp hairline UI and window-chrome vector icons.
@@ -906,6 +907,15 @@ impl<M> Program<M> for UiIcon {
                 frame.fill(
                     &Path::circle(Point::new(cx, cy + s * 0.19), (s * 0.062).max(0.95)),
                     self.color,
+                );
+            }
+            UiIconKind::Block => {
+                let r = s * 0.35;
+                let d = r * 0.707;
+                frame.stroke(&Path::circle(Point::new(cx, cy), r), stroke);
+                frame.stroke(
+                    &Path::line(Point::new(cx - d, cy + d), Point::new(cx + d, cy - d)),
+                    stroke,
                 );
             }
         }

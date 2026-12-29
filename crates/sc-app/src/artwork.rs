@@ -76,12 +76,53 @@ pub fn is_valid_image_bytes(data: &[u8]) -> bool {
 #[derive(Default)]
 pub struct ArtworkMemoryCache {
     handles: HashMap<String, Handle>,
+    dominant_colors: HashMap<String, [u8; 3]>,
     order: VecDeque<String>,
     in_flight: HashSet<String>,
     pinned: HashSet<String>,
     current_track_pinned: HashSet<String>,
     failed_at: HashMap<String, Instant>,
     max_entries: usize,
+}
+
+/// Extract a saturated, mid-luminance dominant RGB color from image bytes (16x16 nearest downsample).
+pub fn extract_dominant_color(data: &[u8]) -> Option<[u8; 3]> {
+    let img = image::load_from_memory(data).ok()?;
+    let small = img
+        .resize_exact(16, 16, image::imageops::FilterType::Nearest)
+        .to_rgb8();
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut sum_w = 0.0_f64;
+    for px in small.pixels() {
+        let r = px[0] as f64 / 255.0;
+        let g = px[1] as f64 / 255.0;
+        let b = px[2] as f64 / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let sat = if max_c > 0.0 {
+            (max_c - min_c) / max_c
+        } else {
+            0.0
+        };
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // Favor vivid mid-tones and avoid near-black / near-white washes.
+        let lum_w = if lum < 0.08 || lum > 0.92 { 0.1 } else { 1.0 - (lum - 0.5).abs() };
+        let w = (sat * 2.2 + 0.15) * lum_w;
+        sum_r += r * w;
+        sum_g += g * w;
+        sum_b += b * w;
+        sum_w += w;
+    }
+    if sum_w <= 1e-6 {
+        return None;
+    }
+    Some([
+        ((sum_r / sum_w) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((sum_g / sum_w) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((sum_b / sum_w) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ])
 }
 
 impl ArtworkMemoryCache {
@@ -103,6 +144,10 @@ impl ArtworkMemoryCache {
 
     pub fn get(&self, url: &str) -> Option<&Handle> {
         self.handles.get(url)
+    }
+
+    pub fn dominant_color(&self, url: &str) -> Option<[u8; 3]> {
+        self.dominant_colors.get(url).copied()
     }
 
     pub fn pin(&mut self, url: &str) {
@@ -142,7 +187,17 @@ impl ArtworkMemoryCache {
         true
     }
 
+    #[cfg(test)]
     pub fn mark_finished(&mut self, url: &str, bytes: Option<Vec<u8>>) {
+        self.mark_finished_with_color(url, bytes, None);
+    }
+
+    pub fn mark_finished_with_color(
+        &mut self,
+        url: &str,
+        bytes: Option<Vec<u8>>,
+        dominant_color: Option<[u8; 3]>,
+    ) {
         self.in_flight.remove(url);
         let Some(data) = bytes.filter(|b| is_valid_image_bytes(b)) else {
             if self.failed_at.len() >= MAX_FAILED_CACHE_ENTRIES {
@@ -158,12 +213,18 @@ impl ArtworkMemoryCache {
         self.failed_at.remove(url);
 
         if self.handles.contains_key(url) {
+            if let Some(c) = dominant_color {
+                self.dominant_colors.insert(url.to_string(), c);
+            }
             self.touch_order(url);
             return;
         }
 
         self.evict_if_needed();
         self.order.push_back(url.to_string());
+        if let Some(c) = dominant_color {
+            self.dominant_colors.insert(url.to_string(), c);
+        }
         self.handles.insert(url.to_string(), Handle::from_bytes(data));
     }
 
@@ -194,6 +255,7 @@ impl ArtworkMemoryCache {
             } else {
                 self.pinned.remove(&candidate);
                 self.current_track_pinned.remove(&candidate);
+                self.dominant_colors.remove(&candidate);
                 self.handles.remove(&candidate);
             }
         }
@@ -313,5 +375,29 @@ mod tests {
 
         assert!(cache.pinned_len() <= 2, "pinned leaked: {}", cache.pinned_len());
         assert!(cache.get(pfp).is_some(), "UI avatar pin must survive 500 tracks");
+    }
+
+    #[test]
+    fn extracts_dominant_color_and_evicts_it_with_handle() {
+        let mut img = image::RgbImage::new(8, 8);
+        for px in img.pixels_mut() {
+            *px = image::Rgb([40, 140, 220]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let color = extract_dominant_color(&png_bytes).expect("dominant color");
+        assert!(color[2] > color[1] && color[1] > color[0], "unexpected RGB: {color:?}");
+
+        let mut cache = ArtworkMemoryCache::with_capacity(2);
+        cache.should_fetch("u1");
+        cache.mark_finished_with_color("u1", Some(png_bytes.clone()), Some(color));
+        assert_eq!(cache.dominant_color("u1"), Some(color));
+        cache.should_fetch("u2");
+        cache.mark_finished_with_color("u2", Some(png_bytes.clone()), Some([10, 20, 30]));
+        cache.should_fetch("u3");
+        cache.mark_finished_with_color("u3", Some(png_bytes), Some([50, 60, 70]));
+        assert_eq!(cache.dominant_color("u1"), None);
     }
 }

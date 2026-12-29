@@ -65,6 +65,8 @@ pub struct TrueShuffleQueue {
     next_round_order: Option<Vec<u64>>,
     current_removed: bool,
     current_removed_is_play_next: bool,
+    blocked_tracks: HashSet<u64>,
+    blocked_artists: HashSet<u64>,
 }
 
 impl Default for TrueShuffleQueue {
@@ -88,7 +90,38 @@ impl TrueShuffleQueue {
             next_round_order: None,
             current_removed: false,
             current_removed_is_play_next: false,
+            blocked_tracks: HashSet::new(),
+            blocked_artists: HashSet::new(),
         }
+    }
+
+    pub fn is_blocked(&self, track: &Track) -> bool {
+        self.blocked_tracks.contains(&track.id)
+            || track
+                .user
+                .as_ref()
+                .is_some_and(|u| u.id > 0 && self.blocked_artists.contains(&u.id))
+    }
+
+    pub fn set_blocklist(&mut self, tracks: HashSet<u64>, artists: HashSet<u64>) -> usize {
+        self.blocked_tracks = tracks;
+        self.blocked_artists = artists;
+        let to_remove: HashSet<u64> = self
+            .tracks
+            .iter()
+            .filter(|(_, tr)| self.is_blocked(tr))
+            .map(|(&id, _)| id)
+            .collect();
+        if to_remove.is_empty() {
+            return 0;
+        }
+        for id in &to_remove {
+            self.source_membership.remove(id);
+            self.tracks.remove(id);
+        }
+        self.prune_removed_ids(&to_remove);
+        self.shrink_oversized_collections();
+        to_remove.len()
     }
 
     pub fn len(&self) -> usize {
@@ -205,7 +238,7 @@ impl TrueShuffleQueue {
         let mut seen = HashSet::new();
         let mut ids = Vec::with_capacity(incoming.len());
         for track in incoming {
-            if track.id == 0 || !seen.insert(track.id) {
+            if track.id == 0 || !seen.insert(track.id) || self.is_blocked(&track) {
                 continue;
             }
             let id = track.id;
@@ -254,7 +287,7 @@ impl TrueShuffleQueue {
         let mut existing_ids: HashSet<u64> = self.order.iter().copied().collect();
         let mut new_ids = Vec::new();
         for track in incoming {
-            if track.id == 0 {
+            if track.id == 0 || self.is_blocked(&track) {
                 continue;
             }
             let id = track.id;
@@ -301,7 +334,7 @@ impl TrueShuffleQueue {
         let mut added = 0usize;
 
         for track in tracks {
-            if track.id == 0 {
+            if track.id == 0 || self.is_blocked(&track) {
                 continue;
             }
             let id = track.id;
@@ -357,7 +390,7 @@ impl TrueShuffleQueue {
         let mut newly_added = Vec::new();
 
         for track in latest {
-            if track.id == 0 || !latest_ids.insert(track.id) {
+            if track.id == 0 || !latest_ids.insert(track.id) || self.is_blocked(&track) {
                 continue;
             }
             let id = track.id;
@@ -509,6 +542,9 @@ impl TrueShuffleQueue {
         let Some(track) = self.tracks.get(&track_id) else {
             return false;
         };
+        if self.is_blocked(track) {
+            return false;
+        }
         if drm_policy == DrmPolicy::SkipInShuffle && self.shuffle_enabled {
             let summary = track.transcoding_summary();
             if !summary.has_native_playable && (summary.widevine_drm > 0 || summary.unsupported_drm > 0) {
@@ -1871,5 +1907,42 @@ mod tests {
         assert_eq!(qs.peek_next_playable(DrmPolicy::SkipInShuffle).unwrap().id, 1);
         assert_eq!(qs.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 1);
         assert_eq!(qs.round(), 2);
+    }
+
+    #[test]
+    fn blocklist_filters_ingest_purges_live_queue_and_restores_on_unblock() {
+        let mut t1 = make_track(1, "Keep A", "Good Artist");
+        t1.user.as_mut().unwrap().id = 10;
+        let mut t2 = make_track(2, "Block Track", "Good Artist");
+        t2.user.as_mut().unwrap().id = 10;
+        let mut t3 = make_track(3, "Block Artist", "Bad Artist");
+        t3.user.as_mut().unwrap().id = 20;
+        let mut t4 = make_track(4, "Keep B", "Other Artist");
+        t4.user.as_mut().unwrap().id = 30;
+
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![t1.clone(), t2.clone(), t3.clone(), t4.clone()],
+            Some(1),
+        );
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.current_track().unwrap().id, 1);
+
+        let removed = q.set_blocklist(HashSet::from([2]), HashSet::from([20]));
+        assert_eq!(removed, 2);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.current_track().unwrap().id, 1);
+        assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 4);
+
+        // Re-merging blocked items must skip them.
+        assert_eq!(q.merge_source(SourceId::Feed, "Feed", vec![t2.clone(), t3.clone()]), 0);
+        assert_eq!(q.append_tracks(vec![t2.clone(), t3.clone()]), 0);
+
+        // Unblocking allows re-ingestion.
+        assert_eq!(q.set_blocklist(HashSet::new(), HashSet::new()), 0);
+        assert_eq!(q.merge_source(SourceId::Feed, "Feed", vec![t2, t3]), 2);
+        assert_eq!(q.len(), 4);
     }
 }

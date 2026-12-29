@@ -794,6 +794,14 @@ impl AudioEngine {
         })
     }
 
+    pub fn set_playback_speed(&self, speed: f32) -> Result<(), AudioError> {
+        self.send_cmd(MixerCommand::SetPlaybackSpeed(speed))
+    }
+
+    pub fn set_reverb(&self, mix: f32, room: f32) -> Result<(), AudioError> {
+        self.send_cmd(MixerCommand::SetReverb { mix, room })
+    }
+
     /// Plays a mono DJ voice clip over the output bus while smoothly ducking active music.
     pub fn play_voice_overlay(
         &mut self,
