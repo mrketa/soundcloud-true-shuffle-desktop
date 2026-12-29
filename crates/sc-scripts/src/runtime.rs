@@ -13,16 +13,19 @@ use boa_engine::gc::{Finalize, Trace};
 use boa_engine::job::{Job, JobExecutor};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsArray;
-use boa_engine::property::Attribute;
+use boa_engine::property::{Attribute, PropertyKey};
 use boa_engine::{
-    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, NativeFunction, Source,
-    js_string,
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue, JsVariant,
+    NativeFunction, Source, js_string,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::net::{FetchOptions, NetClient};
+use crate::net::{
+    FetchOptions, MAX_HEADER_NAME_LEN, MAX_HEADER_VALUE_LEN, MAX_REQUEST_BODY_BYTES,
+    MAX_REQUEST_HEADERS, NetClient,
+};
 use crate::protocol::{
     ActionLocation, SCRIPT_API_VERSION, ScriptActionSpec, ScriptAudioLevels, ScriptCommand,
     ScriptEvent, ScriptManagerUiSnapshot, ScriptManifest, ScriptPermission, ScriptRuntimeInfo,
@@ -30,7 +33,7 @@ use crate::protocol::{
     is_valid_soundcloud_resolve_url, parse_manifest, sanitize_script_id, validate_script_shortcut,
 };
 use crate::spec::EXAMPLE_SCRIPTS;
-use crate::storage::{MAX_SCRIPT_ID_LEN, ScriptStorage};
+use crate::storage::{MAX_SCRIPT_ID_LEN, MAX_STORE_BYTES, ScriptStorage};
 
 pub const MAX_SCRIPT_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_LOGS_PER_SCRIPT: usize = 50;
@@ -48,6 +51,10 @@ const MAX_ADD_TRACKS_LEN: usize = 500;
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024;
 const MAX_PENDING_SEARCH_CALLBACKS: usize = 64;
 const MAX_LISTENERS_PER_EVENT: usize = 64;
+const MAX_STORAGE_JSON_DEPTH: usize = 64;
+const MAX_STORAGE_ARRAY_LEN: u64 = 10_000;
+const MAX_STORAGE_OBJECT_KEYS: usize = 10_000;
+const MAX_STORAGE_TOTAL_NODES: usize = 20_000;
 const MAX_JOBS_PER_TURN: usize = 1_000;
 const MAX_QUEUED_JOBS: usize = 2_000;
 const MAX_LOG_LINE_CHARS: usize = 512;
@@ -303,6 +310,7 @@ enum VmMsg {
     SyncConfig {
         enabled_scripts: HashMap<String, String>,
         force_reload: bool,
+        cancel_rx: watch::Receiver<bool>,
     },
     SetRtHandle(tokio::runtime::Handle),
     Event(ScriptEvent),
@@ -493,7 +501,7 @@ impl ScriptManagerHandle {
             let shared = Arc::clone(&self.shared);
             let join = thread::Builder::new()
                 .name("sc-scripts-vm".to_string())
-                .spawn(move || run_vm_thread(scripts_dir, rt_handle, shared, rx, cancel_rx))
+                .spawn(move || run_vm_thread(scripts_dir, rt_handle, shared, rx))
                 .ok();
             if let Some(join) = join {
                 self.worker = Some(WorkerHandle {
@@ -501,15 +509,26 @@ impl ScriptManagerHandle {
                     cancel_tx,
                     join: Some(join),
                 });
-            } else {
-                return;
+                if let Some(worker) = &self.worker {
+                    worker.tx.send(VmMsg::SyncConfig {
+                        enabled_scripts: enabled_scripts.clone(),
+                        force_reload,
+                        cancel_rx,
+                    });
+                }
             }
+            return;
         }
 
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = &mut self.worker {
+            // Cancel any in-flight sc.net.fetch from the previous generation and issue a fresh token.
+            let _ = worker.cancel_tx.send(true);
+            let (next_cancel_tx, next_cancel_rx) = watch::channel(false);
+            worker.cancel_tx = next_cancel_tx;
             worker.tx.send(VmMsg::SyncConfig {
                 enabled_scripts: enabled_scripts.clone(),
                 force_reload,
+                cancel_rx: next_cancel_rx,
             });
         }
     }
@@ -855,21 +874,16 @@ impl ActiveScript {
         let Ok(val) = self.handlers_obj.get(key.clone(), &mut self.context) else {
             return Vec::new();
         };
-        let Some(obj) = val.as_object() else {
+        let Some(list) = val.as_object() else {
             return Vec::new();
         };
-        let Ok(arr) = JsArray::from_object(obj.clone()) else {
-            return Vec::new();
-        };
-        let Ok(len) = arr.length(&mut self.context) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(len as usize);
-        let mut remaining = Vec::with_capacity(len as usize);
+        let len = read_listener_list_len(&list, &mut self.context);
+        let mut out = Vec::with_capacity(len);
+        let mut remaining = Vec::with_capacity(len);
         let mut pruned_any = false;
 
         for i in 0..len {
-            let Ok(item) = arr.get(i, &mut self.context) else {
+            let Ok(item) = list.get(i as u32, &mut self.context) else {
                 continue;
             };
             let Some(entry) = item.as_object() else {
@@ -899,13 +913,25 @@ impl ActiveScript {
         if pruned_any {
             if remaining.is_empty() {
                 let _ = self.handlers_obj.delete_property_or_throw(key, &mut self.context);
-            } else if let Ok(next_arr) = JsArray::new(&mut self.context) {
-                for entry in remaining {
-                    let _ = next_arr.push(entry, &mut self.context);
+            } else if let Ok(next_list) = new_listener_list(&mut self.context) {
+                let next_len = remaining.len().min(MAX_LISTENERS_PER_EVENT);
+                for (idx, entry) in remaining.into_iter().take(next_len).enumerate() {
+                    let _ = next_list.create_data_property_or_throw(
+                        idx as u32,
+                        entry,
+                        &mut self.context,
+                    );
                 }
-                let _ = self
-                    .handlers_obj
-                    .set(key, next_arr, true, &mut self.context);
+                let _ = next_list.create_data_property_or_throw(
+                    js_string!("len"),
+                    JsValue::from(next_len as u32),
+                    &mut self.context,
+                );
+                let _ = self.handlers_obj.create_data_property_or_throw(
+                    key,
+                    next_list,
+                    &mut self.context,
+                );
             }
         }
         out
@@ -993,7 +1019,6 @@ fn run_vm_thread(
     rt_handle: Option<tokio::runtime::Handle>,
     shared: Arc<Mutex<SharedBridge>>,
     rx: VmMailbox,
-    cancel_rx: watch::Receiver<bool>,
 ) {
     let storage = Rc::new(RefCell::new(ScriptStorage::new(&scripts_dir)));
     let net = Rc::new(NetClient::new());
@@ -1014,6 +1039,7 @@ fn run_vm_thread(
             Some(VmMsg::SyncConfig {
                 enabled_scripts,
                 force_reload,
+                cancel_rx,
             }) => {
                 let unloaded = sync_scripts(
                     &scripts_dir,
@@ -1266,6 +1292,9 @@ fn sync_scripts(
         if keep_ids.contains(&manifest.id)
             && let Some(existing) = records.remove(&manifest.id)
         {
+            if let Some(active) = &existing.active {
+                active.host.0.borrow_mut().cancel_rx = cancel_rx.clone();
+            }
             next_records.insert(manifest.id.clone(), existing);
             continue;
         }
@@ -1560,6 +1589,237 @@ fn json_to_js(val: Value, ctx: &mut Context) -> JsResult<JsValue> {
     JsValue::from_json(&val, ctx)
 }
 
+struct StorageJsonBudget {
+    bytes: usize,
+    nodes: usize,
+}
+
+impl StorageJsonBudget {
+    fn new() -> Self {
+        Self { bytes: 0, nodes: 0 }
+    }
+
+    fn add_bytes(&mut self, n: usize) -> JsResult<()> {
+        let next = self.bytes.checked_add(n).ok_or_else(|| {
+            JsNativeError::range()
+                .with_message(format!("Storage value exceeds {MAX_STORE_BYTES} byte limit"))
+        })?;
+        if next > MAX_STORE_BYTES {
+            return Err(JsNativeError::range()
+                .with_message(format!("Storage value exceeds {MAX_STORE_BYTES} byte limit"))
+                .into());
+        }
+        self.bytes = next;
+        Ok(())
+    }
+
+    fn add_node(&mut self) -> JsResult<()> {
+        let next = self.nodes.checked_add(1).ok_or_else(|| {
+            JsNativeError::range().with_message("Storage value has too many entries")
+        })?;
+        if next > MAX_STORAGE_TOTAL_NODES {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "Storage value exceeds max {MAX_STORAGE_TOTAL_NODES} entries"
+                ))
+                .into());
+        }
+        self.nodes = next;
+        Ok(())
+    }
+}
+
+fn add_json_escaped_str_bytes(s: &str, budget: &mut StorageJsonBudget) -> JsResult<()> {
+    budget.add_bytes(2)?;
+    for ch in s.chars() {
+        let len = match ch {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        budget.add_bytes(len)?;
+    }
+    Ok(())
+}
+
+fn js_to_bounded_json(val: &JsValue, ctx: &mut Context) -> JsResult<Option<Value>> {
+    let mut budget = StorageJsonBudget::new();
+    let mut seen = Vec::new();
+    js_value_to_bounded_json(val, 0, &mut budget, &mut seen, ctx)
+}
+
+fn js_value_to_bounded_json(
+    val: &JsValue,
+    depth: usize,
+    budget: &mut StorageJsonBudget,
+    seen: &mut Vec<JsObject>,
+    ctx: &mut Context,
+) -> JsResult<Option<Value>> {
+    match val.variant() {
+        JsVariant::Undefined | JsVariant::Symbol(_) => Ok(None),
+        JsVariant::Null => {
+            budget.add_bytes(4)?;
+            Ok(Some(Value::Null))
+        }
+        JsVariant::Boolean(b) => {
+            budget.add_bytes(if b { 4 } else { 5 })?;
+            Ok(Some(Value::Bool(b)))
+        }
+        JsVariant::Integer32(i) => {
+            let num = serde_json::Number::from(i);
+            budget.add_bytes(num.to_string().len())?;
+            Ok(Some(Value::Number(num)))
+        }
+        JsVariant::Float64(f) => {
+            if !f.is_finite() {
+                budget.add_bytes(4)?;
+                return Ok(Some(Value::Null));
+            }
+            let num = if f == 0.0 {
+                serde_json::Number::from(0)
+            } else if f.fract() == 0.0
+                && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
+            {
+                serde_json::Number::from(f as i64)
+            } else {
+                serde_json::Number::from_f64(f).ok_or_else(|| {
+                    JsNativeError::typ().with_message("Storage number is not JSON-serializable")
+                })?
+            };
+            budget.add_bytes(num.to_string().len())?;
+            Ok(Some(Value::Number(num)))
+        }
+        JsVariant::BigInt(_) => Err(JsNativeError::typ()
+            .with_message("BigInt values are not JSON-serializable")
+            .into()),
+        JsVariant::String(s) => {
+            if s.len() > MAX_STORE_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message(format!("Storage value exceeds {MAX_STORE_BYTES} byte limit"))
+                    .into());
+            }
+            let text = s.to_std_string_escaped();
+            add_json_escaped_str_bytes(&text, budget)?;
+            Ok(Some(Value::String(text)))
+        }
+        JsVariant::Object(obj) => {
+            if obj.is_callable() {
+                return Ok(None);
+            }
+            if depth >= MAX_STORAGE_JSON_DEPTH {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "Storage value exceeds max nesting depth of {MAX_STORAGE_JSON_DEPTH}"
+                    ))
+                    .into());
+            }
+            if seen.iter().any(|prev| JsObject::equals(prev, &obj)) {
+                return Err(JsNativeError::typ()
+                    .with_message("Circular reference in storage value")
+                    .into());
+            }
+            seen.push(obj.clone());
+            let result = (|| -> JsResult<Option<Value>> {
+                if obj.is_array() {
+                    let arr = JsArray::from_object(obj.clone())?;
+                    let len = arr.length(ctx)?;
+                    if len > MAX_STORAGE_ARRAY_LEN {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Storage array exceeds max length of {MAX_STORAGE_ARRAY_LEN}"
+                            ))
+                            .into());
+                    }
+                    budget.add_bytes(2)?;
+                    let mut out = Vec::with_capacity((len as usize).min(256));
+                    for i in 0..len {
+                        budget.add_node()?;
+                        if i > 0 {
+                            budget.add_bytes(1)?;
+                        }
+                        if !obj.has_own_property(i, ctx)? {
+                            return Err(JsNativeError::typ()
+                                .with_message("Sparse arrays are not supported in sc.storage.set")
+                                .into());
+                        }
+                        let elem = obj.get(i, ctx)?;
+                        match js_value_to_bounded_json(&elem, depth + 1, budget, seen, ctx)? {
+                            Some(v) => out.push(v),
+                            None => {
+                                budget.add_bytes(4)?;
+                                out.push(Value::Null);
+                            }
+                        }
+                    }
+                    Ok(Some(Value::Array(out)))
+                } else {
+                    let keys = obj.own_property_keys(ctx)?;
+                    if keys.len() > MAX_STORAGE_OBJECT_KEYS {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Storage object exceeds max {MAX_STORAGE_OBJECT_KEYS} keys"
+                            ))
+                            .into());
+                    }
+                    budget.add_bytes(2)?;
+                    let mut map = serde_json::Map::new();
+                    for key in keys {
+                        if matches!(key, PropertyKey::Symbol(_)) {
+                            continue;
+                        }
+                        let desc = {
+                            let borrowed = obj.borrow();
+                            borrowed.properties().get(&key)
+                        };
+                        let Some(desc) = desc else {
+                            continue;
+                        };
+                        if desc.enumerable() != Some(true) {
+                            continue;
+                        }
+                        let key_str = match &key {
+                            PropertyKey::String(s) => {
+                                if s.len() > MAX_STORE_BYTES {
+                                    return Err(JsNativeError::range()
+                                        .with_message(format!(
+                                            "Storage value exceeds {MAX_STORE_BYTES} byte limit"
+                                        ))
+                                        .into());
+                                }
+                                s.to_std_string_escaped()
+                            }
+                            PropertyKey::Index(idx) => idx.get().to_string(),
+                            PropertyKey::Symbol(_) => continue,
+                        };
+                        budget.add_node()?;
+                        let saved_bytes = budget.bytes;
+                        if !map.is_empty() {
+                            budget.add_bytes(1)?;
+                        }
+                        add_json_escaped_str_bytes(&key_str, budget)?;
+                        budget.add_bytes(1)?;
+                        let prop_val = match desc.value() {
+                            Some(v) => v.clone(),
+                            None => obj.get(key, ctx)?,
+                        };
+                        match js_value_to_bounded_json(&prop_val, depth + 1, budget, seen, ctx)? {
+                            Some(v) => {
+                                map.insert(key_str, v);
+                            }
+                            None => {
+                                budget.bytes = saved_bytes;
+                            }
+                        }
+                    }
+                    Ok(Some(Value::Object(map)))
+                }
+            })();
+            seen.pop();
+            result
+        }
+    }
+}
+
 fn struct_to_js<T: serde::Serialize>(val: &T, ctx: &mut Context) -> JsResult<JsValue> {
     let json = serde_json::to_value(val)
         .map_err(|e| JsNativeError::error().with_message(format!("Serialize error: {e}")))?;
@@ -1670,6 +1930,24 @@ fn parse_eq_bands(val: &JsValue, api: &str, ctx: &mut Context) -> JsResult<[f32;
     Ok(bands_db)
 }
 
+fn new_listener_list(ctx: &mut Context) -> JsResult<JsObject> {
+    let list = JsObject::with_null_proto();
+    list.create_data_property_or_throw(js_string!("len"), JsValue::from(0u32), ctx)?;
+    Ok(list)
+}
+
+fn read_listener_list_len(list: &JsObject, ctx: &mut Context) -> usize {
+    let Ok(val) = list.get(js_string!("len"), ctx) else {
+        return 0;
+    };
+    let raw = match val.variant() {
+        JsVariant::Integer32(i) if i > 0 => i as usize,
+        JsVariant::Float64(f) if f.is_finite() && f > 0.0 => f as usize,
+        _ => return 0,
+    };
+    raw.min(MAX_LISTENERS_PER_EVENT)
+}
+
 fn register_event_listener(
     args: &[JsValue],
     registry: &CallbackRegistry,
@@ -1695,16 +1973,17 @@ fn register_event_listener(
     }
     let key = js_string!(event_name);
     let existing = registry.handlers.get(key.clone(), ctx)?;
-    let arr = if let Some(obj) = existing.as_object()
-        && let Ok(arr) = JsArray::from_object(obj.clone())
-    {
-        arr
+    let list = if let Some(obj) = existing.as_object() {
+        obj.clone()
     } else {
-        let arr = JsArray::new(ctx)?;
-        registry.handlers.set(key, arr.clone(), true, ctx)?;
-        arr
+        let list = new_listener_list(ctx)?;
+        registry
+            .handlers
+            .create_data_property_or_throw(key, list.clone(), ctx)?;
+        list
     };
-    if arr.length(ctx)? >= MAX_LISTENERS_PER_EVENT as u64 {
+    let len = read_listener_list_len(&list, ctx);
+    if len >= MAX_LISTENERS_PER_EVENT {
         return Err(JsNativeError::range()
             .with_message(format!(
                 "Event listener limit exceeded (max {MAX_LISTENERS_PER_EVENT} per event)"
@@ -1712,9 +1991,10 @@ fn register_event_listener(
             .into());
     }
     let entry = JsObject::with_null_proto();
-    entry.set(js_string!("fn"), cb_obj.clone(), true, ctx)?;
-    entry.set(js_string!("once"), JsValue::from(once), true, ctx)?;
-    arr.push(entry, ctx)?;
+    entry.create_data_property_or_throw(js_string!("fn"), cb_obj.clone(), ctx)?;
+    entry.create_data_property_or_throw(js_string!("once"), JsValue::from(once), ctx)?;
+    list.create_data_property_or_throw(len as u32, entry, ctx)?;
+    list.create_data_property_or_throw(js_string!("len"), JsValue::from((len + 1) as u32), ctx)?;
     Ok(JsValue::undefined())
 }
 
@@ -1737,17 +2017,14 @@ fn remove_event_listener(
     }
     let key = js_string!(event_name);
     let existing = registry.handlers.get(key.clone(), ctx)?;
-    let Some(obj) = existing.as_object() else {
+    let Some(list) = existing.as_object() else {
         return Ok(JsValue::undefined());
     };
-    let Ok(arr) = JsArray::from_object(obj.clone()) else {
-        return Ok(JsValue::undefined());
-    };
-    let len = arr.length(ctx)?;
+    let len = read_listener_list_len(&list, ctx);
     let mut kept = 0usize;
-    let next_arr = JsArray::new(ctx)?;
+    let next_list = new_listener_list(ctx)?;
     for i in 0..len {
-        let item = arr.get(i, ctx)?;
+        let item = list.get(i as u32, ctx)?;
         let keep = if let Some(entry) = item.as_object() {
             let fn_val = entry.get(js_string!("fn"), ctx)?;
             !fn_val
@@ -1756,15 +2033,18 @@ fn remove_event_listener(
         } else {
             false
         };
-        if keep {
-            next_arr.push(item, ctx)?;
+        if keep && kept < MAX_LISTENERS_PER_EVENT {
+            next_list.create_data_property_or_throw(kept as u32, item, ctx)?;
             kept += 1;
         }
     }
     if kept == 0 {
         let _ = registry.handlers.delete_property_or_throw(key, ctx);
     } else {
-        registry.handlers.set(key, next_arr, true, ctx)?;
+        next_list.create_data_property_or_throw(js_string!("len"), JsValue::from(kept as u32), ctx)?;
+        registry
+            .handlers
+            .create_data_property_or_throw(key, next_list, ctx)?;
     }
     Ok(JsValue::undefined())
 }
@@ -4069,12 +4349,21 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
+                    {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(ScriptPermission::Storage, "sc.storage.set")?;
+                    }
                     let key = required_string(args, 0, "key", ctx)?;
+                    if key.starts_with(SETTING_STORAGE_PREFIX) {
+                        return Err(JsNativeError::error()
+                            .with_message("Storage key prefix is reserved")
+                            .into());
+                    }
                     let raw = args.get_or_undefined(1);
                     let json_opt = if raw.is_undefined() {
                         None
                     } else {
-                        match raw.to_json(ctx)? {
+                        match js_to_bounded_json(raw, ctx)? {
                             Some(v) => Some(v),
                             None => {
                                 return Err(JsNativeError::typ()
@@ -4084,12 +4373,6 @@ fn install_script_globals(
                         }
                     };
                     let mut state = h.0.borrow_mut();
-                    state.require_permission(ScriptPermission::Storage, "sc.storage.set")?;
-                    if key.starts_with(SETTING_STORAGE_PREFIX) {
-                        return Err(JsNativeError::error()
-                            .with_message("Storage key prefix is reserved")
-                            .into());
-                    }
                     let script_id = state.manifest.id.clone();
                     let res = match json_opt {
                         Some(v) => state.storage.borrow_mut().set(&script_id, &key, v),
@@ -4156,6 +4439,18 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
+                    let (script_id, allowed_domains, net, rt, cancel_rx) = {
+                        let mut state = h.0.borrow_mut();
+                        state.require_permission(ScriptPermission::NetFetch, "sc.net.fetch")?;
+                        (
+                            state.manifest.id.clone(),
+                            state.manifest.connect_domains.clone(),
+                            Rc::clone(&state.net),
+                            state.rt_handle.borrow().clone(),
+                            state.cancel_rx.clone(),
+                        )
+                    };
+
                     let url = required_string(args, 0, "url", ctx)?;
                     let mut opts = FetchOptions {
                         method: "GET".to_string(),
@@ -4170,32 +4465,75 @@ fn install_script_globals(
                         }
                         let headers_val = opts_obj.get(js_string!("headers"), ctx)?;
                         if let Some(headers_obj) = headers_val.as_object() {
-                            for key in headers_obj.own_property_keys(ctx)? {
+                            let keys = headers_obj.own_property_keys(ctx)?;
+                            if keys.len() > MAX_REQUEST_HEADERS {
+                                return Err(JsNativeError::range()
+                                    .with_message(format!(
+                                        "Too many request headers (max {MAX_REQUEST_HEADERS})"
+                                    ))
+                                    .into());
+                            }
+                            for key in keys {
+                                if let PropertyKey::String(ref s) = key
+                                    && s.len() > MAX_HEADER_NAME_LEN
+                                {
+                                    return Err(JsNativeError::range()
+                                        .with_message(format!(
+                                            "Request header name exceeds {MAX_HEADER_NAME_LEN} bytes"
+                                        ))
+                                        .into());
+                                }
                                 let k = key.to_string();
+                                if k.len() > MAX_HEADER_NAME_LEN {
+                                    return Err(JsNativeError::range()
+                                        .with_message(format!(
+                                            "Request header name exceeds {MAX_HEADER_NAME_LEN} bytes"
+                                        ))
+                                        .into());
+                                }
                                 let v = headers_obj.get(key, ctx)?;
                                 if !v.is_null_or_undefined() {
-                                    opts.headers
-                                        .insert(k, v.to_string(ctx)?.to_std_string_escaped());
+                                    let v_js = v.to_string(ctx)?;
+                                    if v_js.len() > MAX_HEADER_VALUE_LEN {
+                                        return Err(JsNativeError::range()
+                                            .with_message(format!(
+                                                "Request header value exceeds {MAX_HEADER_VALUE_LEN} bytes"
+                                            ))
+                                            .into());
+                                    }
+                                    let v_str = v_js.to_std_string_escaped();
+                                    if v_str.len() > MAX_HEADER_VALUE_LEN {
+                                        return Err(JsNativeError::range()
+                                            .with_message(format!(
+                                                "Request header value exceeds {MAX_HEADER_VALUE_LEN} bytes"
+                                            ))
+                                            .into());
+                                    }
+                                    opts.headers.insert(k, v_str);
                                 }
                             }
                         }
                         let body_val = opts_obj.get(js_string!("body"), ctx)?;
                         if !body_val.is_null_or_undefined() {
-                            opts.body = Some(body_val.to_string(ctx)?.to_std_string_escaped());
+                            let body_js = body_val.to_string(ctx)?;
+                            if body_js.len() > MAX_REQUEST_BODY_BYTES {
+                                return Err(JsNativeError::range()
+                                    .with_message(format!(
+                                        "Request body exceeds {MAX_REQUEST_BODY_BYTES} byte limit"
+                                    ))
+                                    .into());
+                            }
+                            let body_str = body_js.to_std_string_escaped();
+                            if body_str.len() > MAX_REQUEST_BODY_BYTES {
+                                return Err(JsNativeError::range()
+                                    .with_message(format!(
+                                        "Request body exceeds {MAX_REQUEST_BODY_BYTES} byte limit"
+                                    ))
+                                    .into());
+                            }
+                            opts.body = Some(body_str);
                         }
                     }
-
-                    let (script_id, allowed_domains, net, rt, cancel_rx) = {
-                        let mut state = h.0.borrow_mut();
-                        state.require_permission(ScriptPermission::NetFetch, "sc.net.fetch")?;
-                        (
-                            state.manifest.id.clone(),
-                            state.manifest.connect_domains.clone(),
-                            Rc::clone(&state.net),
-                            state.rt_handle.borrow().clone(),
-                            state.cancel_rx.clone(),
-                        )
-                    };
 
                     let Some(rt) = rt else {
                         return Err(JsNativeError::error()
@@ -5785,6 +6123,276 @@ sc.log("NONET_DENIED:" + denied);
         assert!(got_cbs, "callbacks did not all fire: {toasts:?}");
 
         mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_registry_ignores_array_prototype_pollution() {
+        let dir = make_temp_dir("proto-leak");
+        fs::write(
+            dir.join("proto.js"),
+            r#"// @name Proto Leak
+// @permissions playback:read
+let captured = null;
+Object.defineProperty(Array.prototype, "0", {
+  set(v) {
+    captured = this;
+  },
+  configurable: true,
+});
+function h1() {}
+function h2() {}
+sc.on("track_changed", h1);
+sc.once("track_changed", h2);
+sc.off("track_changed", h1);
+sc.log("CAPTURED:" + (captured !== null));
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        let ok = wait_until(Duration::from_secs(5), || {
+            mgr.ui_snapshot()
+                .scripts
+                .iter()
+                .find(|s| s.manifest.id == "proto")
+                .is_some_and(|s| s.running && s.logs.iter().any(|l| l.contains("CAPTURED:false")))
+        });
+        assert!(ok, "script failed or Array.prototype['0'] captured internal list");
+
+        // Trigger once-pruning as well; must remain clean and not hang/OOM.
+        mgr.emit_event(ScriptEvent::TrackChanged { track: None });
+        thread::sleep(Duration::from_millis(120));
+        let snap = mgr.ui_snapshot();
+        let rec = snap.scripts.iter().find(|s| s.manifest.id == "proto").unwrap();
+        assert!(rec.running, "script should still be healthy after dispatch: {:?}", rec.error);
+        assert!(rec.logs.iter().any(|l| l.contains("CAPTURED:false")));
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_set_checks_permission_first_and_rejects_sparse_deep_and_oversized_values() {
+        let dir = make_temp_dir("storage-bounds");
+        fs::write(
+            dir.join("unperm.js"),
+            r#"// @name Unperm Storage
+let getterRan = false;
+let errMsg = "";
+const evil = {
+  get boom() {
+    getterRan = true;
+    return "x";
+  },
+};
+try {
+  sc.storage.set("k", evil);
+} catch (e) {
+  errMsg = String(e);
+}
+sc.log("GETTER:" + getterRan + "|DENIED:" + errMsg.includes("Missing permission"));
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("perm.js"),
+            r#"// @name Perm Storage
+// @permissions storage
+let sparseRejected = false;
+const sparse = [];
+sparse[10] = 1;
+try {
+  sc.storage.set("sparse", sparse);
+} catch (e) {
+  sparseRejected = String(e).includes("Sparse");
+}
+
+let deepRejected = false;
+let deep = { leaf: 1 };
+for (let i = 0; i < 80; i++) {
+  deep = { next: deep };
+}
+try {
+  sc.storage.set("deep", deep);
+} catch (e) {
+  deepRejected = String(e).includes("depth");
+}
+
+let bigRejected = false;
+let big = "a";
+for (let i = 0; i < 21; i++) {
+  big += big;
+}
+try {
+  sc.storage.set("big", big);
+} catch (e) {
+  bigRejected = String(e).includes("byte limit");
+}
+
+let okSaved = false;
+sc.storage.set("ok", { a: 1, b: [2, 3] });
+const got = sc.storage.get("ok");
+okSaved = got && got.a === 1 && got.b[1] === 3;
+sc.log("SPARSE:" + sparseRejected + "|DEEP:" + deepRejected + "|BIG:" + bigRejected + "|OK:" + okSaved);
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        let done = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            let unperm_ok = ui
+                .scripts
+                .iter()
+                .find(|s| s.manifest.id == "unperm")
+                .is_some_and(|s| s.logs.iter().any(|l| l.contains("GETTER:false|DENIED:true")));
+            let perm_ok = ui
+                .scripts
+                .iter()
+                .find(|s| s.manifest.id == "perm")
+                .is_some_and(|s| {
+                    s.logs
+                        .iter()
+                        .any(|l| l.contains("SPARSE:true|DEEP:true|BIG:true|OK:true"))
+                });
+            unperm_ok && perm_ok
+        });
+        assert!(done, "storage bound assertions failed: {:?}", mgr.ui_snapshot().scripts);
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn net_fetch_checks_permission_first_and_caps_headers() {
+        let dir = make_temp_dir("net-bounds");
+        fs::write(
+            dir.join("unperm-net.js"),
+            r#"// @name Unperm Net
+let getterRan = false;
+let errMsg = "";
+const headers = {
+  get x() {
+    getterRan = true;
+    return "1";
+  },
+};
+try {
+  sc.net.fetch("https://example.com", { headers });
+} catch (e) {
+  errMsg = String(e);
+}
+sc.log("GETTER:" + getterRan + "|DENIED:" + errMsg.includes("Missing permission"));
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("oversized-headers.js"),
+            r#"// @name Oversized Headers
+// @permissions net:fetch
+// @connect example.com
+let tooManyRejected = false;
+let getterRan = false;
+const headers = {};
+for (let i = 0; i < 40; i++) {
+  Object.defineProperty(headers, "x-h-" + i, {
+    enumerable: true,
+    get() {
+      getterRan = true;
+      return "v";
+    },
+  });
+}
+try {
+  sc.net.fetch("https://example.com", { headers });
+} catch (e) {
+  tooManyRejected = String(e).includes("Too many request headers");
+}
+sc.log("TOOMANY:" + tooManyRejected + "|GETTER:" + getterRan);
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        let done = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            let unperm_ok = ui
+                .scripts
+                .iter()
+                .find(|s| s.manifest.id == "unperm-net")
+                .is_some_and(|s| s.logs.iter().any(|l| l.contains("GETTER:false|DENIED:true")));
+            let headers_ok = ui
+                .scripts
+                .iter()
+                .find(|s| s.manifest.id == "oversized-headers")
+                .is_some_and(|s| s.logs.iter().any(|l| l.contains("TOOMANY:true|GETTER:false")));
+            unperm_ok && headers_ok
+        });
+        assert!(done, "net fetch bound assertions failed: {:?}", mgr.ui_snapshot().scripts);
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_cancels_previous_generation_token_and_reissues_fresh_one() {
+        let dir = make_temp_dir("reload-cancel");
+        fs::write(
+            dir.join("idle.js"),
+            "// @name Idle\n// @permissions playback:read\nsc.log('READY');\n",
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        assert!(wait_until(Duration::from_secs(5), || {
+            mgr.ui_snapshot()
+                .scripts
+                .first()
+                .is_some_and(|s| s.running)
+        }));
+
+        let first_rx = mgr
+            .worker
+            .as_ref()
+            .expect("worker running")
+            .cancel_tx
+            .subscribe();
+        assert!(!*first_rx.borrow());
+
+        // Reloading / syncing cancels the old generation token and creates a fresh false token.
+        mgr.force_reload(true, &approved);
+        assert!(
+            *first_rx.borrow(),
+            "previous generation cancel token must be tripped on reload"
+        );
+        let second_rx = mgr
+            .worker
+            .as_ref()
+            .expect("worker running")
+            .cancel_tx
+            .subscribe();
+        assert!(
+            !*second_rx.borrow(),
+            "new generation cancel token must start uncancelled"
+        );
+
+        // Shutdown cancels the latest generation token.
+        mgr.shutdown();
+        assert!(
+            *second_rx.borrow(),
+            "shutdown must trip the active generation cancel token"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

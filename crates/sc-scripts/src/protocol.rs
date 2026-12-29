@@ -119,7 +119,40 @@ pub struct ScriptManifest {
     pub permissions_fingerprint: String,
 }
 
+fn is_windows_reserved_name(id: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitizes an arbitrary filename stem into a safe script ID using `[a-zA-Z0-9_-]`.
+///
+/// Prefixes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
+/// `LPT1`-`LPT9`, case-insensitive) with `"script-"` and enforces the 64-character limit
+/// expected by `storage::sanitize_script_id`.
 pub fn sanitize_script_id(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
@@ -132,11 +165,26 @@ pub fn sanitize_script_id(raw: &str) -> String {
         })
         .collect();
     let trimmed = sanitized.trim_matches(['-', '_']);
-    if trimmed.is_empty() {
+    let mut id = if trimmed.is_empty() {
         "script".to_string()
     } else {
         trimmed.to_string()
+    };
+    if is_windows_reserved_name(&id) {
+        id = format!("script-{id}");
     }
+    if id.len() > crate::storage::MAX_SCRIPT_ID_LEN {
+        id.truncate(crate::storage::MAX_SCRIPT_ID_LEN);
+        let cleaned = id.trim_end_matches(['-', '_']);
+        if cleaned.is_empty() {
+            return "script".to_string();
+        }
+        id = cleaned.to_string();
+        if is_windows_reserved_name(&id) {
+            id = format!("script-{id}");
+        }
+    }
+    id
 }
 
 /// Validates and normalizes a `@connect` domain entry.
@@ -1646,5 +1694,44 @@ sc.log("loaded");
         let snap_decoded: ScriptStateSnapshot = serde_json::from_str(&snap_json).unwrap();
         assert_eq!(snap_decoded, snap);
         assert_eq!(SCRIPT_API_VERSION, "2.1");
+    }
+
+    #[test]
+    fn sanitize_script_id_prefixes_windows_reserved_names_and_caps_length() {
+        for (raw, expected) in [
+            ("con", "script-con"),
+            ("CON", "script-CON"),
+            ("_aux_", "script-aux"),
+            ("nul", "script-nul"),
+            ("prn", "script-prn"),
+            ("com1", "script-com1"),
+            ("COM9", "script-COM9"),
+            ("lpt1", "script-lpt1"),
+            ("LPT9", "script-LPT9"),
+            ("---", "script"),
+        ] {
+            let id = sanitize_script_id(raw);
+            assert_eq!(id, expected, "unexpected id for raw={raw:?}");
+            assert_eq!(
+                crate::storage::sanitize_script_id(&id).as_deref(),
+                Some(id.as_str()),
+                "storage must accept protocol-sanitized id {id:?}"
+            );
+        }
+
+        let long_id = sanitize_script_id(&"a".repeat(80));
+        assert_eq!(long_id.len(), crate::storage::MAX_SCRIPT_ID_LEN);
+        assert_eq!(
+            crate::storage::sanitize_script_id(&long_id).as_deref(),
+            Some(long_id.as_str())
+        );
+
+        let trailing_sep = format!("{}----", "b".repeat(62));
+        let truncated = sanitize_script_id(&trailing_sep);
+        assert_eq!(truncated.len(), 62);
+        assert_eq!(
+            crate::storage::sanitize_script_id(&truncated).as_deref(),
+            Some(truncated.as_str())
+        );
     }
 }

@@ -48,6 +48,10 @@ const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MAX_SEARCH_LIMIT: usize = 25;
 const MAX_WS_REQUEST_ID_CHARS: usize = 64;
 const MAX_WS_SUBSCRIBE_EVENTS: usize = 64;
+const MAX_AUTH_FAILURES_PER_WINDOW: usize = 20;
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(10);
+const AUTH_LOCKOUT_BASE: Duration = Duration::from_secs(1);
+const AUTH_LOCKOUT_MAX: Duration = Duration::from_secs(30);
 const COMMAND_SOURCE: &str = "companion-api";
 
 /// Generates a 256-bit cryptographically random API token encoded as 64 lowercase hex chars.
@@ -78,13 +82,14 @@ pub fn is_valid_host(host: &str, bound_port: u16) -> bool {
 
 /// Strictly validates an optional HTTP `Origin` header for localhost companion access.
 ///
-/// Allows omitted `Origin`, `"null"`, `"file://"`, and `"http://127.0.0.1"` /
+/// Allows omitted `Origin`, `"file://"`, and `"http://127.0.0.1"` /
 /// `"http://localhost"` with an optional valid port and no path, query, fragment, or user-info.
+/// Rejects `"null"` by default to prevent sandboxed-iframe CORS / CSWSH bypasses.
 pub fn is_valid_origin(origin: Option<&str>) -> bool {
     let Some(origin) = origin else {
         return true;
     };
-    if origin == "null" || origin == "file://" {
+    if origin == "file://" {
         return true;
     }
     let lower = origin.to_ascii_lowercase();
@@ -147,6 +152,71 @@ impl RateLimiter {
     }
 }
 
+struct AuthFailureState {
+    failures: VecDeque<Instant>,
+    lockout_level: u32,
+    blocked_until: Option<Instant>,
+}
+
+struct AuthFailureLimiter {
+    state: Mutex<AuthFailureState>,
+}
+
+impl AuthFailureLimiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AuthFailureState {
+                failures: VecDeque::new(),
+                lockout_level: 0,
+                blocked_until: None,
+            }),
+        }
+    }
+
+    fn is_blocked(&self) -> bool {
+        let now = Instant::now();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(until) = guard.blocked_until {
+            if now < until {
+                return true;
+            }
+            guard.blocked_until = None;
+        }
+        false
+    }
+
+    /// Records a failed auth attempt. Returns `true` when rate-limiting / backoff is triggered.
+    fn record_failure(&self) -> bool {
+        let now = Instant::now();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard
+            .failures
+            .front()
+            .is_some_and(|ts| now.duration_since(*ts) >= AUTH_FAIL_WINDOW)
+        {
+            guard.failures.pop_front();
+        }
+        guard.failures.push_back(now);
+        if guard.failures.len() > MAX_AUTH_FAILURES_PER_WINDOW {
+            let mult = 1u32
+                .checked_shl(guard.lockout_level.min(5))
+                .unwrap_or(u32::MAX);
+            let backoff = AUTH_LOCKOUT_BASE.saturating_mul(mult).min(AUTH_LOCKOUT_MAX);
+            guard.blocked_until = Some(now + backoff);
+            guard.lockout_level = guard.lockout_level.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn record_success(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.failures.clear();
+        guard.lockout_level = 0;
+        guard.blocked_until = None;
+    }
+}
+
 /// Optional extra shared handles wired by the desktop host for Companion API v2 routes.
 #[derive(Clone, Default)]
 pub struct CompanionServerExtras {
@@ -170,6 +240,7 @@ struct ServerContext {
     ws_ping_interval: Duration,
     ws_pong_timeout: Duration,
     rate_limiter: RateLimiter,
+    auth_failure_limiter: AuthFailureLimiter,
 }
 
 /// Handle controlling a running localhost HTTP + WebSocket Companion API server.
@@ -278,6 +349,7 @@ impl CompanionServerHandle {
             ws_ping_interval,
             ws_pong_timeout,
             rate_limiter: RateLimiter::new(),
+            auth_failure_limiter: AuthFailureLimiter::new(),
         });
         let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let accept_task = rt.spawn(accept_loop(listener, ctx, semaphore, shutdown_rx));
@@ -645,7 +717,9 @@ async fn write_http_response_with_content_type(
     let mut header = format!(
         "HTTP/1.1 {status_code} {reason}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
     );
-    if let Some(origin) = cors_origin {
+    if status_code != 401
+        && let Some(origin) = cors_origin
+    {
         header.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nVary: Origin\r\n"
         ));
@@ -1128,11 +1202,38 @@ async fn handle_connection(
 
     // 5. WebSocket upgrade endpoint (`/api/v1/ws`): accepts Bearer header or `?token=`.
     if head.method == "GET" && head.path == "/api/v1/ws" {
-        if !check_ws_auth(&head, &ctx.token) {
+        if ctx.auth_failure_limiter.is_blocked() {
             let mut s = reader.into_inner();
-            send_json_error(&mut s, 401, "Unauthorized", origin, true, "unauthorized").await;
+            send_json_error(
+                &mut s,
+                429,
+                "Too Many Requests",
+                None,
+                false,
+                "too many failed authentication attempts",
+            )
+            .await;
             return;
         }
+        if !check_ws_auth(&head, &ctx.token) {
+            let throttled = ctx.auth_failure_limiter.record_failure();
+            let mut s = reader.into_inner();
+            if throttled {
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    None,
+                    false,
+                    "too many failed authentication attempts",
+                )
+                .await;
+            } else {
+                send_json_error(&mut s, 401, "Unauthorized", None, true, "unauthorized").await;
+            }
+            return;
+        }
+        ctx.auth_failure_limiter.record_success();
         let is_upgrade = header_has_token(head.headers.get("upgrade"), "websocket")
             && header_has_token(head.headers.get("connection"), "upgrade");
         if !is_upgrade {
@@ -1233,11 +1334,38 @@ async fn handle_connection(
     }
 
     // 6. All normal HTTP routes strictly require `Authorization: Bearer <token>` (never `?token=`).
-    if !check_http_auth(&head, &ctx.token) {
+    if ctx.auth_failure_limiter.is_blocked() {
         let mut s = reader.into_inner();
-        send_json_error(&mut s, 401, "Unauthorized", origin, true, "unauthorized").await;
+        send_json_error(
+            &mut s,
+            429,
+            "Too Many Requests",
+            None,
+            false,
+            "too many failed authentication attempts",
+        )
+        .await;
         return;
     }
+    if !check_http_auth(&head, &ctx.token) {
+        let throttled = ctx.auth_failure_limiter.record_failure();
+        let mut s = reader.into_inner();
+        if throttled {
+            send_json_error(
+                &mut s,
+                429,
+                "Too Many Requests",
+                None,
+                false,
+                "too many failed authentication attempts",
+            )
+            .await;
+        } else {
+            send_json_error(&mut s, 401, "Unauthorized", None, true, "unauthorized").await;
+        }
+        return;
+    }
+    ctx.auth_failure_limiter.record_success();
 
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/api/v1/health") => {
@@ -2600,7 +2728,6 @@ mod tests {
     fn is_valid_origin_allows_only_safe_local_origins() {
         for ok in [
             None,
-            Some("null"),
             Some("file://"),
             Some("http://127.0.0.1"),
             Some("http://127.0.0.1:8080"),
@@ -2613,6 +2740,7 @@ mod tests {
 
         for bad in [
             "",
+            "null",
             "https://evil.example",
             "http://evil.example",
             "http://localhost.evil.com",
@@ -4104,6 +4232,92 @@ mod tests {
         assert!(body.contains("\"ok\":true"));
 
         drop(dead_sockets);
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn origin_null_rejected_401_omits_acao_and_auth_failures_rate_limit() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::channel(MAX_CMD_QUEUE_CAPACITY);
+        let (event_tx, _event_rx) = broadcast::channel(16);
+
+        let mut server = CompanionServerHandle::start(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            state,
+            cmd_tx,
+            event_tx,
+        )
+        .expect("start server");
+        let addr = server.bound_addr();
+        let port = addr.port();
+
+        // Origin: null must be rejected with 403 on HTTP and WS routes.
+        let (status, head, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        let (ws_status, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/ws?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(ws_status, 403);
+
+        // 401 with valid local Origin must omit Access-Control-Allow-Origin.
+        let (status, head, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer wrong-token\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // First 20 failed auth attempts return 401 (1 already sent above); 21st triggers 429.
+        for i in 1..MAX_AUTH_FAILURES_PER_WINDOW {
+            let (status, head, _) = send_raw_http(
+                addr,
+                &format!(
+                    "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer wrong-token-{i}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(status, 401, "attempt {i} should be 401");
+            assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+        }
+
+        let (status, head, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer wrong-token-final\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 429, "repeated failed auth must be rate-limited");
+        assert!(!head.to_ascii_lowercase().contains("access-control-allow-origin"));
+
+        // During lockout backoff, even a valid token must be rejected with 429.
+        let (status, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 429, "auth lockout should block probes during backoff");
+
         server.shutdown();
     }
 }
