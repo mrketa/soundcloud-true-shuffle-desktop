@@ -327,27 +327,29 @@ pub const COMPANION_API_DOC: &str = r#"# True Shuffle Companion API (Localhost O
 
 The optional Companion API binds strictly to `127.0.0.1:<port>` (default port `38471`). It is disabled by default.
 
-## Authentication
-Every endpoint except `/api/v1/health` requires the bearer token configured in Settings:
+## Security & Authentication
+Every endpoint (including `/api/v1/health`) requires the bearer token configured in Settings:
 
 ```
 Authorization: Bearer <token>
 ```
 
-WebSocket upgrades (`/api/v1/ws`) also accept `?token=<token>` for browser and OBS clients that cannot send custom headers.
+WebSocket upgrades (`/api/v1/ws`) also accept `?token=<token>` for browser and OBS clients that cannot send custom headers. Normal HTTP routes do **not** accept `?token=`.
+
+Requests must carry a matching `Host` header (`127.0.0.1:<port>` or `localhost:<port>`). If an `Origin` header is present, only `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` are allowed.
 
 ## Endpoints
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/v1/health` | Liveness check (no auth). |
+| `GET` | `/api/v1/health` | Authenticated liveness check (`{ "ok": true, "version": "1" }`). |
 | `GET` | `/api/v1/state` | Current `ScriptStateSnapshot` JSON. |
-| `GET` | `/api/v1/queue` | Current queue, `current_index`, and play history. |
+| `GET` | `/api/v1/queue` | Current `queue`, `current_index`, `history`, and `shuffle_enabled`. |
 | `GET` | `/api/v1/library` | Likes, playlists, and feed. |
-| `GET` | `/api/v1/stats` | Listening summary stats. |
+| `GET` | `/api/v1/stats` | Listening summary stats (`ScriptStatsInfo`). |
 | `GET` | `/api/v1/spec` | Script API TypeScript definitions and Companion docs. |
-| `POST` | `/api/v1/command` | Execute a `ScriptCommand` JSON body (`{ "cmd": "..." }`). |
-| `GET` | `/api/v1/ws` | WebSocket stream emitting `ScriptEvent` JSON messages. |
+| `POST` | `/api/v1/command` | Execute a `ScriptCommand` JSON body (`{ "cmd": "..." }`); returns `{ "ok": true }`. |
+| `GET` | `/api/v1/ws` | WebSocket stream sending `{ "type": "hello", "state": ... }`, `{ "type": "event", "payload": ScriptEvent }`, and accepting `ScriptCommand` JSON frames (`ack` / `error` replies). |
 
 ## Examples
 
@@ -367,8 +369,9 @@ curl -sS -X POST \
 ```js
 const ws = new WebSocket("ws://127.0.0.1:38471/api/v1/ws?token=YOUR_TOKEN");
 ws.onmessage = (evt) => {
-  const payload = JSON.parse(evt.data);
-  console.log(payload.event, payload.data);
+  const msg = JSON.parse(evt.data);
+  if (msg.type === "hello") console.log("state", msg.state);
+  if (msg.type === "event") console.log(msg.payload.event, msg.payload.data);
 };
 ```
 "#;
