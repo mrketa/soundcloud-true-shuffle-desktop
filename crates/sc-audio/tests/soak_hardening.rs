@@ -35,11 +35,19 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 fn measure_rt_allocs<F: FnOnce()>(f: F) -> (usize, usize) {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            COUNT_THIS_THREAD.with(|c| c.set(false));
+        }
+    }
+
     TL_ALLOCS.with(|c| c.set(0));
     TL_DEALLOCS.with(|c| c.set(0));
     COUNT_THIS_THREAD.with(|c| c.set(true));
+    let _guard = ResetGuard;
     f();
-    COUNT_THIS_THREAD.with(|c| c.set(false));
+    drop(_guard);
     (TL_ALLOCS.with(Cell::get), TL_DEALLOCS.with(Cell::get))
 }
 
@@ -600,8 +608,9 @@ fn start_crossfade_while_paused_completes_without_deadlock() {
 fn atomic_stereo_alignment_under_single_sample_underruns_never_swaps_lr() {
     let sr = 48_000_u32;
     let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
-    // Small even ringbuffer forces frequent wraparounds where chunk slices split (1 + 1).
-    let (mut prod, cons) = RingBuffer::new(16);
+    // Odd-capacity (15-slot) ringbuffer forces every wraparound to hit index 14 -> 0
+    // with split slices (s1.len() == 1, s2.len() == 1) in pop_stereo.
+    let (mut prod, cons) = RingBuffer::new(15);
 
     cmd_tx
         .push(MixerCommand::LoadDeck {
@@ -613,14 +622,11 @@ fn atomic_stereo_alignment_under_single_sample_underruns_never_swaps_lr() {
         })
         .unwrap();
 
-    // Advance past the 240-frame micro-fade with a 1-sample-at-a-time start so wraparound
-    // split-slice reads (s1.len()==1, s2.len()==1) occur repeatedly.
     let mut three_frames = [0.0_f32; 6];
     let mut one_frame = [0.0_f32; 2];
     let mut frames_played_expected = 0u64;
     let mut underruns_expected = 0u64;
 
-    // Seed with 1 sample so future stereo pairs straddle the wraparound boundary cleanly.
     for cycle in 0..500u64 {
         // Push only Left (+0.7) -> mixer must refuse to pop orphan sample.
         prod.push(0.7).unwrap();
@@ -639,8 +645,8 @@ fn atomic_stereo_alignment_under_single_sample_underruns_never_swaps_lr() {
         assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), frames_played_expected);
         assert!(one_frame[0].is_finite() && one_frame[1].is_finite());
 
-        // Past the 5 ms (240-frame) ramp, verify strong L > 0 and R < 0 polarity (never swapped).
-        if cycle >= 100 {
+        // Past the 240-frame (5 ms) micro-fade ramp, verify strong L > 0 and R < 0 polarity (never swapped).
+        if cycle >= 240 {
             assert!(
                 one_frame[0] > 0.25 && one_frame[1] < -0.15,
                 "cycle={cycle}: L/R swapped or attenuated: L={}, R={}",
@@ -650,7 +656,7 @@ fn atomic_stereo_alignment_under_single_sample_underruns_never_swaps_lr() {
         }
     }
 
-    // Also stream 128 back-to-back pairs across the 16-slot ringbuffer starting at an odd index.
+    // Also stream 128 back-to-back pairs across the odd 15-slot ringbuffer with periodic 1-sample delays.
     let mut pair_buf = [0.0_f32; 2];
     for i in 0..128usize {
         if i % 7 == 0 {
@@ -744,10 +750,47 @@ fn stale_swap_deck_consumer_generation_rejected_uninterrupted() {
         block.iter().all(|&s| s > 0.3),
         "stale SwapDeckConsumer interrupted active gen-2 audio"
     );
-    drain_garbage(&mut garb_rx);
+    let mut scenario1_retired = 0usize;
+    while let Ok(retired) = garb_rx.pop() {
+        scenario1_retired += 1;
+        drop(retired);
+    }
+    assert_eq!(
+        scenario1_retired, 3,
+        "Scenario 1 should retire c_old plus 2 rejected stale consumers"
+    );
 
-    // Scenario 2: ClearDeck bumps generation; stale swaps with pre-clear generations are rejected.
+    // Scenario 2: ClearDeck bumps generation (2 -> 3); pre-clear SwapDeckConsumer(gen=2) is rejected.
+    let (mut p_pre_clear, c_pre_clear) = RingBuffer::new(64);
+    for _ in 0..16 {
+        p_pre_clear.push(-0.7).unwrap();
+        p_pre_clear.push(-0.7).unwrap();
+    }
     cmd_tx.push(MixerCommand::ClearDeck(DeckId::A)).unwrap();
+    cmd_tx
+        .push(MixerCommand::SwapDeckConsumer {
+            deck: DeckId::A,
+            consumer: c_pre_clear,
+            generation: 2,
+        })
+        .unwrap();
+    let (ac, dc) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut block));
+    assert_eq!((ac, dc), (0, 0));
+    assert!(
+        block.iter().all(|&s| s == 0.0),
+        "pre-clear SwapDeckConsumer(gen=2) should be ignored after ClearDeck"
+    );
+    assert!(tel.active_deck_drained.load(Ordering::Relaxed));
+    let mut cleared_retired = 0usize;
+    while let Ok(retired) = garb_rx.pop() {
+        cleared_retired += 1;
+        drop(retired);
+    }
+    assert_eq!(
+        cleared_retired, 2,
+        "ClearDeck should retire previous active consumer and reject pre-clear SwapDeckConsumer"
+    );
+
     let (mut p_after_clear, c_after_clear) = RingBuffer::new(65_536);
     for _ in 0..24_000 {
         p_after_clear.push(0.6).unwrap();
@@ -764,12 +807,7 @@ fn stale_swap_deck_consumer_generation_rejected_uninterrupted() {
         .unwrap();
     let (aw2, dw2) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut warmup));
     assert_eq!((aw2, dw2), (0, 0));
-    let mut cleared_retired = 0usize;
-    while let Ok(retired) = garb_rx.pop() {
-        cleared_retired += 1;
-        drop(retired);
-    }
-    assert_eq!(cleared_retired, 1, "ClearDeck should retire previous active consumer");
+    drain_garbage(&mut garb_rx);
 
     // Stream 50 stale SwapDeckConsumer commands (generations 0..10 and 20..60).
     let mut retired_count = 0usize;

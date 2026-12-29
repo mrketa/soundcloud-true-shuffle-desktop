@@ -873,6 +873,9 @@ fn active_track_removal_with_play_next_items_stress() {
                             .collect(),
                         Some(1),
                     );
+                    // Jump to the tail before merging so track 4 is inserted at the final index.
+                    let keep_tail = q.len() - 1;
+                    assert!(q.jump_to(keep_tail).is_some());
                     q.merge_source(
                         SourceId::Playlist(2),
                         "TailOnly",
@@ -882,6 +885,9 @@ fn active_track_removal_with_play_next_items_stress() {
             }
             let last_idx = q.len() - 1;
             let last_id = q.jump_to(last_idx).unwrap().id;
+            if matches!(kind, RemovalKind::RemoveSource) {
+                assert_eq!(last_id, 4);
+            }
             assert_eq!(q.current_index(), Some(last_idx));
             let prev_round = q.round();
 
