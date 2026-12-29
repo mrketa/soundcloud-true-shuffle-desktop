@@ -358,12 +358,14 @@ fn simulates_1000_diverse_users_end_to_end() {
             consumer: ca,
             auto_level_gain: if user_id % 9 == 0 { f32::NAN } else { 1.0 },
             make_active: true,
+            generation: 1,
         });
         let _ = cmd_tx.push(MixerCommand::LoadDeck {
             deck: DeckId::B,
             consumer: cb,
             auto_level_gain: 1.0,
             make_active: false,
+            generation: 1,
         });
         let _ = cmd_tx.push(MixerCommand::SetEq {
             enabled: user_id % 2 == 0,

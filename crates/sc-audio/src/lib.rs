@@ -13,13 +13,65 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use sc_model::{AutoLevelStats, CrossfadeCurve, DeckId, EqSettings};
 use thiserror::Error;
 
-pub use decoder::{AudioSource, DecodeReport, DecoderCommand, DecoderHandle, spawn_decoder_worker};
+pub use decoder::{
+    AudioSource, DecodeReport, DecoderCommand, DecoderHandle, DecoderState, spawn_decoder_worker,
+};
 pub use dsp::{
     AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq, RunningLevelMeter, clamp_finite,
     compute_auto_level_gain, evaluate_crossfade_gains, perceptual_volume_gain, soft_clip,
 };
 pub use mixer::{DualDeckMixer, MixerCommand, MixerSharedTelemetry};
 pub use output::{OutputSupervisor, list_output_devices};
+
+/// Strips userinfo, query strings, and fragments from a URL before including it in errors.
+pub(crate) fn redact_url_for_error(raw: &str) -> String {
+    if let Ok(url) = url::Url::parse(raw) {
+        if let Some(host) = url.host_str() {
+            return if let Some(port) = url.port() {
+                format!("{}://{}:{}{}", url.scheme(), host, port, url.path())
+            } else {
+                format!("{}://{}{}", url.scheme(), host, url.path())
+            };
+        }
+        return url.path().to_string();
+    }
+    raw.split(['?', '#']).next().unwrap_or(raw).to_string()
+}
+
+pub(crate) fn redact_error_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let idx = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..idx]);
+        let url_part = &rest[idx..];
+        let end = url_part
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ','))
+            .unwrap_or(url_part.len());
+        out.push_str(&redact_url_for_error(&url_part[..end]));
+        rest = &url_part[end..];
+    }
+    out
+}
+
+pub(crate) fn redact_reqwest_error(err: &reqwest::Error) -> String {
+    let mut msg = err.to_string();
+    if let Some(url) = err.url() {
+        let safe = redact_url_for_error(url.as_str());
+        msg = msg.replace(url.as_str(), &safe);
+    }
+    redact_error_string(&msg)
+}
 
 const RING_SECONDS: usize = 4;
 const CMD_QUEUE_CAPACITY: usize = 64;
@@ -55,6 +107,7 @@ pub struct EngineTelemetry {
     pub stream_errors: u64,
     pub crossfades_completed: u64,
     pub preempt_swaps: u64,
+    pub load_seq: u64,
     pub sample_rate: u32,
     pub peak_left: f32,
     pub peak_right: f32,
@@ -118,6 +171,7 @@ impl EngineTelemetry {
             stream_errors: shared.stream_errors.load(Ordering::Relaxed),
             crossfades_completed: shared.crossfades_completed.load(Ordering::Relaxed),
             preempt_swaps: shared.preempt_swaps.load(Ordering::Relaxed),
+            load_seq: shared.load_seq.load(Ordering::Relaxed),
             sample_rate: sr,
             peak_left,
             peak_right,
@@ -127,10 +181,44 @@ impl EngineTelemetry {
     }
 }
 
+enum EngineOutput {
+    Live(OutputSupervisor),
+    #[cfg(test)]
+    Headless { sample_rate: u32 },
+}
+
+impl EngineOutput {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            EngineOutput::Live(out) => out.sample_rate(),
+            #[cfg(test)]
+            EngineOutput::Headless { sample_rate } => *sample_rate,
+        }
+    }
+
+    fn device_name(&self) -> String {
+        match self {
+            EngineOutput::Live(out) => out.device_name(),
+            #[cfg(test)]
+            EngineOutput::Headless { .. } => "Headless Test Output".to_string(),
+        }
+    }
+}
+
+enum RetireWhen {
+    CrossfadeCompleted(u64),
+    PreemptCompleted(u64),
+}
+
+struct RetiringDecoder {
+    handle: DecoderHandle,
+    when: RetireWhen,
+}
+
 pub struct AudioEngine {
     rt_handle: tokio::runtime::Handle,
     http: Client,
-    output: OutputSupervisor,
+    output: EngineOutput,
     cmd_tx: Arc<Mutex<Producer<MixerCommand>>>,
     garbage_rx: Consumer<Consumer<f32>>,
     auto_level_tx: mpsc::Sender<AutoLevelStats>,
@@ -139,6 +227,9 @@ pub struct AudioEngine {
     deck_a: Option<DecoderHandle>,
     deck_b: Option<DecoderHandle>,
     standby_deck: Option<DeckId>,
+    logical_active_deck: DeckId,
+    next_deck_gen: u64,
+    retiring_decoders: Vec<RetiringDecoder>,
 }
 
 impl AudioEngine {
@@ -167,7 +258,7 @@ impl AudioEngine {
         Ok(Self {
             rt_handle,
             http,
-            output,
+            output: EngineOutput::Live(output),
             cmd_tx: Arc::new(Mutex::new(cmd_tx)),
             garbage_rx,
             auto_level_tx,
@@ -176,6 +267,9 @@ impl AudioEngine {
             deck_a: None,
             deck_b: None,
             standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
         })
     }
 
@@ -199,11 +293,26 @@ impl AudioEngine {
         self.output.sample_rate() as usize * 2 * RING_SECONDS
     }
 
-    /// Drops retired `rtrb::Consumer<f32>` buffers on the control thread so the audio callback never frees heap memory.
+    /// Drops retired `rtrb::Consumer<f32>` buffers on the control thread so the audio callback never frees heap memory,
+    /// and signals stop on outgoing decoders whose transition has completed.
     pub fn reap_retired_consumers(&mut self) {
         while let Ok(retired) = self.garbage_rx.pop() {
             drop(retired);
         }
+        let xfades = self.telemetry.crossfades_completed.load(Ordering::Relaxed);
+        let preempts = self.telemetry.preempt_swaps.load(Ordering::Relaxed);
+        self.retiring_decoders.retain(|ret| {
+            let done = match ret.when {
+                RetireWhen::CrossfadeCompleted(target) => xfades >= target,
+                RetireWhen::PreemptCompleted(target) => preempts >= target,
+            };
+            if done {
+                ret.handle.signal_stop();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn active_deck(&self) -> DeckId {
@@ -215,22 +324,67 @@ impl AudioEngine {
     }
 
     pub fn standby_deck_id(&self) -> DeckId {
-        match self.active_deck() {
+        Self::other_deck(self.logical_active_deck)
+    }
+
+    #[inline]
+    fn other_deck(deck: DeckId) -> DeckId {
+        match deck {
             DeckId::A => DeckId::B,
             DeckId::B => DeckId::A,
         }
     }
 
+    fn deck_handle(&self, deck: DeckId) -> Option<&DecoderHandle> {
+        match deck {
+            DeckId::A => self.deck_a.as_ref(),
+            DeckId::B => self.deck_b.as_ref(),
+        }
+    }
+
+    fn take_deck_handle(&mut self, deck: DeckId) -> Option<DecoderHandle> {
+        match deck {
+            DeckId::A => self.deck_a.take(),
+            DeckId::B => self.deck_b.take(),
+        }
+    }
+
     pub fn has_standby_decoder(&self) -> bool {
-        self.standby_deck.is_some()
+        let Some(deck) = self.standby_deck else {
+            return false;
+        };
+        let Some(h) = self.deck_handle(deck) else {
+            return false;
+        };
+        if h.is_failed() || h.is_stopped() {
+            return false;
+        }
+        if h.is_eof() && h.played_frames_hint.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        true
     }
 
     pub fn active_decoder_eof(&self) -> bool {
-        let active = match self.active_deck() {
-            DeckId::A => self.deck_a.as_ref(),
-            DeckId::B => self.deck_b.as_ref(),
-        };
-        active.is_some_and(|h| h.eof_flag.load(Ordering::Acquire))
+        self.deck_handle(self.logical_active_deck)
+            .is_some_and(DecoderHandle::is_eof)
+    }
+
+    pub fn active_decoder_failed(&self) -> Option<String> {
+        self.deck_handle(self.logical_active_deck)
+            .and_then(DecoderHandle::failed_reason)
+    }
+
+    pub fn clear_standby(&mut self) {
+        self.reap_retired_consumers();
+        if let Some(deck) = self.standby_deck.take()
+            && deck != self.logical_active_deck
+        {
+            if let Some(prev) = self.take_deck_handle(deck) {
+                prev.signal_stop();
+            }
+            let _ = self.send_cmd(MixerCommand::ClearDeck(deck));
+        }
     }
 
     fn send_cmd(&self, cmd: MixerCommand) -> Result<(), AudioError> {
@@ -251,6 +405,12 @@ impl AudioEngine {
         }
     }
 
+    fn stop_retiring_decoders(&mut self) {
+        for ret in self.retiring_decoders.drain(..) {
+            ret.handle.signal_stop();
+        }
+    }
+
     pub fn load_active(
         &mut self,
         track_id: u64,
@@ -258,7 +418,18 @@ impl AudioEngine {
         auto_level_stats: Option<&AutoLevelStats>,
     ) -> Result<(), AudioError> {
         self.reap_retired_consumers();
-        let target_deck = self.active_deck();
+        {
+            let tx = self
+                .cmd_tx
+                .lock()
+                .map_err(|_| AudioError::Device("command mutex poisoned".to_string()))?;
+            if tx.slots() < 2 {
+                return Err(AudioError::CommandQueueFull);
+            }
+        }
+        let target_deck = self.logical_active_deck;
+        let other_deck = Self::other_deck(target_deck);
+        let generation = self.next_deck_gen.wrapping_add(1);
         let gain = auto_level_stats
             .map(|s| compute_auto_level_gain(s, DEFAULT_TARGET_LUFS))
             .unwrap_or(1.0);
@@ -280,6 +451,7 @@ impl AudioEngine {
                     let _ = tx.push(MixerCommand::SwapDeckConsumer {
                         deck: target_deck,
                         consumer: new_cons,
+                        generation,
                     });
                 }
             }),
@@ -288,13 +460,40 @@ impl AudioEngine {
             })),
         );
 
+        let push_res = {
+            let mut tx = self
+                .cmd_tx
+                .lock()
+                .map_err(|_| AudioError::Device("command mutex poisoned".to_string()))?;
+            if tx.slots() < 2 {
+                Err(AudioError::CommandQueueFull)
+            } else {
+                tx.push(MixerCommand::ClearDeck(other_deck))
+                    .map_err(|_| AudioError::CommandQueueFull)?;
+                tx.push(MixerCommand::LoadDeck {
+                    deck: target_deck,
+                    consumer: cons,
+                    auto_level_gain: gain,
+                    make_active: true,
+                    generation,
+                })
+                .map_err(|_| AudioError::CommandQueueFull)
+            }
+        };
+        if let Err(err) = push_res {
+            handle.signal_stop();
+            return Err(err);
+        }
+
+        self.next_deck_gen = generation;
+        self.stop_retiring_decoders();
         self.replace_decoder(target_deck, handle);
-        self.send_cmd(MixerCommand::LoadDeck {
-            deck: target_deck,
-            consumer: cons,
-            auto_level_gain: gain,
-            make_active: true,
-        })
+        if let Some(stale) = self.take_deck_handle(other_deck) {
+            stale.signal_stop();
+        }
+        self.standby_deck = None;
+        self.logical_active_deck = target_deck;
+        Ok(())
     }
 
     pub fn preload_standby(
@@ -305,7 +504,17 @@ impl AudioEngine {
     ) -> Result<(), AudioError> {
         ensure_not_crossfading(self.telemetry.crossfade_active.load(Ordering::Relaxed))?;
         self.reap_retired_consumers();
-        let target_deck = self.standby_deck_id();
+        {
+            let tx = self
+                .cmd_tx
+                .lock()
+                .map_err(|_| AudioError::Device("command mutex poisoned".to_string()))?;
+            if tx.slots() < 1 {
+                return Err(AudioError::CommandQueueFull);
+            }
+        }
+        let target_deck = Self::other_deck(self.logical_active_deck);
+        let generation = self.next_deck_gen.wrapping_add(1);
         let gain = auto_level_stats
             .map(|s| compute_auto_level_gain(s, DEFAULT_TARGET_LUFS))
             .unwrap_or(1.0);
@@ -327,6 +536,7 @@ impl AudioEngine {
                     let _ = tx.push(MixerCommand::SwapDeckConsumer {
                         deck: target_deck,
                         consumer: new_cons,
+                        generation,
                     });
                 }
             }),
@@ -335,14 +545,22 @@ impl AudioEngine {
             })),
         );
 
-        self.replace_decoder(target_deck, handle);
-        self.standby_deck = Some(target_deck);
-        self.send_cmd(MixerCommand::LoadDeck {
+        let push_res = self.send_cmd(MixerCommand::LoadDeck {
             deck: target_deck,
             consumer: cons,
             auto_level_gain: gain,
             make_active: false,
-        })
+            generation,
+        });
+        if let Err(err) = push_res {
+            handle.signal_stop();
+            return Err(err);
+        }
+
+        self.next_deck_gen = generation;
+        self.replace_decoder(target_deck, handle);
+        self.standby_deck = Some(target_deck);
+        Ok(())
     }
 
     pub fn start_crossfade(
@@ -351,11 +569,25 @@ impl AudioEngine {
         curve: CrossfadeCurve,
     ) -> Result<(), AudioError> {
         self.reap_retired_consumers();
-        self.standby_deck = None;
+        if !self.has_standby_decoder() {
+            return Ok(());
+        }
+        let baseline_xfades = self.telemetry.crossfades_completed.load(Ordering::Relaxed);
+        let old_active = self.logical_active_deck;
         self.send_cmd(MixerCommand::StartCrossfade {
             duration_secs,
             curve,
-        })
+        })?;
+        self.stop_retiring_decoders();
+        if let Some(h) = self.take_deck_handle(old_active) {
+            self.retiring_decoders.push(RetiringDecoder {
+                handle: h,
+                when: RetireWhen::CrossfadeCompleted(baseline_xfades + 1),
+            });
+        }
+        self.logical_active_deck = Self::other_deck(old_active);
+        self.standby_deck = None;
+        Ok(())
     }
 
     pub fn start_fade_out(
@@ -377,23 +609,19 @@ impl AudioEngine {
         curve: CrossfadeCurve,
     ) -> Result<(), AudioError> {
         self.reap_retired_consumers();
-        let old_active = self.active_deck();
+        if !self.has_standby_decoder() {
+            return Ok(());
+        }
+        let old_active = self.logical_active_deck;
         self.send_cmd(MixerCommand::PreemptToStandbyWithFadeIn {
             duration_secs,
             curve,
         })?;
-        match old_active {
-            DeckId::A => {
-                if let Some(h) = self.deck_a.take() {
-                    h.signal_stop();
-                }
-            }
-            DeckId::B => {
-                if let Some(h) = self.deck_b.take() {
-                    h.signal_stop();
-                }
-            }
+        self.stop_retiring_decoders();
+        if let Some(h) = self.take_deck_handle(old_active) {
+            h.signal_stop();
         }
+        self.logical_active_deck = Self::other_deck(old_active);
         self.standby_deck = None;
         Ok(())
     }
@@ -401,20 +629,20 @@ impl AudioEngine {
     /// Instant manual skip to warm standby deck with 5 ms anti-click micro-fade (< 50 ms perceived latency).
     pub fn preempt_to_standby(&mut self) -> Result<(), AudioError> {
         self.reap_retired_consumers();
-        let old_active = self.active_deck();
-        self.send_cmd(MixerCommand::PreemptToStandby)?;
-        match old_active {
-            DeckId::A => {
-                if let Some(h) = self.deck_a.take() {
-                    h.signal_stop();
-                }
-            }
-            DeckId::B => {
-                if let Some(h) = self.deck_b.take() {
-                    h.signal_stop();
-                }
-            }
+        if !self.has_standby_decoder() {
+            return Ok(());
         }
+        let baseline_preempts = self.telemetry.preempt_swaps.load(Ordering::Relaxed);
+        let old_active = self.logical_active_deck;
+        self.send_cmd(MixerCommand::PreemptToStandby)?;
+        self.stop_retiring_decoders();
+        if let Some(h) = self.take_deck_handle(old_active) {
+            self.retiring_decoders.push(RetiringDecoder {
+                handle: h,
+                when: RetireWhen::PreemptCompleted(baseline_preempts + 1),
+            });
+        }
+        self.logical_active_deck = Self::other_deck(old_active);
         self.standby_deck = None;
         Ok(())
     }
@@ -427,19 +655,24 @@ impl AudioEngine {
         self.send_cmd(MixerCommand::Resume)
     }
 
-    pub fn seek(&self, target_secs: f64) -> Result<(), AudioError> {
+    /// Attempts to seek the logical active decoder. Returns `Ok(false)` (leaving `master_ramp` untouched)
+    /// when no live decoder is available or the target is non-finite.
+    pub fn try_seek(&self, target_secs: f64) -> Result<bool, AudioError> {
         if !target_secs.is_finite() {
-            return Ok(());
+            return Ok(false);
+        }
+        let Some(h) = self.deck_handle(self.logical_active_deck) else {
+            return Ok(false);
+        };
+        if !h.request_seek(target_secs.max(0.0)) {
+            return Ok(false);
         }
         self.send_cmd(MixerCommand::BeginSeekFade)?;
-        let active = match self.active_deck() {
-            DeckId::A => self.deck_a.as_ref(),
-            DeckId::B => self.deck_b.as_ref(),
-        };
-        if let Some(h) = active {
-            let _ = h.cmd_tx.send(DecoderCommand::Seek(target_secs.max(0.0)));
-        }
-        Ok(())
+        Ok(true)
+    }
+
+    pub fn seek(&self, target_secs: f64) -> Result<(), AudioError> {
+        self.try_seek(target_secs).map(|_| ())
     }
 
     pub fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
@@ -522,6 +755,7 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        self.stop_retiring_decoders();
         if let Some(h) = self.deck_a.take() {
             h.signal_stop();
         }
@@ -570,6 +804,7 @@ mod guard_tests {
                 consumer: cons,
                 auto_level_gain: 1.0,
                 make_active: true,
+                generation: 1,
             })
             .unwrap();
 
@@ -605,5 +840,161 @@ mod guard_tests {
         assert_eq!(paused.peak_right, 0.0);
         assert_eq!(paused.rms_left, 0.0);
         assert_eq!(paused.rms_right, 0.0);
+    }
+
+    #[test]
+    fn preempt_with_fade_in_then_immediate_preload_places_c_on_deck_a_and_preserves_b() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(
+            48_000,
+            2,
+            1.0,
+            false,
+            cmd_rx,
+            garbage_tx,
+            Arc::clone(&telemetry),
+        );
+        let mut engine = AudioEngine {
+            rt_handle: rt.handle().clone(),
+            http: Client::new(),
+            output: EngineOutput::Headless {
+                sample_rate: 48_000,
+            },
+            cmd_tx: Arc::new(Mutex::new(cmd_tx)),
+            garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
+            telemetry: Arc::clone(&telemetry),
+            deck_a: None,
+            deck_b: None,
+            standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
+        };
+
+        let make_const_source = |val: f32| AudioSource::SyntheticPcm {
+            sample_rate: 48_000,
+            samples_stereo: vec![val; 48_000 * 2],
+        };
+
+        // Load A (0.2), preload B (0.5), preempt to B with fade-in, then IMMEDIATELY preload C (0.8) before rendering!
+        engine.load_active(1, make_const_source(0.2), None).unwrap();
+        engine
+            .preload_standby(2, make_const_source(0.5), None)
+            .unwrap();
+        engine
+            .preempt_to_standby_with_fade_in(0.05, CrossfadeCurve::Smooth)
+            .unwrap();
+        engine
+            .preload_standby(3, make_const_source(0.8), None)
+            .unwrap();
+
+        assert_eq!(engine.logical_active_deck, DeckId::B);
+        assert_eq!(engine.standby_deck, Some(DeckId::A));
+        assert!(engine.has_standby_decoder());
+
+        // Wait briefly for synthetic decoders to populate ringbuffers.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Now render past the 50 ms fade-in: B (0.5) MUST be playing on Deck B uninterrupted!
+        let mut buf = vec![0.0_f32; 4_800 * 2];
+        mixer.render_stereo_f32(&mut buf);
+        let tel = engine.telemetry();
+        assert_eq!(tel.active_deck, DeckId::B);
+        assert_eq!(tel.load_seq, 1);
+        let tail_avg: f32 =
+            buf[buf.len() - 400..].iter().sum::<f32>() / 400.0;
+        assert!(
+            (tail_avg - 0.5).abs() < 0.05,
+            "expected Deck B (0.5) uninterrupted, got tail_avg={tail_avg}"
+        );
+
+        // Preempting again swaps to C (0.8) which landed on Deck A!
+        engine.preempt_to_standby().unwrap();
+        let mut skip_buf = vec![0.0_f32; 1_024 * 2];
+        mixer.render_stereo_f32(&mut skip_buf);
+        assert_eq!(engine.telemetry().active_deck, DeckId::A);
+        let c_tail: f32 =
+            skip_buf[skip_buf.len() - 400..].iter().sum::<f32>() / 400.0;
+        assert!(
+            (c_tail - 0.8).abs() < 0.05,
+            "expected Deck A to hold track C (0.8), got c_tail={c_tail}"
+        );
+    }
+
+    #[test]
+    fn try_seek_returns_false_after_eof_without_muting_master_ramp() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::channel::<AutoLevelStats>();
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(
+            48_000,
+            2,
+            1.0,
+            false,
+            cmd_rx,
+            garbage_tx,
+            Arc::clone(&telemetry),
+        );
+        let mut engine = AudioEngine {
+            rt_handle: rt.handle().clone(),
+            http: Client::new(),
+            output: EngineOutput::Headless {
+                sample_rate: 48_000,
+            },
+            cmd_tx: Arc::new(Mutex::new(cmd_tx)),
+            garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
+            telemetry: Arc::clone(&telemetry),
+            deck_a: None,
+            deck_b: None,
+            standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
+        };
+
+        // Short 4,800-frame (100 ms) track reaches EOF cleanly while exceeding the 45 ms EOF fade.
+        engine
+            .load_active(
+                10,
+                AudioSource::SyntheticPcm {
+                    sample_rate: 48_000,
+                    samples_stereo: vec![0.4; 4_800 * 2],
+                },
+                None,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !engine.active_decoder_eof() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(engine.active_decoder_eof());
+        let mut warmup = vec![0.0_f32; 500 * 2];
+        mixer.render_stereo_f32(&mut warmup);
+        assert!(!engine.try_seek(0.0).unwrap());
+
+        // Render next 1,000 frames -> must remain full amplitude (BeginSeekFade was NOT sent!).
+        let mut buf = vec![0.0_f32; 1_000 * 2];
+        mixer.render_stereo_f32(&mut buf);
+        let tail_avg: f32 = buf[buf.len() - 400..].iter().sum::<f32>() / 400.0;
+        assert!(
+            tail_avg > 0.35,
+            "expected unmuted output after rejected try_seek, got tail_avg={tail_avg}"
+        );
     }
 }

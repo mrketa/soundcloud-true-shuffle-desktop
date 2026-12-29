@@ -65,8 +65,6 @@ pub fn extract_audio_pes(data: &[u8]) -> Vec<u8> {
                 if audio_pid == Some(pid) {
                     in_audio_pes = true;
                     out.extend_from_slice(&payload[pes_offset..]);
-                } else {
-                    in_audio_pes = false;
                 }
             } else if audio_pid == Some(pid) {
                 in_audio_pes = false;

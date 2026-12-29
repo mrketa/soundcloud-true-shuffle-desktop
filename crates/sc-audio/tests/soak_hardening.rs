@@ -123,6 +123,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
             consumer: ca0,
             auto_level_gain: 1.0,
             make_active: true,
+            generation: 0,
         })
         .unwrap();
 
@@ -160,6 +161,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
                 .push(MixerCommand::SwapDeckConsumer {
                     deck: active,
                     consumer: c_cur,
+                    generation: cycle as u64,
                 })
                 .unwrap();
         }
@@ -170,6 +172,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
                 consumer: c_next,
                 auto_level_gain: 0.95,
                 make_active: false,
+                generation: (cycle + 1) as u64,
             })
             .unwrap();
 
@@ -224,6 +227,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
                 .push(MixerCommand::SwapDeckConsumer {
                     deck: active,
                     consumer: c_seek,
+                    generation: (cycle + 1) as u64,
                 })
                 .unwrap();
 

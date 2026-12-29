@@ -1,19 +1,141 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Mutex;
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aes::Aes128;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use m3u8_rs::{KeyMethod, Playlist};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use symphonia::core::io::MediaSource;
+use tokio::sync::watch;
 use url::Url;
 
 use crate::AudioError;
 use crate::mpeg_ts::{extract_audio_pes, is_mpeg_ts};
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
+
+const HTTP_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_secs(2),
+];
+const CHANNEL_RECV_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+pub(crate) async fn wait_any_cancel(
+    global_cancel: &mut watch::Receiver<bool>,
+    local_cancel: &mut watch::Receiver<bool>,
+) {
+    if *global_cancel.borrow() || *local_cancel.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = wait_cancelled(global_cancel) => {}
+        _ = wait_cancelled(local_cancel) => {}
+    }
+}
+
+pub(crate) async fn send_get_with_retry(
+    http: &Client,
+    url: &str,
+    label: &str,
+    global_cancel: &mut watch::Receiver<bool>,
+    local_cancel: &mut watch::Receiver<bool>,
+) -> Result<reqwest::Response, AudioError> {
+    let mut attempt = 0usize;
+    loop {
+        if *global_cancel.borrow() || *local_cancel.borrow() {
+            return Err(AudioError::Network(format!("{label} cancelled")));
+        }
+        let send_res = tokio::select! {
+            res = http.get(url).send() => res,
+            _ = wait_any_cancel(global_cancel, local_cancel) => {
+                return Err(AudioError::Network(format!("{label} cancelled")));
+            }
+        };
+        let err = match send_res {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(resp);
+                }
+                let msg = format!("{label} returned HTTP {status}");
+                if !is_retryable_status(status) {
+                    return Err(AudioError::Network(msg));
+                }
+                AudioError::Network(msg)
+            }
+            Err(e) => AudioError::Network(crate::redact_reqwest_error(&e)),
+        };
+
+        if attempt >= HTTP_RETRY_BACKOFFS.len() {
+            return Err(err);
+        }
+        let delay = HTTP_RETRY_BACKOFFS[attempt];
+        attempt += 1;
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = wait_any_cancel(global_cancel, local_cancel) => {
+                return Err(AudioError::Network(format!("{label} cancelled")));
+            }
+        }
+    }
+}
+
+pub(crate) async fn fetch_bytes_with_retry(
+    http: &Client,
+    url: &str,
+    label: &str,
+    global_cancel: &mut watch::Receiver<bool>,
+    local_cancel: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>, AudioError> {
+    let mut attempt = 0usize;
+    loop {
+        let resp = send_get_with_retry(http, url, label, global_cancel, local_cancel).await?;
+        let body_res = tokio::select! {
+            res = resp.bytes() => res,
+            _ = wait_any_cancel(global_cancel, local_cancel) => {
+                return Err(AudioError::Network(format!("{label} cancelled")));
+            }
+        };
+        match body_res {
+            Ok(bytes) => return Ok(bytes.to_vec()),
+            Err(e) => {
+                let err = AudioError::Network(crate::redact_reqwest_error(&e));
+                if attempt >= HTTP_RETRY_BACKOFFS.len() {
+                    return Err(err);
+                }
+                let delay = HTTP_RETRY_BACKOFFS[attempt];
+                attempt += 1;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = wait_any_cancel(global_cancel, local_cancel) => {
+                        return Err(AudioError::Network(format!("{label} cancelled")));
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerKind {
@@ -124,23 +246,21 @@ pub fn sniff_container_from_extracted(raw: &[u8]) -> (ContainerKind, Vec<u8>) {
 }
 
 pub async fn fetch_and_parse_hls(http: &Client, manifest_url: &str) -> Result<HlsPlan, AudioError> {
+    let (_tx, mut cancel) = watch::channel(false);
+    fetch_and_parse_hls_cancellable(http, manifest_url, &mut cancel).await
+}
+
+pub async fn fetch_and_parse_hls_cancellable(
+    http: &Client,
+    manifest_url: &str,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<HlsPlan, AudioError> {
+    let (_local_tx, mut local_cancel) = watch::channel(false);
     let mut current_url = manifest_url.to_string();
     for _depth in 0..3 {
-        let resp = http
-            .get(&current_url)
-            .send()
-            .await
-            .map_err(|e| AudioError::Network(e.to_string()))?;
-        let status = resp.status();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| AudioError::Network(e.to_string()))?;
-        if !status.is_success() {
-            return Err(AudioError::Network(format!(
-                "HLS manifest returned HTTP {status}"
-            )));
-        }
+        let body =
+            fetch_bytes_with_retry(http, &current_url, "HLS manifest", cancel, &mut local_cancel)
+                .await?;
         let base = Url::parse(&current_url).map_err(|e| AudioError::Hls(e.to_string()))?;
         let parsed = m3u8_rs::parse_playlist_res(&body)
             .map_err(|e| AudioError::Hls(format!("failed to parse m3u8: {e:?}")))?;
@@ -284,40 +404,28 @@ pub async fn fetch_segment_bytes(
     seg: &HlsSegmentPlan,
     key_cache: &mut HashMap<String, [u8; 16]>,
 ) -> Result<Vec<u8>, AudioError> {
-    let resp = http
-        .get(&seg.url)
-        .send()
+    let (_tx1, mut global_cancel) = watch::channel(false);
+    let (_tx2, mut local_cancel) = watch::channel(false);
+    fetch_segment_bytes_cancellable(http, seg, key_cache, &mut global_cancel, &mut local_cancel)
         .await
-        .map_err(|e| AudioError::Network(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(AudioError::Network(format!(
-            "HLS segment returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let raw = resp
-        .bytes()
-        .await
-        .map_err(|e| AudioError::Network(e.to_string()))?;
+}
+
+pub async fn fetch_segment_bytes_cancellable(
+    http: &Client,
+    seg: &HlsSegmentPlan,
+    key_cache: &mut HashMap<String, [u8; 16]>,
+    global_cancel: &mut watch::Receiver<bool>,
+    local_cancel: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>, AudioError> {
+    let raw =
+        fetch_bytes_with_retry(http, &seg.url, "HLS segment", global_cancel, local_cancel).await?;
     if let Some(key_uri) = &seg.key_uri {
         let key = if let Some(cached) = key_cache.get(key_uri) {
             *cached
         } else {
-            let k_resp = http
-                .get(key_uri)
-                .send()
-                .await
-                .map_err(|e| AudioError::Network(e.to_string()))?;
-            if !k_resp.status().is_success() {
-                return Err(AudioError::Network(format!(
-                    "HLS key returned HTTP {}",
-                    k_resp.status()
-                )));
-            }
-            let k_bytes = k_resp
-                .bytes()
-                .await
-                .map_err(|e| AudioError::Network(e.to_string()))?;
+            let k_bytes =
+                fetch_bytes_with_retry(http, key_uri, "HLS key", global_cancel, local_cancel)
+                    .await?;
             if k_bytes.len() != 16 {
                 return Err(AudioError::Hls(format!(
                     "expected 16-byte AES-128 key, got {}",
@@ -332,21 +440,43 @@ pub async fn fetch_segment_bytes(
         let iv = seg.key_iv.unwrap_or_else(|| sequence_iv(seg.media_sequence));
         decrypt_aes128_cbc(&raw, &key, &iv)
     } else {
-        Ok(raw.to_vec())
+        Ok(raw)
     }
 }
 
 pub struct ChannelMediaSource {
-    rx: Mutex<Receiver<Vec<u8>>>,
+    rx: Mutex<Receiver<Result<Vec<u8>, AudioError>>>,
+    stop_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
     current: Vec<u8>,
     pos: usize,
     eof: bool,
 }
 
 impl ChannelMediaSource {
-    pub fn from_prefix_and_receiver(prefix: Vec<u8>, rx: Receiver<Vec<u8>>) -> Self {
+    pub fn from_prefix_and_receiver(
+        prefix: Vec<u8>,
+        rx: Receiver<Result<Vec<u8>, AudioError>>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self::from_prefix_and_receiver_with_abort(
+            prefix,
+            rx,
+            stop_flag,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn from_prefix_and_receiver_with_abort(
+        prefix: Vec<u8>,
+        rx: Receiver<Result<Vec<u8>, AudioError>>,
+        stop_flag: Arc<AtomicBool>,
+        abort_flag: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             rx: Mutex::new(rx),
+            stop_flag,
+            abort_flag,
             current: prefix,
             pos: 0,
             eof: false,
@@ -360,20 +490,37 @@ impl Read for ChannelMediaSource {
             return Ok(0);
         }
         while self.pos >= self.current.len() {
+            if self.stop_flag.load(Ordering::Acquire) {
+                self.eof = true;
+                return Ok(0);
+            }
+            if self.abort_flag.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "read aborted for seek",
+                ));
+            }
             let recv_res = self
                 .rx
                 .lock()
                 .map_err(|_| io::Error::other("channel mutex poisoned"))?
-                .recv();
+                .recv_timeout(CHANNEL_RECV_TIMEOUT);
             match recv_res {
-                Ok(chunk) => {
+                Ok(Ok(chunk)) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     self.current = chunk;
                     self.pos = 0;
                 }
-                Err(_) => {
+                Ok(Err(err)) => {
+                    self.eof = true;
+                    return Err(io::Error::other(crate::redact_error_string(
+                        &err.to_string(),
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
                     self.eof = true;
                     return Ok(0);
                 }

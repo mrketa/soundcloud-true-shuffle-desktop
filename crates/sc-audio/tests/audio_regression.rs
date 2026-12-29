@@ -2,6 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cpal::Sample;
 use rtrb::RingBuffer;
 use sc_audio::{
     DualDeckMixer, MixerCommand, MixerSharedTelemetry, compute_auto_level_gain,
@@ -102,6 +103,7 @@ fn zero_allocations_and_zero_deallocations_in_audio_callback() {
             consumer: ca,
             auto_level_gain: 1.0,
             make_active: true,
+            generation: 1,
         })
         .unwrap();
     cmd_tx
@@ -110,6 +112,7 @@ fn zero_allocations_and_zero_deallocations_in_audio_callback() {
             consumer: cb,
             auto_level_gain: 0.9,
             make_active: false,
+            generation: 2,
         })
         .unwrap();
     cmd_tx
@@ -198,6 +201,7 @@ fn exact_crossfade_lengths_and_zero_clicks_all_curves() {
                 consumer: ca,
                 auto_level_gain: 1.0,
                 make_active: true,
+                generation: 1,
             })
             .unwrap();
         cmd_tx
@@ -206,6 +210,7 @@ fn exact_crossfade_lengths_and_zero_clicks_all_curves() {
                 consumer: cb,
                 auto_level_gain: 1.0,
                 make_active: false,
+                generation: 2,
             })
             .unwrap();
 
@@ -254,6 +259,7 @@ fn pause_resume_seek_and_skip_preempt_click_free_and_fast() {
             consumer: ca,
             auto_level_gain: 1.0,
             make_active: true,
+            generation: 1,
         })
         .unwrap();
     cmd_tx
@@ -262,6 +268,7 @@ fn pause_resume_seek_and_skip_preempt_click_free_and_fast() {
             consumer: cb,
             auto_level_gain: 1.0,
             make_active: false,
+            generation: 2,
         })
         .unwrap();
 
@@ -288,6 +295,7 @@ fn pause_resume_seek_and_skip_preempt_click_free_and_fast() {
         .push(MixerCommand::SwapDeckConsumer {
             deck: DeckId::A,
             consumer: cs,
+            generation: 1,
         })
         .unwrap();
     mixer.render_stereo_f32(&mut buf);
@@ -322,6 +330,7 @@ fn five_band_eq_frequency_response_and_bypass() {
                 consumer: ca,
                 auto_level_gain: 1.0,
                 make_active: true,
+                generation: 1,
             })
             .unwrap();
         cmd_tx
@@ -406,6 +415,7 @@ fn hundred_track_switch_soak_zero_underruns_zero_rt_allocs() {
             consumer: ca0,
             auto_level_gain: 1.0,
             make_active: true,
+            generation: 1,
         })
         .unwrap();
 
@@ -430,6 +440,7 @@ fn hundred_track_switch_soak_zero_underruns_zero_rt_allocs() {
                 consumer: c_next,
                 auto_level_gain: 1.0,
                 make_active: false,
+                generation: (i + 2) as u64,
             })
             .unwrap();
         cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();
@@ -469,6 +480,7 @@ fn solo_fade_out_and_standby_fade_in_are_click_free_and_exact() {
             consumer: ca,
             auto_level_gain: 1.0,
             make_active: true,
+            generation: 1,
         })
         .unwrap();
     cmd_tx
@@ -477,6 +489,7 @@ fn solo_fade_out_and_standby_fade_in_are_click_free_and_exact() {
             consumer: cb,
             auto_level_gain: 1.0,
             make_active: false,
+            generation: 2,
         })
         .unwrap();
 
@@ -590,6 +603,7 @@ fn voice_overlay_ducks_music_plays_while_paused_and_allocates_zero_in_rt_callbac
             consumer: ca,
             auto_level_gain: 1.0,
             make_active: true,
+            generation: 1,
         })
         .unwrap();
     let mut before_buf = vec![0.0_f32; 4096 * 2];
@@ -644,4 +658,420 @@ fn voice_overlay_ducks_music_plays_while_paused_and_allocates_zero_in_rt_callbac
     while let Ok(r) = garb_rx.pop() {
         drop(r);
     }
+}
+
+#[test]
+fn begin_seek_fade_without_swap_recovers_on_crossfade_and_preempt() {
+    let sr = 48_000;
+    // 1. Recovery via StartCrossfade
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let (mut pa, ca) = RingBuffer::new(sr as usize * 4);
+    let (mut pb, cb) = RingBuffer::new(sr as usize * 4);
+    push_all(&mut pa, &fill_sine(sr, 440.0, 0.5, sr as usize * 2));
+    push_all(&mut pb, &fill_sine(sr, 660.0, 0.5, sr as usize * 2));
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::B,
+            consumer: cb,
+            auto_level_gain: 1.0,
+            make_active: false,
+            generation: 2,
+        })
+        .unwrap();
+
+    let mut buf = vec![0.0_f32; 1_024 * 2];
+    mixer.render_stereo_f32(&mut buf);
+    cmd_tx.push(MixerCommand::BeginSeekFade).unwrap();
+    mixer.render_stereo_f32(&mut buf);
+    assert!(rms(&buf[buf.len() - 200..]) < 1e-4);
+
+    cmd_tx
+        .push(MixerCommand::StartCrossfade {
+            duration_secs: 0.1,
+            curve: CrossfadeCurve::Smooth,
+        })
+        .unwrap();
+    let mut xfade_buf = vec![0.0_f32; 6_000 * 2];
+    mixer.render_stereo_f32(&mut xfade_buf);
+    assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), 1);
+    assert!(rms(&xfade_buf[xfade_buf.len() - 2_000..]) > 0.15);
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+
+    // 2. Recovery via PreemptToStandby
+    let (mut mixer2, mut cmd_tx2, mut garb_rx2, tel2) = setup_mixer(sr);
+    let (mut pa2, ca2) = RingBuffer::new(sr as usize * 4);
+    let (mut pb2, cb2) = RingBuffer::new(sr as usize * 4);
+    push_all(&mut pa2, &fill_sine(sr, 440.0, 0.5, sr as usize * 2));
+    push_all(&mut pb2, &fill_sine(sr, 660.0, 0.5, sr as usize * 2));
+    cmd_tx2
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca2,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx2
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::B,
+            consumer: cb2,
+            auto_level_gain: 1.0,
+            make_active: false,
+            generation: 2,
+        })
+        .unwrap();
+    mixer2.render_stereo_f32(&mut buf);
+    cmd_tx2.push(MixerCommand::BeginSeekFade).unwrap();
+    mixer2.render_stereo_f32(&mut buf);
+    assert!(rms(&buf[buf.len() - 200..]) < 1e-4);
+
+    cmd_tx2.push(MixerCommand::PreemptToStandby).unwrap();
+    let mut after_preempt = vec![0.0_f32; 2_048 * 2];
+    mixer2.render_stereo_f32(&mut after_preempt);
+    assert_eq!(tel2.preempt_swaps.load(Ordering::Relaxed), 1);
+    assert!(rms(&after_preempt[after_preempt.len() - 1_000..]) > 0.15);
+    while let Ok(r) = garb_rx2.pop() {
+        drop(r);
+    }
+}
+
+#[test]
+fn start_crossfade_while_paused_resumes_and_completes_without_deadlock() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let (mut pa, ca) = RingBuffer::new(sr as usize * 4);
+    let (mut pb, cb) = RingBuffer::new(sr as usize * 4);
+    push_all(&mut pa, &fill_sine(sr, 440.0, 0.5, sr as usize * 2));
+    push_all(&mut pb, &fill_sine(sr, 660.0, 0.5, sr as usize * 2));
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::B,
+            consumer: cb,
+            auto_level_gain: 1.0,
+            make_active: false,
+            generation: 2,
+        })
+        .unwrap();
+    let mut warmup = vec![0.0_f32; 1_024 * 2];
+    mixer.render_stereo_f32(&mut warmup);
+    cmd_tx.push(MixerCommand::Pause).unwrap();
+    mixer.render_stereo_f32(&mut warmup);
+    assert!(!tel.playing.load(Ordering::Relaxed));
+
+    cmd_tx
+        .push(MixerCommand::StartCrossfade {
+            duration_secs: 0.1,
+            curve: CrossfadeCurve::Clean,
+        })
+        .unwrap();
+    let mut out = vec![0.0_f32; 6_000 * 2];
+    mixer.render_stereo_f32(&mut out);
+    assert!(tel.playing.load(Ordering::Relaxed));
+    assert!(!tel.crossfade_active.load(Ordering::Relaxed));
+    assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), 1);
+    assert_eq!(tel.active_deck.load(Ordering::Relaxed), 1);
+    assert!(rms(&out[out.len() - 1_000..]) > 0.15);
+
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+}
+
+#[test]
+fn preempt_followed_immediately_by_pause_completes_swap_while_paused() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let (mut pa, ca) = RingBuffer::new(sr as usize * 4);
+    let (mut pb, cb) = RingBuffer::new(sr as usize * 4);
+    push_all(&mut pa, &fill_sine(sr, 440.0, 0.5, sr as usize));
+    push_all(&mut pb, &fill_sine(sr, 660.0, 0.5, sr as usize));
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: ca,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::B,
+            consumer: cb,
+            auto_level_gain: 1.0,
+            make_active: false,
+            generation: 2,
+        })
+        .unwrap();
+    let mut buf = vec![0.0_f32; 512 * 2];
+    mixer.render_stereo_f32(&mut buf);
+
+    cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();
+    cmd_tx.push(MixerCommand::Pause).unwrap();
+    mixer.render_stereo_f32(&mut buf);
+
+    assert_eq!(tel.preempt_swaps.load(Ordering::Relaxed), 1);
+    assert_eq!(tel.active_deck.load(Ordering::Relaxed), 1);
+    assert!(!tel.playing.load(Ordering::Relaxed));
+    assert!(!tel.active_deck_drained.load(Ordering::Relaxed));
+
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+}
+
+#[test]
+fn stale_swap_deck_consumer_generation_is_ignored() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut garb_rx, _tel) = setup_mixer(sr);
+    let (mut p_old, c_old) = RingBuffer::new(4_096);
+    let (mut p_new, c_new) = RingBuffer::new(4_096);
+    let (mut p_stale, c_stale) = RingBuffer::new(4_096);
+    for _ in 0..1_024 {
+        p_old.push(0.1).unwrap();
+        p_old.push(0.1).unwrap();
+        p_new.push(0.6).unwrap();
+        p_new.push(0.6).unwrap();
+        p_stale.push(-0.6).unwrap();
+        p_stale.push(-0.6).unwrap();
+    }
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: c_old,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: c_new,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 2,
+        })
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::SwapDeckConsumer {
+            deck: DeckId::A,
+            consumer: c_stale,
+            generation: 1,
+        })
+        .unwrap();
+
+    let mut buf = vec![0.0_f32; 800 * 2];
+    mixer.render_stereo_f32(&mut buf);
+    let tail_avg = buf[buf.len() - 200..].iter().sum::<f32>() / 200.0;
+    assert!(
+        tail_avg > 0.3,
+        "stale gen-1 consumer overwrote gen-2 consumer: tail_avg={tail_avg}"
+    );
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+}
+
+#[test]
+fn single_sample_orphan_is_not_popped_and_channels_never_swap() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut garb_rx, tel) = setup_mixer(sr);
+    let (mut prod, cons) = RingBuffer::new(16);
+    // Push ONLY a single orphan L sample.
+    prod.push(0.9).unwrap();
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    let mut first = [0.0_f32; 2];
+    mixer.render_stereo_f32(&mut first);
+    assert_eq!(first, [0.0, 0.0]);
+    assert_eq!(tel.underruns.load(Ordering::Relaxed), 1);
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 0);
+
+    // Completing the pair yields distinct L=0.9, R=-0.4 without channel swap.
+    let mut warmup = vec![0.0_f32; 500 * 2];
+    let (mut p2, c2) = RingBuffer::new(2_048);
+    p2.push(0.7).unwrap();
+    cmd_tx
+        .push(MixerCommand::SwapDeckConsumer {
+            deck: DeckId::A,
+            consumer: c2,
+            generation: 1,
+        })
+        .unwrap();
+    let mut one_frame = [0.0_f32; 2];
+    mixer.render_stereo_f32(&mut one_frame);
+    assert_eq!(one_frame, [0.0, 0.0]);
+    p2.push(-0.5).unwrap();
+    for _ in 0..499 {
+        p2.push(0.7).unwrap();
+        p2.push(-0.5).unwrap();
+    }
+    mixer.render_stereo_f32(&mut warmup);
+    let last_l = warmup[warmup.len() - 2];
+    let last_r = warmup[warmup.len() - 1];
+    assert!(
+        last_l > 0.4 && last_r < -0.2,
+        "channels swapped: L={last_l}, R={last_r}"
+    );
+
+    while let Ok(r) = garb_rx.pop() {
+        drop(r);
+    }
+}
+
+#[test]
+fn empty_live_producer_does_not_advance_active_frames_played() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, _garb_rx, tel) = setup_mixer(sr);
+    let (mut prod, cons) = RingBuffer::new(16_384);
+
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    // Render 48,000 frames while producer is alive and empty.
+    let mut buf = vec![0.0_f32; 1_024 * 2];
+    let mut rendered = 0usize;
+    while rendered < 48_000 {
+        let take = (48_000 - rendered).min(1_024);
+        mixer.render_stereo_f32(&mut buf[..take * 2]);
+        rendered += take;
+    }
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 0);
+
+    // Push 4,800 stereo frames and render 8,000 frames -> played count must be exactly 4,800.
+    for _ in 0..4_800 {
+        prod.push(0.25).unwrap();
+        prod.push(0.25).unwrap();
+    }
+    let mut out = vec![0.0_f32; 8_000 * 2];
+    mixer.render_stereo_f32(&mut out);
+    assert_eq!(tel.active_frames_played.load(Ordering::Relaxed), 4_800);
+}
+
+#[test]
+fn fill_output_i24_f64_u8_convert_samples_and_extra_channels_cleanly() {
+    let sr = 48_000;
+    let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+    let (garb_tx, _garb_rx) = RingBuffer::new(16);
+    let tel = MixerSharedTelemetry::new();
+    let mut mixer = DualDeckMixer::new(sr, 4, 1.0, false, cmd_rx, garb_tx, tel);
+
+    let (mut prod, cons) = RingBuffer::new(4_096);
+    for _ in 0..1_024 {
+        prod.push(0.5).unwrap();
+        prod.push(-0.5).unwrap();
+    }
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 1,
+        })
+        .unwrap();
+
+    // Warm past micro-fade using f64.
+    let mut buf_f64 = vec![0.0_f64; 300 * 4];
+    mixer.fill_output_f64(&mut buf_f64);
+    let last_f64 = &buf_f64[buf_f64.len() - 4..];
+    assert!((last_f64[0] - 0.5).abs() < 1e-4);
+    assert!((last_f64[1] + 0.5).abs() < 1e-4);
+    assert_eq!(last_f64[2], 0.0);
+    assert_eq!(last_f64[3], 0.0);
+
+    let mut buf_i24 = vec![cpal::I24::EQUILIBRIUM; 16 * 4];
+    mixer.fill_output_i24(&mut buf_i24);
+    let last_i24 = &buf_i24[buf_i24.len() - 4..];
+    assert!((last_i24[0].inner() - 4_194_304).abs() < 200);
+    assert!((last_i24[1].inner() + 4_194_304).abs() < 200);
+    assert_eq!(last_i24[2], cpal::I24::EQUILIBRIUM);
+    assert_eq!(last_i24[3], cpal::I24::EQUILIBRIUM);
+
+    let mut buf_u8 = vec![128_u8; 16 * 4];
+    mixer.fill_output_u8(&mut buf_u8);
+    let last_u8 = &buf_u8[buf_u8.len() - 4..];
+    assert!((last_u8[0] as i32 - 191).abs() <= 1);
+    assert!((last_u8[1] as i32 - 64).abs() <= 1);
+    assert_eq!(last_u8[2], 128);
+    assert_eq!(last_u8[3], 128);
+}
+
+#[test]
+fn mpeg_ts_interleaved_second_audio_pid_preserves_primary_continuation() {
+    let make_pkt = |pid: u16, pusi: bool, payload: &[u8]| -> [u8; 188] {
+        let mut pkt = [0xFF_u8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = (if pusi { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        pkt[3] = 0x10; // payload only
+        let n = payload.len().min(184);
+        pkt[4..4 + n].copy_from_slice(&payload[..n]);
+        pkt
+    };
+
+    // Primary audio PID 0x0100 starts a PES packet.
+    let mut pes1 = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00];
+    pes1.extend_from_slice(&[0xAA; 175]);
+    let p1 = make_pkt(0x0100, true, &pes1);
+
+    // Interleaved secondary audio PID 0x0101 emits PUSI.
+    let mut pes2 = vec![0x00, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x80, 0x00, 0x00];
+    pes2.extend_from_slice(&[0xBB; 175]);
+    let p2 = make_pkt(0x0101, true, &pes2);
+
+    // Continuation packet for primary audio PID 0x0100 MUST NOT be dropped.
+    let cont = [0xCC; 184];
+    let p3 = make_pkt(0x0100, false, &cont);
+
+    let mut ts = Vec::with_capacity(188 * 3);
+    ts.extend_from_slice(&p1);
+    ts.extend_from_slice(&p2);
+    ts.extend_from_slice(&p3);
+
+    let extracted = sc_audio::mpeg_ts::extract_audio_pes(&ts);
+    assert_eq!(extracted.len(), 175 + 184);
+    assert!(extracted[..175].iter().all(|&b| b == 0xAA));
+    assert!(extracted[175..].iter().all(|&b| b == 0xCC));
 }
