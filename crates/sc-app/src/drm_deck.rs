@@ -284,7 +284,12 @@ pub enum DrmCmd<'a> {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DrmEvent {
-    Ready,
+    Ready {
+        #[serde(default)]
+        backend: Option<String>,
+        #[serde(default)]
+        browser: Option<String>,
+    },
     Cued {
         #[serde(rename = "gen")]
         playback_gen: u64,
@@ -531,8 +536,16 @@ impl DrmDeck {
                         };
                         if let Ok(mut guard) = shared_t.lock() {
                             match ev {
-                                DrmEvent::Ready => {
+                                DrmEvent::Ready { backend, browser } => {
                                     guard.ready = true;
+                                    crate::diagnostics::info(
+                                        "drm",
+                                        format!(
+                                            "DRM helper ready (backend={} browser={})",
+                                            backend.as_deref().unwrap_or("webview"),
+                                            browser.as_deref().unwrap_or("system")
+                                        ),
+                                    );
                                 }
                                 DrmEvent::Cued {
                                     playback_gen,
@@ -1033,7 +1046,20 @@ mod tests {
 
     #[test]
     fn parses_drm_events() {
-        assert_eq!(parse_drm_event(r#"{"type":"ready"}"#), Some(DrmEvent::Ready));
+        assert_eq!(
+            parse_drm_event(r#"{"type":"ready"}"#),
+            Some(DrmEvent::Ready {
+                backend: None,
+                browser: None,
+            })
+        );
+        assert_eq!(
+            parse_drm_event(r#"{"type":"ready","backend":"cdp","browser":"chrome"}"#),
+            Some(DrmEvent::Ready {
+                backend: Some("cdp".to_string()),
+                browser: Some("chrome".to_string()),
+            })
+        );
         assert_eq!(
             parse_drm_event(r#"{"type":"cued","gen":5,"duration_secs":112.71}"#),
             Some(DrmEvent::Cued {

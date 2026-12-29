@@ -1,3 +1,5 @@
+mod drm_cdp;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -355,7 +357,7 @@ fn validate_action_url(raw: &str) -> Result<Url> {
     Ok(parsed)
 }
 
-fn validate_drm_url(raw: &str) -> Result<Url> {
+pub(crate) fn validate_drm_url(raw: &str) -> Result<Url> {
     let parsed = Url::parse(raw.trim()).with_context(|| format!("invalid DRM URL: {raw}"))?;
     if parsed.scheme() != "https" {
         bail!("DRM URL must use https:// scheme");
@@ -603,7 +605,7 @@ fn collect_soundcloud_cookies(wv: &WebView) -> (BTreeMap<String, String>, String
     (cookie_map, latest_oauth, datadome_cookie)
 }
 
-fn seed_session_cookies(wv: &WebView) {
+pub(crate) fn load_session_cookie_pairs() -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     if let Some(tok) = read_keyring_optional(KEY_OAUTH_TOKEN) {
         pairs.push(("oauth_token".to_string(), tok));
@@ -622,8 +624,11 @@ fn seed_session_cookies(wv: &WebView) {
             }
         }
     }
+    pairs
+}
 
-    for (name, val) in pairs {
+fn seed_session_cookies(wv: &WebView) {
+    for (name, val) in load_session_cookie_pairs() {
         let cookie = Cookie::build((name, val))
             .domain(".soundcloud.com")
             .path("/")
@@ -765,7 +770,7 @@ fn default_user_data_dir() -> PathBuf {
     std::env::temp_dir().join(format!("sc-desktop-login-wv2-{}", std::process::id()))
 }
 
-const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
+pub(crate) const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   if (window !== window.top) return;
   if (window.__scDrmBridgeInstalled) return;
   window.__scDrmBridgeInstalled = true;
@@ -962,8 +967,11 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
 
   function postIpc(obj) {
     try {
+      const payload = JSON.stringify(obj);
       if (window.ipc && typeof window.ipc.postMessage === "function") {
-        window.ipc.postMessage(JSON.stringify(obj));
+        window.ipc.postMessage(payload);
+      } else if (typeof window.__scDrmPostIpc === "function") {
+        window.__scDrmPostIpc(payload);
       }
     } catch (_) {}
   }
@@ -1603,8 +1611,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
 #[cfg(windows)]
 const DRM_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-gpu --disable-gpu-compositing --in-process-gpu --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --js-flags=--max-old-space-size=48 --disable-extensions --disable-sync --disable-translate --disable-background-networking --disable-default-apps --disable-component-extensions-with-background-pages --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion,AudioServiceOutOfProcess";
 
-#[cfg(any(windows, test))]
-const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
+pub(crate) const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
     "*google-analytics.com*",
     "*googletagmanager.com*",
     "*doubleclick.net*",
@@ -1633,7 +1640,7 @@ const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
-enum DrmCmd {
+pub(crate) enum DrmCmd {
     Load {
         url: String,
         #[serde(rename = "gen")]
@@ -1710,7 +1717,7 @@ fn normalize_widget_target_url(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
-fn page_ready_matches_active_url(ready_href: &str, active_url: &str) -> bool {
+pub(crate) fn page_ready_matches_active_url(ready_href: &str, active_url: &str) -> bool {
     if ready_href.trim().is_empty() || active_url.trim().is_empty() {
         return false;
     }
@@ -1758,7 +1765,7 @@ fn page_ready_matches_active_url(ready_href: &str, active_url: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn trim_own_process_tree_working_set() {
+pub(crate) fn trim_own_process_tree_working_set() {
     use std::collections::{HashMap, VecDeque};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -1818,7 +1825,7 @@ fn trim_own_process_tree_working_set() {
 }
 
 #[cfg(not(windows))]
-fn trim_own_process_tree_working_set() {}
+pub(crate) fn trim_own_process_tree_working_set() {}
 
 #[cfg(windows)]
 fn suspend_drm_webview(wv: &WebView, suspend_wanted: &Arc<AtomicBool>) {
@@ -1870,7 +1877,7 @@ fn resume_drm_webview(_wv: &WebView, suspend_wanted: &AtomicBool) {
     suspend_wanted.store(false, Ordering::Release);
 }
 
-fn emit_drm_stdout(value: &serde_json::Value) {
+pub(crate) fn emit_drm_stdout(value: &serde_json::Value) {
     use std::io::Write;
     if let Ok(line) = serde_json::to_string(value) {
         let stdout = std::io::stdout();
@@ -1956,14 +1963,41 @@ fn configure_linux_drm_webview(wv: &WebView) {
 fn configure_linux_drm_webview(_wv: &WebView) {}
 
 fn run_drm_player(args: Args) -> Result<()> {
-    use std::io::BufRead;
-
     let owns_user_data_dir = args.user_data_dir.is_none();
     let user_data_dir = args.user_data_dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("sc-desktop-drm-wv2-{}", std::process::id()))
     });
     std::fs::create_dir_all(&user_data_dir)
         .with_context(|| format!("failed to create DRM user data dir {}", user_data_dir.display()))?;
+
+    if let drm_cdp::DrmBackendSelection::Cdp {
+        chrome_path,
+        browser_label,
+        forced,
+    } = drm_cdp::resolve_drm_backend()
+    {
+        match drm_cdp::try_run_drm_player_cdp(
+            &user_data_dir,
+            owns_user_data_dir,
+            &chrome_path,
+            browser_label,
+            forced,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if !forced && err.to_string().starts_with("CDP_STARTUP_FAILED:") => {
+                eprintln!(
+                    "Warning: CDP DRM backend ({browser_label}) failed to start, falling back to system WebView: {err}"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    run_drm_player_webview(user_data_dir, owns_user_data_dir)
+}
+
+fn run_drm_player_webview(user_data_dir: PathBuf, owns_user_data_dir: bool) -> Result<()> {
+    use std::io::BufRead;
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut event_loop = EventLoopBuilder::<DrmUserEvent>::with_user_event().build();
@@ -2115,7 +2149,7 @@ fn run_drm_player(args: Args) -> Result<()> {
         let _ = proxy_stdin.send_event(DrmUserEvent::Cmd(DrmCmd::Quit));
     });
 
-    emit_drm_stdout(&serde_json::json!({ "type": "ready" }));
+    emit_drm_stdout(&serde_json::json!({ "type": "ready", "backend": "webview" }));
 
     let mut webview_opt = Some(webview);
     let mut active_gen: u64 = 0;
