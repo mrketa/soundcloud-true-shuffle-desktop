@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use reqwest::Method;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
+use tokio::sync::watch;
 use url::{Host, Url};
 
 use crate::protocol::validate_connect_domain;
@@ -15,6 +16,9 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+pub const MAX_REQUEST_HEADERS: usize = 32;
+pub const MAX_HEADER_NAME_LEN: usize = 128;
+pub const MAX_HEADER_VALUE_LEN: usize = 2048;
 
 #[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
@@ -78,9 +82,38 @@ impl NetClient {
         allowed_domains: &[String],
         opts: FetchOptions,
     ) -> Result<FetchResult, String> {
+        self.fetch_cancellable(script_id, raw_url, allowed_domains, opts, None)
+            .await
+    }
+
+    pub async fn fetch_cancellable(
+        &self,
+        script_id: &str,
+        raw_url: &str,
+        allowed_domains: &[String],
+        opts: FetchOptions,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<FetchResult, String> {
         validate_url_syntax_and_domain(raw_url, allowed_domains)?;
 
         let method = parse_allowed_method(&opts.method)?;
+        if opts.headers.len() > MAX_REQUEST_HEADERS {
+            return Err(format!(
+                "Too many request headers (max {MAX_REQUEST_HEADERS})"
+            ));
+        }
+        for (k, v) in &opts.headers {
+            if k.len() > MAX_HEADER_NAME_LEN {
+                return Err(format!(
+                    "Request header name exceeds {MAX_HEADER_NAME_LEN} bytes"
+                ));
+            }
+            if v.len() > MAX_HEADER_VALUE_LEN {
+                return Err(format!(
+                    "Request header value exceeds {MAX_HEADER_VALUE_LEN} bytes"
+                ));
+            }
+        }
         if let Some(body) = &opts.body
             && body.len() > MAX_REQUEST_BODY_BYTES
         {
@@ -91,7 +124,7 @@ impl NetClient {
 
         self.check_rate_limit(script_id)?;
 
-        tokio::time::timeout(REQUEST_TIMEOUT, async move {
+        let work = async move {
             let (url, host, pinned_addr) =
                 validate_and_resolve_url(raw_url, allowed_domains).await?;
 
@@ -145,7 +178,11 @@ impl NetClient {
                 .await
                 .map_err(|e| format!("Failed reading response body: {e}"))?
             {
-                if bytes.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
+                if bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .is_none_or(|total| total > MAX_RESPONSE_BODY_BYTES)
+                {
                     return Err(format!(
                         "Response body exceeds {MAX_RESPONSE_BODY_BYTES} byte limit"
                     ));
@@ -159,9 +196,37 @@ impl NetClient {
                 headers,
                 text: String::from_utf8_lossy(&bytes).into_owned(),
             })
-        })
-        .await
-        .map_err(|_| "Network request timed out after 10 seconds".to_string())?
+        };
+
+        race_cancel_and_timeout(cancel_rx, REQUEST_TIMEOUT, work).await
+    }
+}
+
+async fn race_cancel_and_timeout<T>(
+    mut cancel_rx: Option<watch::Receiver<bool>>,
+    timeout: Duration,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let cancel_fut = async {
+        let Some(rx) = cancel_rx.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    };
+
+    tokio::select! {
+        () = cancel_fut => Err("Network request cancelled on shutdown".to_string()),
+        res = tokio::time::timeout(timeout, work) => {
+            res.map_err(|_| "Network request timed out after 10 seconds".to_string())?
+        }
     }
 }
 
@@ -215,13 +280,45 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
             if (seg[0] & 0xffc0) == 0xfe80 {
                 return true;
             }
+            // Deprecated site-local fec0::/10
+            if (seg[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
             // Unique-local fc00::/7
             if (seg[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // Discard-only 100::/64
+            if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+                return true;
+            }
+            // Teredo 2001::/32, benchmarking 2001:2::/48, documentation 2001:db8::/32
+            if seg[0] == 0x2001
+                && (seg[1] == 0 || seg[1] == 0x0db8 || (seg[1] == 0x0002 && seg[2] == 0))
+            {
+                return true;
+            }
+            // 6to4 2002::/16 (embeds IPv4 address)
+            if seg[0] == 0x2002 {
                 return true;
             }
             // Deprecated IPv4-compatible ::x.x.x.x
             if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
             {
+                return true;
+            }
+            // IPv4-translated ::ffff:0:0:0/96
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0
+            {
+                return true;
+            }
+            // Local-use NAT64 64:ff9b:1::/48
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
                 return true;
             }
             // NAT64 well-known prefix 64:ff9b::/96
@@ -313,8 +410,11 @@ fn validate_url_syntax_and_domain(
         return Err(format!("Host '{host}' is not allowed by @connect"));
     }
 
-    let port = url.port_or_known_default().unwrap_or(443);
-    Ok((url, host, port))
+    if !matches!(url.port(), None | Some(443)) {
+        return Err("Only standard HTTPS port 443 is allowed".to_string());
+    }
+
+    Ok((url, host, 443))
 }
 
 /// Validates a URL against scheme, credentials, `@connect` allowlist, and SSRF IP rules,
@@ -378,12 +478,20 @@ mod tests {
             "::1",
             "::127.0.0.1",
             "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
             "::ffff:10.0.0.1",
             "::ffff:192.168.1.1",
             "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002:7f00:0001::",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "fec0::1",
             "ff02::1",
         ] {
             let ip: IpAddr = raw.parse().unwrap();
@@ -439,10 +547,34 @@ mod tests {
             "https://[::1]/",
             "https://localhost/",
             "https://0x7f.0x0.0x0.0x1/",
+            "https://api.example.com:8443/data",
         ] {
             let res = rt.block_on(validate_and_resolve_url(bad, &allowed));
             assert!(res.is_err(), "expected error for {bad}, got {res:?}");
         }
+    }
+
+    #[test]
+    fn cancel_signal_aborts_pending_fetch_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let started = Instant::now();
+        let res = rt.block_on(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = tx.send(true);
+            });
+            race_cancel_and_timeout(Some(rx), Duration::from_secs(10), async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(())
+            })
+            .await
+        });
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -9,21 +9,53 @@ pub const MAX_KEYS_PER_SCRIPT: usize = 500;
 pub const MAX_STORE_BYTES: usize = 1024 * 1024;
 pub const MAX_SCRIPT_ID_LEN: usize = 64;
 
+fn is_windows_reserved_name(id: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Strictly validates a script ID for safe filesystem storage naming.
 ///
-/// Allows only ASCII `[a-zA-Z0-9_-]`, non-empty, up to 64 characters.
+/// Allows only ASCII `[a-zA-Z0-9_-]`, non-empty, up to 64 characters, and rejects
+/// Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
 pub fn sanitize_script_id(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > MAX_SCRIPT_ID_LEN {
         return None;
     }
-    if raw
+    if !raw
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        Some(raw.to_string())
-    } else {
-        None
+        return None;
     }
+    if is_windows_reserved_name(raw) {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 /// Manages isolated per-script JSON key/value stores at `<scripts_dir>/.storage/<safe_id>.json`.
@@ -187,6 +219,7 @@ mod tests {
     #[test]
     fn sanitize_script_id_accepts_safe_and_rejects_unsafe() {
         assert_eq!(sanitize_script_id("my_script-1"), Some("my_script-1".to_string()));
+        assert_eq!(sanitize_script_id("console"), Some("console".to_string()));
         assert_eq!(sanitize_script_id(&"a".repeat(64)).as_deref().map(str::len), Some(64));
 
         for bad in [
@@ -198,6 +231,15 @@ mod tests {
             ".hidden",
             "has space",
             "bad:id",
+            "CON",
+            "con",
+            "PRN",
+            "aux",
+            "NUL",
+            "com1",
+            "COM9",
+            "lpt1",
+            "LPT9",
         ] {
             assert_eq!(sanitize_script_id(bad), None, "expected reject: {bad}");
         }

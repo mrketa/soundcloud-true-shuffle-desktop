@@ -1,7 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use boa_engine::context::ContextBuilder;
 use boa_engine::gc::{Finalize, Trace};
+use boa_engine::job::{Job, JobExecutor};
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::property::Attribute;
@@ -19,12 +21,13 @@ use boa_engine::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::net::{FetchOptions, NetClient};
 use crate::protocol::{
     ActionLocation, ScriptActionSpec, ScriptCommand, ScriptEvent, ScriptManagerUiSnapshot,
     ScriptManifest, ScriptPermission, ScriptRuntimeInfo, ScriptSettingKind, ScriptSettingSpec,
-    ScriptSettingValue, ScriptStateSnapshot, parse_manifest, sanitize_script_id,
+    ScriptSettingValue, ScriptStateSnapshot, ScriptStatsInfo, parse_manifest, sanitize_script_id,
 };
 use crate::spec::EXAMPLE_SCRIPTS;
 use crate::storage::{MAX_SCRIPT_ID_LEN, ScriptStorage};
@@ -39,9 +42,98 @@ const MAX_TIMER_DELAY_MS: u64 = i32::MAX as u64;
 const MAX_PENDING_COMMANDS: usize = 1024;
 const MAX_ACTIONS_PER_SCRIPT: usize = 32;
 const MAX_SETTINGS_PER_SCRIPT: usize = 64;
+const MAX_SELECT_OPTIONS: usize = 128;
+const MAX_QUEUE_ORDER_LEN: usize = 10_000;
+const MAX_LISTENERS_PER_EVENT: usize = 64;
+const MAX_JOBS_PER_TURN: usize = 1_000;
+const MAX_QUEUED_JOBS: usize = 2_000;
 const MAX_LOG_LINE_CHARS: usize = 512;
 const VM_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const SETTING_STORAGE_PREFIX: &str = "__setting:";
+
+struct BoundedJobExecutor {
+    queue: RefCell<VecDeque<Job>>,
+    overflowed: Cell<bool>,
+}
+
+impl BoundedJobExecutor {
+    fn new() -> Self {
+        Self {
+            queue: RefCell::new(VecDeque::new()),
+            overflowed: Cell::new(false),
+        }
+    }
+}
+
+impl JobExecutor for BoundedJobExecutor {
+    fn enqueue_job(self: Rc<Self>, job: Job, _context: &mut Context) {
+        match job {
+            Job::PromiseJob(_) | Job::GenericJob(_) => {
+                let mut q = self.queue.borrow_mut();
+                if q.len() >= MAX_QUEUED_JOBS {
+                    self.overflowed.set(true);
+                    return;
+                }
+                q.push_back(job);
+            }
+            // Drop FinalizationRegistry cleanup and unmanaged host async/timer jobs.
+            _ => {}
+        }
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+        if self.overflowed.replace(false) {
+            self.queue.borrow_mut().clear();
+            return Err(JsNativeError::error()
+                .with_message("microtask job limit exceeded")
+                .into());
+        }
+        let mut ran = 0usize;
+        loop {
+            let next = self.queue.borrow_mut().pop_front();
+            let Some(job) = next else {
+                break;
+            };
+            if ran >= MAX_JOBS_PER_TURN || self.overflowed.get() {
+                self.overflowed.set(false);
+                self.queue.borrow_mut().clear();
+                return Err(JsNativeError::error()
+                    .with_message("microtask job limit exceeded")
+                    .into());
+            }
+            ran += 1;
+            let res = match job {
+                Job::PromiseJob(p) => p.call(context),
+                Job::GenericJob(g) => g.call(context),
+                _ => Ok(JsValue::undefined()),
+            };
+            if let Err(err) = res {
+                self.overflowed.set(false);
+                self.queue.borrow_mut().clear();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn new_sandbox_context() -> JsResult<Context> {
+    ContextBuilder::new()
+        .job_executor(Rc::new(BoundedJobExecutor::new()))
+        .build()
+}
+
+fn read_script_file_bounded(path: &Path) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to read script: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SCRIPT_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read script: {e}"))?;
+    if buf.len() > MAX_SCRIPT_FILE_BYTES {
+        return Err("Script file exceeds 512 KB limit".to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "Script file is not valid UTF-8".to_string())
+}
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     if raw.chars().count() <= max_chars {
@@ -98,13 +190,7 @@ pub fn discover_scripts(scripts_dir: &Path) -> Vec<ScriptManifest> {
     let mut seen_ids = HashSet::new();
     let mut manifests = Vec::new();
     for (name_str, path) in files {
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.len() > MAX_SCRIPT_FILE_BYTES as u64 {
-            continue;
-        }
-        let Ok(source) = fs::read_to_string(&path) else {
+        let Ok(source) = read_script_file_bounded(&path) else {
             continue;
         };
         let stem = Path::new(&name_str)
@@ -187,6 +273,7 @@ enum VmMsg {
 
 struct WorkerHandle {
     tx: Sender<VmMsg>,
+    cancel_tx: watch::Sender<bool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -266,6 +353,7 @@ impl ScriptManagerHandle {
                 })
                 .collect();
             let mut bridge = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            bridge.command_queue.clear();
             bridge.ui_snapshot = ScriptManagerUiSnapshot {
                 scripts,
                 actions: Vec::new(),
@@ -276,15 +364,20 @@ impl ScriptManagerHandle {
 
         if self.worker.is_none() {
             let (tx, rx) = mpsc::channel();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
             let scripts_dir = self.scripts_dir.clone();
             let rt_handle = self.rt_handle.clone();
             let shared = Arc::clone(&self.shared);
             let join = thread::Builder::new()
                 .name("sc-scripts-vm".to_string())
-                .spawn(move || run_vm_thread(scripts_dir, rt_handle, shared, rx))
+                .spawn(move || run_vm_thread(scripts_dir, rt_handle, shared, rx, cancel_rx))
                 .ok();
             if let Some(join) = join {
-                self.worker = Some(WorkerHandle { tx, join: Some(join) });
+                self.worker = Some(WorkerHandle {
+                    tx,
+                    cancel_tx,
+                    join: Some(join),
+                });
             } else {
                 return;
             }
@@ -344,6 +437,7 @@ impl ScriptManagerHandle {
 
     pub fn shutdown(&mut self) {
         if let Some(mut worker) = self.worker.take() {
+            let _ = worker.cancel_tx.send(true);
             let _ = worker.tx.send(VmMsg::Shutdown);
             if let Some(join) = worker.join.take() {
                 let _ = join.join();
@@ -371,6 +465,7 @@ struct ScriptHostState {
     storage: Rc<RefCell<ScriptStorage>>,
     net: Rc<NetClient>,
     rt_handle: Rc<RefCell<Option<tokio::runtime::Handle>>>,
+    cancel_rx: watch::Receiver<bool>,
     logs: VecDeque<String>,
     actions: Vec<ScriptActionSpec>,
     settings: Vec<ScriptSettingSpec>,
@@ -678,15 +773,18 @@ fn run_vm_thread(
     rt_handle: Option<tokio::runtime::Handle>,
     shared: Arc<Mutex<SharedBridge>>,
     rx: mpsc::Receiver<VmMsg>,
+    cancel_rx: watch::Receiver<bool>,
 ) {
     let storage = Rc::new(RefCell::new(ScriptStorage::new(&scripts_dir)));
     let net = Rc::new(NetClient::new());
     let rt_cell = Rc::new(RefCell::new(rt_handle));
 
     let mut records: BTreeMap<String, ScriptRecord> = BTreeMap::new();
+    let mut next_timer_tick = Instant::now() + VM_TICK_INTERVAL;
 
     loop {
-        match rx.recv_timeout(VM_TICK_INTERVAL) {
+        let wait = next_timer_tick.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
             Ok(VmMsg::Shutdown) => break,
             Ok(VmMsg::SetRtHandle(handle)) => {
                 *rt_cell.borrow_mut() = Some(handle);
@@ -704,6 +802,7 @@ fn run_vm_thread(
                     &storage,
                     &net,
                     &rt_cell,
+                    &cancel_rx,
                 );
                 flush_ui_snapshot(&shared, &records);
             }
@@ -752,52 +851,69 @@ fn run_vm_thread(
                 if let Some(rec) = records.get_mut(&script_id)
                     && let Some(active) = rec.active.as_mut()
                 {
-                    let coerced = {
+                    let updated = {
                         let mut host = active.host.0.borrow_mut();
-                        let coerced_val = if let Some(spec) =
+                        let next_val = if let Some(spec) =
                             host.settings.iter_mut().find(|s| s.key == key)
                         {
-                            let v = coerce_setting_value(&spec.kind, value);
-                            spec.value = v.clone();
-                            v
+                            if !setting_value_matches_kind(&spec.kind, &value) {
+                                let msg = format!("Setting '{key}' received mismatched value type");
+                                host.push_log("[SETTINGS] ", &msg);
+                                None
+                            } else {
+                                let v = coerce_setting_value(&spec.kind, value);
+                                spec.value = v.clone();
+                                Some(v)
+                            }
                         } else {
-                            value
+                            let msg = format!("Ignored update for unregistered setting '{key}'");
+                            host.push_log("[SETTINGS] ", &msg);
+                            None
                         };
-                        if !matches!(coerced_val, ScriptSettingValue::Trigger)
-                            && let Ok(json_val) = serde_json::to_value(&coerced_val)
+                        if let Some(v) = &next_val
+                            && !matches!(v, ScriptSettingValue::Trigger)
+                            && let Ok(json_val) = serde_json::to_value(v)
                         {
-                            let _ = host.storage.borrow_mut().set(
+                            let res = host.storage.borrow_mut().set(
                                 &script_id,
                                 &setting_storage_key(&key),
                                 json_val,
                             );
+                            if let Err(err) = res {
+                                host.push_log("[STORAGE] ", &err);
+                            }
                         }
-                        coerced_val
+                        next_val
                     };
-                    let event = ScriptEvent::SettingChanged {
-                        script_id: script_id.clone(),
-                        key,
-                        value: coerced,
-                    };
-                    active.dispatch_event(&event);
+                    if let Some(coerced) = updated {
+                        let event = ScriptEvent::SettingChanged {
+                            script_id: script_id.clone(),
+                            key,
+                            value: coerced,
+                        };
+                        active.dispatch_event(&event);
+                    }
                 }
                 flush_ui_snapshot(&shared, &records);
             }
-            Err(RecvTimeoutError::Timeout) => {
-                let now = Instant::now();
-                let mut any_changed = false;
-                for rec in records.values_mut() {
-                    if let Some(active) = rec.active.as_mut()
-                        && active.fire_due_timers(now)
-                    {
-                        any_changed = true;
-                    }
-                }
-                if any_changed {
-                    flush_ui_snapshot(&shared, &records);
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+
+        let now = Instant::now();
+        if now >= next_timer_tick {
+            let mut any_changed = false;
+            for rec in records.values_mut() {
+                if let Some(active) = rec.active.as_mut()
+                    && active.fire_due_timers(now)
+                {
+                    any_changed = true;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            if any_changed {
+                flush_ui_snapshot(&shared, &records);
+            }
+            next_timer_tick = now + VM_TICK_INTERVAL;
         }
     }
 
@@ -814,6 +930,7 @@ fn sync_scripts(
     storage: &Rc<RefCell<ScriptStorage>>,
     net: &Rc<NetClient>,
     rt_handle: &Rc<RefCell<Option<tokio::runtime::Handle>>>,
+    cancel_rx: &watch::Receiver<bool>,
 ) {
     let discovered = discover_scripts(scripts_dir);
     let mut next_records: BTreeMap<String, ScriptRecord> = BTreeMap::new();
@@ -839,31 +956,17 @@ fn sync_scripts(
             continue;
         }
 
-        let source = match fs::read_to_string(&manifest.file_path) {
-            Ok(s) if s.len() <= MAX_SCRIPT_FILE_BYTES => s,
-            Ok(_) => {
-                let mut failed =
-                    build_failed_script(manifest.clone(), shared, storage, net, rt_handle, "Script file exceeds 512 KB limit");
-                failed.init_succeeded = false;
-                next_records.insert(
-                    manifest.id.clone(),
-                    ScriptRecord {
-                        manifest,
-                        enabled: true,
-                        needs_reapproval: false,
-                        active: Some(failed),
-                    },
-                );
-                continue;
-            }
-            Err(e) => {
+        let source = match read_script_file_bounded(&manifest.file_path) {
+            Ok(s) => s,
+            Err(err_msg) => {
                 let failed = build_failed_script(
                     manifest.clone(),
                     shared,
                     storage,
                     net,
                     rt_handle,
-                    &format!("Failed to read script: {e}"),
+                    cancel_rx,
+                    &err_msg,
                 );
                 next_records.insert(
                     manifest.id.clone(),
@@ -900,6 +1003,7 @@ fn sync_scripts(
             storage,
             net,
             rt_handle,
+            cancel_rx,
         );
         next_records.insert(
             manifest.id.clone(),
@@ -969,9 +1073,10 @@ fn build_failed_script(
     storage: &Rc<RefCell<ScriptStorage>>,
     net: &Rc<NetClient>,
     rt_handle: &Rc<RefCell<Option<tokio::runtime::Handle>>>,
+    cancel_rx: &watch::Receiver<bool>,
     error_message: &str,
 ) -> ActiveScript {
-    let mut context = Context::default();
+    let mut context = new_sandbox_context().unwrap_or_default();
     apply_runtime_limits(&mut context);
     let handlers_obj = JsObject::with_null_proto();
     let timers_obj = JsObject::with_null_proto();
@@ -983,6 +1088,7 @@ fn build_failed_script(
         storage: Rc::clone(storage),
         net: Rc::clone(net),
         rt_handle: Rc::clone(rt_handle),
+        cancel_rx: cancel_rx.clone(),
         logs: VecDeque::new(),
         actions: Vec::new(),
         settings: Vec::new(),
@@ -1010,6 +1116,7 @@ fn apply_runtime_limits(context: &mut Context) {
     limits.set_stack_size_limit(10_000);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_active_script(
     manifest: ScriptManifest,
     source: &str,
@@ -1018,10 +1125,24 @@ fn load_active_script(
     storage: &Rc<RefCell<ScriptStorage>>,
     net: &Rc<NetClient>,
     rt_handle: &Rc<RefCell<Option<tokio::runtime::Handle>>>,
+    cancel_rx: &watch::Receiver<bool>,
 ) -> ActiveScript {
-    let _ = storage.borrow_mut().load_script_store(&manifest.id);
+    let storage_load_err = storage.borrow_mut().load_script_store(&manifest.id).err();
 
-    let mut context = Context::default();
+    let mut context = match new_sandbox_context() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            return build_failed_script(
+                manifest,
+                shared,
+                storage,
+                net,
+                rt_handle,
+                cancel_rx,
+                &format!("Failed to initialize JS context: {err}"),
+            );
+        }
+    };
     apply_runtime_limits(&mut context);
 
     let permissions = manifest.permissions.iter().copied().collect();
@@ -1032,6 +1153,7 @@ fn load_active_script(
         storage: Rc::clone(storage),
         net: Rc::clone(net),
         rt_handle: Rc::clone(rt_handle),
+        cancel_rx: cancel_rx.clone(),
         logs: VecDeque::new(),
         actions: Vec::new(),
         settings: Vec::new(),
@@ -1041,6 +1163,11 @@ fn load_active_script(
         timers: BTreeMap::new(),
         next_timer_id: 1,
     })));
+    if let Some(err) = storage_load_err {
+        host.0
+            .borrow_mut()
+            .push_error(format!("Failed to load script storage: {err}"));
+    }
 
     let handlers_obj = JsObject::with_null_proto();
     let timers_obj = JsObject::with_null_proto();
@@ -1165,7 +1292,14 @@ fn parse_u64_array(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u64>> {
     };
     let arr = JsArray::from_object(obj.clone())?;
     let len = arr.length(ctx)?;
-    let mut out = Vec::with_capacity(len.min(10_000) as usize);
+    if len > MAX_QUEUE_ORDER_LEN as u64 {
+        return Err(JsNativeError::range()
+            .with_message(format!(
+                "Queue order exceeds max {MAX_QUEUE_ORDER_LEN} items"
+            ))
+            .into());
+    }
+    let mut out = Vec::with_capacity(len as usize);
     for i in 0..len {
         let n = arr.get(i, ctx)?.to_number(ctx)?;
         if !n.is_finite() || n < 0.0 {
@@ -1214,6 +1348,13 @@ fn parse_setting_kind(val: &JsValue, ctx: &mut Context) -> JsResult<ScriptSettin
             };
             let arr = JsArray::from_object(arr_obj.clone())?;
             let len = arr.length(ctx)?;
+            if len > MAX_SELECT_OPTIONS as u64 {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "Select setting exceeds max {MAX_SELECT_OPTIONS} options"
+                    ))
+                    .into());
+            }
             let mut options = Vec::with_capacity(len as usize);
             for i in 0..len {
                 let s = arr.get(i, ctx)?.to_string(ctx)?.to_std_string_escaped();
@@ -1445,7 +1586,19 @@ fn install_script_globals(
                             ScriptPermission::PlaybackRead,
                             "sc.playback.getState",
                         )?;
-                        state.snapshot_copy()
+                        let mut s = state.snapshot_copy();
+                        if !state.has_permission(ScriptPermission::QueueRead) {
+                            s.queue.clear();
+                            s.current_index = None;
+                            s.history.clear();
+                        }
+                        if !state.has_permission(ScriptPermission::LibraryRead) {
+                            s.likes.clear();
+                            s.playlists.clear();
+                            s.feed.clear();
+                            s.stats = ScriptStatsInfo::default();
+                        }
+                        s
                     };
                     struct_to_js(&snap, ctx)
                 },
@@ -2115,7 +2268,7 @@ fn install_script_globals(
         .function(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
-                    let name = optional_string(args, 0, ctx)?;
+                    let name = optional_string(args, 0, ctx)?.map(|s| truncate_chars(&s, 128));
                     h.0.borrow_mut()
                         .enqueue_command(ScriptCommand::SelectOutputDevice { name })?;
                     Ok(JsValue::undefined())
@@ -2275,7 +2428,7 @@ fn install_script_globals(
             NativeFunction::from_copy_closure_with_captures(
                 |_, args, h, ctx| {
                     let text = truncate_chars(&required_string(args, 0, "text", ctx)?, 1000);
-                    let voice = optional_string(args, 1, ctx)?;
+                    let voice = optional_string(args, 1, ctx)?.map(|s| truncate_chars(&s, 128));
                     h.0.borrow_mut()
                         .enqueue_command(ScriptCommand::DjSpeak { text, voice })?;
                     Ok(JsValue::undefined())
@@ -2326,7 +2479,10 @@ fn install_script_globals(
                         if v.is_null_or_undefined() {
                             Ok(None)
                         } else {
-                            Ok(Some(v.to_string(ctx)?.to_std_string_escaped()))
+                            Ok(Some(truncate_chars(
+                                &v.to_string(ctx)?.to_std_string_escaped(),
+                                128,
+                            )))
                         }
                     };
                     let cmd = ScriptCommand::SetCustomPalette {
@@ -2653,7 +2809,7 @@ fn install_script_globals(
                         }
                     }
 
-                    let (script_id, allowed_domains, net, rt) = {
+                    let (script_id, allowed_domains, net, rt, cancel_rx) = {
                         let mut state = h.0.borrow_mut();
                         state.require_permission(ScriptPermission::NetFetch, "sc.net.fetch")?;
                         (
@@ -2661,6 +2817,7 @@ fn install_script_globals(
                             state.manifest.connect_domains.clone(),
                             Rc::clone(&state.net),
                             state.rt_handle.borrow().clone(),
+                            state.cancel_rx.clone(),
                         )
                     };
 
@@ -2670,7 +2827,13 @@ fn install_script_globals(
                             .into());
                     };
 
-                    let res = match rt.block_on(net.fetch(&script_id, &url, &allowed_domains, opts)) {
+                    let res = match rt.block_on(net.fetch_cancellable(
+                        &script_id,
+                        &url,
+                        &allowed_domains,
+                        opts,
+                        Some(cancel_rx),
+                    )) {
                         Ok(r) => r,
                         Err(err) => {
                             h.0.borrow_mut().push_log("[NET] ", &err);
@@ -2777,6 +2940,13 @@ fn install_script_globals(
                         reg.handlers.set(key, arr.clone(), true, ctx)?;
                         arr
                     };
+                    if arr.length(ctx)? >= MAX_LISTENERS_PER_EVENT as u64 {
+                        return Err(JsNativeError::range()
+                            .with_message(format!(
+                                "Event listener limit exceeded (max {MAX_LISTENERS_PER_EVENT} per event)"
+                            ))
+                            .into());
+                    }
                     arr.push(cb_obj.clone(), ctx)?;
                     Ok(JsValue::undefined())
                 },
@@ -3115,6 +3285,283 @@ sc.on("setting_changed", (e) => {
 
         let ui = mgr.ui_snapshot();
         assert!(ui.scripts.iter().all(|s| s.error.is_none()), "runtime errors: {ui:?}");
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_array_lengths_rejected_without_panic_or_hang() {
+        let dir = make_temp_dir("sparse-arrays");
+        fs::write(
+            dir.join("bad-select.js"),
+            r#"// @name Bad Select
+// @permissions ui:actions
+const a = [];
+a.length = 0xFFFFFFFF;
+sc.ui.registerSetting("pick", "Pick", { type: "select", options: a }, "x");
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bad-order.js"),
+            r#"// @name Bad Order
+// @permissions queue:write
+const a = [];
+a.length = 0xFFFFFFFF;
+sc.queue.setOrder(a);
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+
+        let failed_cleanly = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 2
+                && ui.scripts.iter().all(|s| {
+                    !s.running
+                        && s.error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("exceeds max"))
+                })
+        });
+        assert!(failed_cleanly, "sparse arrays did not fail cleanly: {:?}", mgr.ui_snapshot());
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infinite_promise_microtask_loop_halts_cleanly() {
+        let dir = make_temp_dir("microtask-loop");
+        fs::write(
+            dir.join("promise-spin.js"),
+            "// @name Promise Spin\n// @permissions ui:actions\nfunction spin() { Promise.resolve().then(spin); }\nspin();\n",
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+
+        let halted = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.first().is_some_and(|s| {
+                !s.running
+                    && s.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("microtask job limit exceeded"))
+            })
+        });
+        assert!(halted, "promise loop did not halt cleanly: {:?}", mgr.ui_snapshot());
+
+        let shutdown_start = Instant::now();
+        mgr.shutdown();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_state_redacts_queue_and_library_without_permissions() {
+        let dir = make_temp_dir("state-scoping");
+        fs::write(
+            dir.join("playback-only.js"),
+            r#"// @name Playback Only
+// @permissions playback:read, ui:actions
+const s = sc.playback.getState();
+sc.log(JSON.stringify({
+  q: s.queue.length,
+  idx: s.current_index,
+  hist: s.history.length,
+  likes: s.likes.length,
+  playlists: s.playlists.length,
+  feed: s.feed.length,
+  plays: s.stats.total_plays,
+  track: s.current_track ? s.current_track.id : null,
+}));
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("full-read.js"),
+            r#"// @name Full Read
+// @permissions playback:read, queue:read, library:read, ui:actions
+const s = sc.playback.getState();
+sc.log(JSON.stringify({
+  q: s.queue.length,
+  idx: s.current_index,
+  hist: s.history.length,
+  likes: s.likes.length,
+  playlists: s.playlists.length,
+  feed: s.feed.length,
+  plays: s.stats.total_plays,
+  track: s.current_track ? s.current_track.id : null,
+}));
+"#,
+        )
+        .unwrap();
+
+        let track = ScriptTrackInfo {
+            id: 42,
+            title: "Track".to_string(),
+            artist: "Artist".to_string(),
+            duration_ms: 120_000,
+            ..Default::default()
+        };
+        let snap = ScriptStateSnapshot {
+            playing: true,
+            current_track: Some(track.clone()),
+            queue: vec![track.clone()],
+            current_index: Some(0),
+            history: vec![track.clone()],
+            likes: vec![track.clone()],
+            playlists: vec![crate::protocol::ScriptPlaylistInfo {
+                id: 1,
+                title: "Mix".to_string(),
+                creator: "Me".to_string(),
+                track_count: 1,
+                permalink_url: "https://soundcloud.com/me/sets/mix".to_string(),
+            }],
+            feed: vec![track],
+            stats: ScriptStatsInfo {
+                total_plays: 99,
+                total_played_ms: 999_000,
+                unique_tracks: 12,
+            },
+            ..Default::default()
+        };
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.push_snapshot(snap);
+        mgr.sync_config(true, &approved);
+
+        let ready = wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 2 && ui.scripts.iter().all(|s| s.running && !s.logs.is_empty())
+        });
+        assert!(ready, "scripts did not finish logging: {:?}", mgr.ui_snapshot());
+
+        let ui = mgr.ui_snapshot();
+        let pb = ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "playback-only")
+            .unwrap();
+        let full = ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "full-read")
+            .unwrap();
+        let pb_json: Value = serde_json::from_str(pb.logs[0].strip_prefix("[LOG] ").unwrap()).unwrap();
+        let full_json: Value =
+            serde_json::from_str(full.logs[0].strip_prefix("[LOG] ").unwrap()).unwrap();
+
+        assert_eq!(
+            pb_json,
+            serde_json::json!({
+                "q": 0, "idx": null, "hist": 0,
+                "likes": 0, "playlists": 0, "feed": 0, "plays": 0,
+                "track": 42
+            })
+        );
+        assert_eq!(
+            full_json,
+            serde_json::json!({
+                "q": 1, "idx": 0, "hist": 1,
+                "likes": 1, "playlists": 1, "feed": 1, "plays": 99,
+                "track": 42
+            })
+        );
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timers_still_fire_under_continuous_event_flood() {
+        let dir = make_temp_dir("timer-flood");
+        fs::write(
+            dir.join("flood.js"),
+            r#"// @name Flood
+// @permissions playback:read, ui:actions
+setTimeout(() => { sc.ui.toast("flood-timer-ok"); }, 100);
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        assert!(wait_until(Duration::from_secs(5), || {
+            mgr.ui_snapshot().scripts.first().is_some_and(|s| s.running)
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut fired = false;
+        while Instant::now() < deadline {
+            mgr.emit_event(ScriptEvent::PlaybackStateChanged { playing: true });
+            if mgr.drain_commands().contains(&("flood".to_string(), ScriptCommand::ShowToast {
+                message: "flood-timer-ok".to_string(),
+            })) {
+                fired = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fired, "timer starved under continuous event flood");
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_setting_rejects_unregistered_and_mismatched_values() {
+        let dir = make_temp_dir("setting-validation");
+        fs::write(
+            dir.join("sv.js"),
+            r#"// @name SV
+// @permissions ui:actions
+sc.ui.registerSetting("flag", "Flag", { type: "toggle" }, false);
+sc.on("setting_changed", (e) => { sc.ui.toast(e.key + ":" + JSON.stringify(e.value)); });
+"#,
+        )
+        .unwrap();
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        assert!(wait_until(Duration::from_secs(5), || {
+            mgr.ui_snapshot().scripts.first().is_some_and(|s| s.running)
+        }));
+
+        mgr.update_setting(
+            "sv".to_string(),
+            "missing".to_string(),
+            ScriptSettingValue::Bool(true),
+        );
+        mgr.update_setting(
+            "sv".to_string(),
+            "flag".to_string(),
+            ScriptSettingValue::String("not-a-bool".to_string()),
+        );
+        mgr.update_setting(
+            "sv".to_string(),
+            "flag".to_string(),
+            ScriptSettingValue::Bool(true),
+        );
+
+        let mut seen = Vec::new();
+        let got_valid = wait_until(Duration::from_secs(5), || {
+            for (_, cmd) in mgr.drain_commands() {
+                seen.push(cmd);
+            }
+            seen.iter().any(|c| matches!(c, ScriptCommand::ShowToast { message } if message.starts_with("flag:")))
+        });
+        assert!(got_valid, "expected valid setting toast; got {seen:?}");
+        assert_eq!(seen.len(), 1, "invalid updates should not emit events: {seen:?}");
 
         mgr.shutdown();
         let _ = fs::remove_dir_all(&dir);
