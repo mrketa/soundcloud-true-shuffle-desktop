@@ -143,8 +143,62 @@ fn should_mark_playback_progressed(playing: bool, pos_secs: f64) -> bool {
     playing && pos_secs > 1.5
 }
 
-fn native_preload_window_secs(crossfade_duration_secs: f32) -> f64 {
-    (crossfade_duration_secs as f64 + 15.0).max(20.0)
+fn should_restart_on_play(
+    load_seq: u64,
+    loaded_track_id: Option<u64>,
+    current_track_id: u64,
+    decoder_eof: bool,
+    deck_drained: bool,
+    decoder_failed: bool,
+    near_end: bool,
+) -> bool {
+    load_seq == 0
+        || loaded_track_id != Some(current_track_id)
+        || (decoder_eof && deck_drained)
+        || decoder_failed
+        || near_end
+}
+
+fn varispeed_crossfade_check(
+    configured_secs: f32,
+    remaining_source_secs: f64,
+    dur_source_secs: f64,
+    playback_speed: f32,
+) -> Option<f32> {
+    let speed = playback_speed.clamp(0.5, 1.75) as f64;
+    let remaining_wall = remaining_source_secs / speed;
+    let dur_wall = dur_source_secs / speed;
+    if remaining_wall > configured_secs as f64 || remaining_wall <= 0.25 {
+        return None;
+    }
+    compute_effective_crossfade_secs(configured_secs, remaining_wall, dur_wall)
+}
+
+fn native_preload_window_secs(crossfade_duration_secs: f32, playback_speed: f32) -> f64 {
+    let speed = (playback_speed.clamp(0.5, 1.75) as f64).max(1.0);
+    (crossfade_duration_secs as f64 + 15.0).max(20.0) * speed
+}
+
+fn estimate_lyric_scroll_y(
+    lines: &[ScriptSyncedLyricLine],
+    active_idx: usize,
+    large: bool,
+    viewport_width: f32,
+) -> f32 {
+    let (font_sz, pad_v, spacing, anchor_offset, horiz_overhead) = if large {
+        (17.0_f32, 16.0_f32, 6.0_f32, 140.0_f32, 48.0_f32)
+    } else {
+        (12.5_f32, 10.0_f32, 3.0_f32, 100.0_f32, 36.0_f32)
+    };
+    let usable_w = (viewport_width - horiz_overhead).max(120.0);
+    let mut y = if large { 24.0_f32 } else { 8.0_f32 };
+    for line in lines.iter().take(active_idx) {
+        let chars_per_line = (usable_w / (font_sz * 0.56)).max(12.0);
+        let char_count = line.text.trim().chars().count().max(1) as f32;
+        let wrapped_lines = (char_count / chars_per_line).ceil().max(1.0);
+        y += wrapped_lines * (font_sz * 1.35) + pad_v + spacing;
+    }
+    (y - anchor_offset).max(0.0)
 }
 
 fn is_stale_standby_response(
@@ -396,6 +450,10 @@ pub enum Message {
         playlist: Playlist,
         action: PlaylistLoadAction,
     },
+    PlaylistLoadFailed {
+        playlist_id: u64,
+        error: String,
+    },
     PlayPlaylistById(u64, bool),
     OpenContextMenu(ContextMenuTarget),
     CloseContextMenu,
@@ -454,6 +512,10 @@ pub enum Message {
         track_id: u64,
         result: Result<ScriptTrackEnrichment, String>,
     },
+    LyricsScrolled {
+        fullscreen: bool,
+        y: f32,
+    },
     RetryLyricsFetch,
     SeekToSeconds(f64),
     PlaybackSpeedChanged(f32),
@@ -470,6 +532,7 @@ pub enum Message {
     QueueDragStart(usize),
     QueueDragHover(usize),
     QueueDragEnd,
+    CancelQueueDrag,
     BlockTrack(Track),
     BlockArtist {
         artist_id: u64,
@@ -745,6 +808,16 @@ fn handle_app_event(
     status: event::Status,
     window_id: window::Id,
 ) -> Option<Message> {
+    if let iced::Event::Window(window::Event::Unfocused) = ev
+        && QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
+    {
+        return Some(Message::CancelQueueDrag);
+    }
+    if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = ev
+        && QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
+    {
+        return Some(Message::CancelQueueDrag);
+    }
     if let iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = ev
         && QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
     {
@@ -986,6 +1059,9 @@ pub struct App {
     seek_base_secs: f64,
     engine_pos_at_seek: f64,
     muted: bool,
+    last_audio_sample_rate: Option<u32>,
+    engine_loaded_track_id: Option<u64>,
+    pending_reload_seek_secs: Option<(u64, f64, bool)>,
     last_persisted_secs: u64,
     last_logged_stream_errors: u64,
     last_logged_underruns: u64,
@@ -1065,6 +1141,7 @@ pub struct App {
     pending_script_cmds: VecDeque<(String, ScriptCommand)>,
     script_ui: ScriptManagerUiSnapshot,
     script_status_badge: Option<String>,
+    script_palette_owner: Option<String>,
     script_fade_in_secs: Option<f32>,
     script_fade_out_secs: Option<f32>,
     last_ended_playback_gen: Option<u64>,
@@ -1074,8 +1151,7 @@ pub struct App {
     last_script_playing: bool,
     last_script_volume: f32,
     last_script_muted: bool,
-    last_script_queue_len: usize,
-    last_script_queue_index: Option<usize>,
+    last_script_queue_rev: u64,
     last_script_eq: ScriptEqInfo,
     last_script_crossfade: ScriptCrossfadeInfo,
     last_script_auto_level: bool,
@@ -1093,15 +1169,20 @@ pub struct App {
     lyrics_data: Option<ScriptTrackEnrichment>,
     lyrics_error: Option<String>,
     lyrics_last_active_idx: Option<usize>,
+    lyrics_manual_scroll_until: Option<Instant>,
+    lyrics_last_auto_scroll_panel: Option<(f32, Instant)>,
+    lyrics_last_auto_scroll_fs: Option<(f32, Instant)>,
     fullscreen_now_playing: bool,
     fullscreen_show_lyrics: bool,
     queue_drag_from: Option<usize>,
     queue_drag_over: Option<usize>,
+    queue_drag_track_id: Option<u64>,
     blocklist: Vec<BlocklistEntry>,
     saved_mixes: Vec<SavedMix>,
     mix_save_row_open: bool,
     mix_save_name: String,
     pending_mix_playlists: Vec<(u64, String)>,
+    pending_mix_autoplay: bool,
 }
 
 fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
@@ -1126,7 +1207,9 @@ impl App {
         let (art_bytes, art_entries, blocklist, saved_mixes) = storage
             .as_ref()
             .and_then(|st| {
-                let g = st.lock().ok()?;
+                let mut g = st.lock().ok()?;
+                g.artwork
+                    .set_max_bytes(settings.artwork_cache_max_mb.saturating_mul(1024 * 1024));
                 Some((
                     g.artwork.total_bytes(&g.db).unwrap_or(0),
                     g.artwork.entry_count(&g.db).unwrap_or(0),
@@ -1287,6 +1370,9 @@ impl App {
             seek_base_secs: 0.0,
             engine_pos_at_seek: 0.0,
             muted: false,
+            last_audio_sample_rate: None,
+            engine_loaded_track_id: None,
+            pending_reload_seek_secs: None,
             last_persisted_secs: 0,
             last_logged_stream_errors: 0,
             last_logged_underruns: 0,
@@ -1358,6 +1444,7 @@ impl App {
             pending_script_cmds: VecDeque::new(),
             script_ui: ScriptManagerUiSnapshot::default(),
             script_status_badge: None,
+            script_palette_owner: None,
             script_fade_in_secs: None,
             script_fade_out_secs: None,
             last_ended_playback_gen: None,
@@ -1367,8 +1454,7 @@ impl App {
             last_script_playing: false,
             last_script_volume: sanitize_f32(initial_vol).clamp(0.0, 1.0),
             last_script_muted: false,
-            last_script_queue_len: 0,
-            last_script_queue_index: None,
+            last_script_queue_rev: 0,
             last_script_eq: initial_script_eq,
             last_script_crossfade: initial_script_crossfade,
             last_script_auto_level: initial_script_auto_level,
@@ -1384,15 +1470,20 @@ impl App {
             lyrics_data: None,
             lyrics_error: None,
             lyrics_last_active_idx: None,
+            lyrics_manual_scroll_until: None,
+            lyrics_last_auto_scroll_panel: None,
+            lyrics_last_auto_scroll_fs: None,
             fullscreen_now_playing: false,
             fullscreen_show_lyrics: true,
             queue_drag_from: None,
             queue_drag_over: None,
+            queue_drag_track_id: None,
             blocklist,
             saved_mixes,
             mix_save_row_open: false,
             mix_save_name: String::new(),
             pending_mix_playlists: Vec::new(),
+            pending_mix_autoplay: false,
         };
         app.apply_blocklist_to_queue();
 
@@ -1538,6 +1629,7 @@ impl App {
             }
             Message::WindowCloseRequested(id) => {
                 if Some(id) == self.main_window {
+                    self.cancel_queue_drag();
                     self.flush_dirty_settings();
                     if self.settings.tray_on_close {
                         self.main_window = None;
@@ -1636,14 +1728,8 @@ impl App {
                 }
             }
             Message::CloseMainWindow => {
-                self.flush_dirty_settings();
                 if let Some(id) = self.main_window {
-                    if self.settings.tray_on_close {
-                        self.main_window = None;
-                        window::close(id)
-                    } else {
-                        self.shutdown_and_exit()
-                    }
+                    self.update(Message::WindowCloseRequested(id))
                 } else {
                     Task::none()
                 }
@@ -1758,6 +1844,7 @@ impl App {
                         );
                         self.last_logged_stream_errors = 0;
                         self.last_logged_underruns = 0;
+                        self.last_audio_sample_rate = Some(engine.sample_rate());
                         self.status_line = format!("Audio ready ({dev_name})");
                         self.engine = Some(engine);
                     }
@@ -2053,15 +2140,22 @@ impl App {
                                     .optimize_upcoming_for_dj(self.settings.dj_archetype);
                             }
                             self.persist_queue();
-                            if self.queue.current_index().is_none()
-                                && let Some(first) = self.pick_initial_playable_track()
-                            {
-                                self.maybe_cold_open_on_start(&first);
-                                return Task::batch([
-                                    self.start_playing_track(first),
-                                    self.ensure_pinned_and_hero_artwork(),
-                                    self.queue_visible_queue_artwork_fetches(),
-                                ]);
+                            if self.pending_mix_autoplay {
+                                if let Some(first) = self
+                                    .pick_initial_playable_track()
+                                    .filter(|t| !self.queue.is_blocked(t))
+                                {
+                                    self.pending_mix_autoplay = false;
+                                    self.maybe_cold_open_on_start(&first);
+                                    return Task::batch([
+                                        self.start_playing_track(first),
+                                        self.ensure_pinned_and_hero_artwork(),
+                                        self.queue_visible_queue_artwork_fetches(),
+                                    ]);
+                                }
+                                if self.pending_mix_playlists.is_empty() {
+                                    self.pending_mix_autoplay = false;
+                                }
                             }
                         } else {
                             self.persist_queue();
@@ -2090,11 +2184,16 @@ impl App {
                             self.persist_queue();
                             let play_task = self
                                 .pick_initial_playable_track()
+                                .filter(|t| !self.queue.is_blocked(t))
                                 .map(|t| {
                                     self.maybe_cold_open_on_start(&t);
                                     self.start_playing_track(t)
                                 })
-                                .unwrap_or_else(Task::none);
+                                .unwrap_or_else(|| {
+                                    self.status_line =
+                                        format!("No playable tracks in '{title}'");
+                                    Task::none()
+                                });
                             return Task::batch([
                                 play_task,
                                 self.ensure_pinned_and_hero_artwork(),
@@ -2110,6 +2209,30 @@ impl App {
                     self.queue_visible_queue_artwork_fetches(),
                 ])
             }
+            Message::PlaylistLoadFailed { playlist_id, error } => {
+                self.loading = false;
+                self.script_loading_playlists.remove(&playlist_id);
+                let was_mix_playlist = self
+                    .pending_mix_playlists
+                    .iter()
+                    .any(|(id, _)| *id == playlist_id);
+                self.pending_mix_playlists
+                    .retain(|(id, _)| *id != playlist_id);
+                if was_mix_playlist && self.pending_mix_playlists.is_empty() {
+                    self.pending_mix_autoplay = false;
+                }
+                let safe_error = crate::diagnostics::redact_secrets(&error);
+                crate::diagnostics::error(
+                    "api",
+                    format!("playlist load failed (id={playlist_id}): {safe_error}"),
+                );
+                self.status_line = format!("Playlist load error: {safe_error}");
+                self.show_toast(format!(
+                    "Playlist load failed: {}",
+                    truncate_chars(&safe_error, 40)
+                ));
+                Task::none()
+            }
             Message::PlayPlaylistById(pid, force_shuffle) => {
                 self.context_menu = None;
                 if let Some(pl) = self.loaded_playlists.get(&pid) {
@@ -2124,7 +2247,7 @@ impl App {
                         self.queue.set_shuffle_enabled(true);
                     }
                     self.queue
-                        .replace_source(SourceId::Playlist(pid), title, tracks, None);
+                        .replace_source(SourceId::Playlist(pid), title.clone(), tracks, None);
                     if self.settings.true_dj_enabled {
                         let _ = self
                             .queue
@@ -2133,8 +2256,13 @@ impl App {
                     self.persist_queue();
                     let play_task = self
                         .pick_initial_playable_track()
+                        .filter(|t| !self.queue.is_blocked(t))
                         .map(|t| self.start_playing_track(t))
-                        .unwrap_or_else(Task::none);
+                        .unwrap_or_else(|| {
+                            self.status_line = format!("No playable tracks in '{title}'");
+                            self.show_toast("No playable tracks");
+                            Task::none()
+                        });
                     return Task::batch([play_task, self.queue_visible_queue_artwork_fetches()]);
                 }
                 let secret = self
@@ -2157,11 +2285,15 @@ impl App {
                             playlist,
                             action: PlaylistLoadAction::Play { force_shuffle },
                         },
-                        Err(err) => Message::ApiError(err),
+                        Err(err) => Message::PlaylistLoadFailed {
+                            playlist_id: pid,
+                            error: err,
+                        },
                     },
                 )
             }
             Message::OpenContextMenu(target) => {
+                self.cancel_queue_drag();
                 self.error_popover_open = false;
                 self.context_menu = Some(ContextMenuState {
                     target,
@@ -2416,6 +2548,16 @@ impl App {
                     self.status_line = "Nothing to play in this view".to_string();
                     return Task::none();
                 }
+                if let Some(id) = start_id
+                    && tracks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .is_some_and(|t| self.queue.is_blocked(t))
+                {
+                    self.status_line = "Track is blocked".to_string();
+                    self.show_toast("Track is blocked");
+                    return Task::none();
+                }
                 self.consecutive_playback_errors = 0;
                 if force_shuffle {
                     self.queue.set_shuffle_enabled(true);
@@ -2438,11 +2580,14 @@ impl App {
                     self.pick_initial_playable_track()
                 } else {
                     self.queue.current_track().cloned()
-                };
+                }
+                .filter(|t| !self.queue.is_blocked(t));
                 if let Some(track) = start_track {
                     self.maybe_cold_open_on_start(&track);
                     return self.start_playing_track(track);
                 }
+                self.status_line = "No playable tracks in this view".to_string();
+                self.show_toast("No playable tracks");
                 Task::none()
             }
             Message::MergeActiveSource => {
@@ -2481,6 +2626,11 @@ impl App {
             }
             Message::PlayNextTrack(track) => {
                 self.context_menu = None;
+                if self.queue.is_blocked(&track) {
+                    self.status_line = "Track is blocked".to_string();
+                    self.show_toast("Track is blocked");
+                    return Task::none();
+                }
                 let title = track.title.clone();
                 if self.queue.play_next(track) {
                     self.invalidate_standby();
@@ -2492,6 +2642,8 @@ impl App {
                         self.queue_visible_queue_artwork_fetches(),
                     ]);
                 }
+                self.status_line = "Track is blocked".to_string();
+                self.show_toast("Track is blocked");
                 Task::none()
             }
             Message::TogglePlayPause => {
@@ -2553,11 +2705,15 @@ impl App {
                         let dur_secs = track.duration as f64 / 1000.0;
                         let near_end =
                             dur_secs > 0.0 && self.active_position_secs() >= dur_secs - 0.3;
-                        if tel.load_seq == 0
-                            || engine.active_decoder_eof()
-                            || engine.active_decoder_failed().is_some()
-                            || near_end
-                        {
+                        if should_restart_on_play(
+                            tel.load_seq,
+                            self.engine_loaded_track_id,
+                            track.id,
+                            engine.active_decoder_eof(),
+                            tel.active_deck_drained,
+                            engine.active_decoder_failed().is_some(),
+                            near_end,
+                        ) {
                             self.consecutive_playback_errors = 0;
                             return self.start_playing_track(track);
                         }
@@ -2585,9 +2741,13 @@ impl App {
                 self.cancel_dj_voice_overlay();
                 self.consecutive_playback_errors = 0;
                 let drm_policy = self.effective_shuffle_drm_policy();
+                let prev_round = self.queue.round();
                 let Some(next) = self.queue.advance_next(drm_policy).cloned() else {
                     return Task::none();
                 };
+                if self.queue.round() != prev_round {
+                    self.cancel_queue_drag();
+                }
                 self.persist_queue();
                 if self.settings.true_dj_enabled && self.settings.dj_voice_enabled {
                     let now = Instant::now();
@@ -2788,9 +2948,19 @@ impl App {
                             al_stats.as_ref(),
                         ) {
                             Ok(()) => {
+                                self.engine_loaded_track_id = Some(track.id);
                                 self.pending_load_baseline = Some(load_baseline);
                                 self.active_load_started_at = Some(Instant::now());
                                 self.active_fallback_streams = iter.collect();
+                                let pause_after_load = self.pending_reload_seek_secs.is_some_and(
+                                    |(reload_gen, _, should_play)| {
+                                        reload_gen == self.playback_generation && !should_play
+                                    },
+                                );
+                                if pause_after_load {
+                                    let _ = engine.pause();
+                                    self.expected_playing = false;
+                                }
                                 crate::diagnostics::record_breadcrumb(format!(
                                     "native playback started (track_id={})",
                                     track.id
@@ -2857,7 +3027,11 @@ impl App {
                 }
                 let dur_secs = track.duration as f64 / 1000.0;
                 if dur_secs > 0.0
-                    && dur_secs <= native_preload_window_secs(self.settings.crossfade_duration_secs)
+                    && dur_secs
+                        <= native_preload_window_secs(
+                            self.settings.crossfade_duration_secs,
+                            self.settings.playback_speed,
+                        )
                 {
                     return self.maybe_preload_standby();
                 }
@@ -2910,6 +3084,7 @@ impl App {
                     }
                     let auto_advance = self.settings.drm_policy == DrmPolicy::SkipInShuffle;
                     self.current_track = None;
+                    self.fullscreen_now_playing = false;
                     return self.handle_track_playback_failure(
                         track.clone(),
                         PlaybackNotice::DrmProtected(track),
@@ -2970,41 +3145,48 @@ impl App {
                 Task::none()
             }
             Message::LyricsLoaded { track_id, result } => {
-                if self.lyrics_track_id == Some(track_id)
-                    && self.current_track.as_ref().is_some_and(|t| t.id == track_id)
-                {
+                if self.lyrics_track_id == Some(track_id) {
                     self.lyrics_loading = false;
-                    self.lyrics_last_active_idx = None;
-                    match result {
-                        Ok(data) => {
-                            self.lyrics_data = Some(data);
-                            self.lyrics_error = None;
+                    if self.current_track.as_ref().is_some_and(|t| t.id == track_id) {
+                        self.lyrics_last_active_idx = None;
+                        match result {
+                            Ok(data) => {
+                                self.lyrics_data = Some(data);
+                                self.lyrics_error = None;
+                            }
+                            Err(err) => {
+                                self.lyrics_data = None;
+                                self.lyrics_error = Some(err);
+                            }
                         }
-                        Err(err) => {
-                            self.lyrics_data = None;
-                            self.lyrics_error = Some(err);
-                        }
+                        return self.tick_lyrics_autoscroll();
                     }
-                    return self.tick_lyrics_autoscroll();
+                    self.lyrics_track_id = None;
+                    self.lyrics_data = None;
+                    self.lyrics_error = None;
+                    self.lyrics_last_active_idx = None;
+                }
+                Task::none()
+            }
+            Message::LyricsScrolled { fullscreen, y } => {
+                let last_auto = if fullscreen {
+                    self.lyrics_last_auto_scroll_fs
+                } else {
+                    self.lyrics_last_auto_scroll_panel
+                };
+                let is_auto = last_auto.is_some_and(|(auto_y, at)| {
+                    at.elapsed() <= Duration::from_millis(350) && (y - auto_y).abs() <= 2.5
+                });
+                if !is_auto {
+                    self.lyrics_manual_scroll_until = Some(Instant::now() + Duration::from_secs(4));
                 }
                 Task::none()
             }
             Message::RetryLyricsFetch => {
-                self.lyrics_track_id = None;
-                self.lyrics_data = None;
-                self.lyrics_error = None;
-                self.lyrics_loading = false;
-                self.lyrics_last_active_idx = None;
-                self.ensure_lyrics_for_current_track()
+                self.reset_lyrics_state();
+                self.ensure_lyrics_for_current_track_inner(true)
             }
-            Message::SeekToSeconds(secs) => {
-                let dur_secs = self.active_duration_secs();
-                if dur_secs > 0.0 {
-                    let frac = (secs / dur_secs).clamp(0.0, 1.0) as f32;
-                    return self.update(Message::SeekFraction(frac));
-                }
-                Task::none()
-            }
+            Message::SeekToSeconds(secs) => self.seek_to_seconds(secs),
             Message::PlaybackSpeedChanged(speed) => {
                 let clean = speed.clamp(0.5, 1.75);
                 self.settings.playback_speed = clean;
@@ -3072,9 +3254,14 @@ impl App {
             }
             Message::QueueDragStart(idx) => {
                 self.context_menu = None;
+                let Some(track_id) = self.queue.track_at(idx).map(|t| t.id) else {
+                    self.cancel_queue_drag();
+                    return Task::none();
+                };
                 QUEUE_DRAG_ACTIVE.store(true, Ordering::Relaxed);
                 self.queue_drag_from = Some(idx);
                 self.queue_drag_over = Some(idx);
+                self.queue_drag_track_id = Some(track_id);
                 Task::none()
             }
             Message::QueueDragHover(idx) => {
@@ -3087,20 +3274,12 @@ impl App {
                 QUEUE_DRAG_ACTIVE.store(false, Ordering::Relaxed);
                 let from = self.queue_drag_from.take();
                 let to = self.queue_drag_over.take();
-                if let (Some(f), Some(t)) = (from, to)
+                let drag_track_id = self.queue_drag_track_id.take();
+                if let (Some(f), Some(t), Some(expected_id)) = (from, to, drag_track_id)
                     && f != t
+                    && self.queue.track_at(f).map(|tr| tr.id) == Some(expected_id)
                 {
-                    let min_movable = self
-                        .queue
-                        .current_index()
-                        .map(|ci| {
-                            if self.queue_search.trim().is_empty() && self.current_track.is_some() {
-                                ci + 1
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
+                    let min_movable = self.queue_min_movable();
                     let max_idx = self.queue.len().saturating_sub(1);
                     let clamped_to = t.clamp(min_movable, max_idx);
                     if f >= min_movable && f != clamped_to && self.queue.move_slot(f, clamped_to) {
@@ -3114,8 +3293,13 @@ impl App {
                 }
                 Task::none()
             }
+            Message::CancelQueueDrag => {
+                self.cancel_queue_drag();
+                Task::none()
+            }
             Message::BlockTrack(track) => {
                 self.context_menu = None;
+                self.cancel_queue_drag();
                 if track.id == 0 {
                     return Task::none();
                 }
@@ -3158,6 +3342,7 @@ impl App {
                 artist_name,
             } => {
                 self.context_menu = None;
+                self.cancel_queue_drag();
                 if artist_id == 0 {
                     return Task::none();
                 }
@@ -3271,34 +3456,75 @@ impl App {
                 if name.is_empty() || sources.is_empty() {
                     return Task::none();
                 }
-                let saved_res = if let Some(storage) = &self.storage
-                    && let Ok(st) = storage.lock()
-                    && let Ok(saved) = st.db.save_mix(&name, &sources, now_unix())
-                {
-                    let mixes = st.db.load_saved_mixes().unwrap_or_default();
-                    Some((mixes, saved.name))
+                if let Some(storage) = &self.storage {
+                    let save_out = match storage.lock() {
+                        Ok(st) => st
+                            .db
+                            .save_mix(&name, &sources, now_unix())
+                            .map(|saved| {
+                                let mixes = st.db.load_saved_mixes().unwrap_or_default();
+                                (mixes, saved.name)
+                            })
+                            .map_err(|e| e.to_string()),
+                        Err(_) => Err("storage lock poisoned".to_string()),
+                    };
+                    match save_out {
+                        Ok((mixes, saved_name)) => {
+                            self.saved_mixes = mixes;
+                            self.mix_save_row_open = false;
+                            self.mix_save_name.clear();
+                            let t = self.tr();
+                            self.show_toast(format!("{}: {}", t.mix_saved_toast, saved_name));
+                        }
+                        Err(err) => {
+                            let safe = crate::diagnostics::redact_secrets(&err);
+                            crate::diagnostics::error("storage", format!("save_mix failed: {safe}"));
+                            self.status_line = format!("Failed to save mix: {safe}");
+                            self.show_toast(format!(
+                                "Failed to save mix: {}",
+                                truncate_chars(&safe, 40)
+                            ));
+                        }
+                    }
                 } else {
-                    None
-                };
-                if let Some((mixes, saved_name)) = saved_res {
-                    self.saved_mixes = mixes;
+                    let next_id = self
+                        .saved_mixes
+                        .iter()
+                        .map(|m| m.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    self.saved_mixes
+                        .retain(|m| !m.name.eq_ignore_ascii_case(&name));
+                    self.saved_mixes.insert(
+                        0,
+                        SavedMix {
+                            id: next_id,
+                            name: name.clone(),
+                            sources,
+                            created_at: now_unix(),
+                        },
+                    );
                     self.mix_save_row_open = false;
                     self.mix_save_name.clear();
                     let t = self.tr();
-                    self.show_toast(format!("{}: {}", t.mix_saved_toast, saved_name));
+                    self.show_toast(format!("{}: {}", t.mix_saved_toast, name));
                 }
                 Task::none()
             }
             Message::LoadSavedMix(mix_id) => {
                 self.context_menu = None;
+                self.cancel_queue_drag();
                 let Some(mix) = self.saved_mixes.iter().find(|m| m.id == mix_id).cloned() else {
                     return Task::none();
                 };
                 self.cancel_dj_voice_overlay();
+                self.invalidate_standby();
                 self.consecutive_playback_errors = 0;
                 self.queue.clear();
                 self.queue.set_shuffle_enabled(true);
                 self.pending_mix_playlists.clear();
+                self.pending_mix_autoplay = false;
                 let mut tasks = Vec::new();
                 for src in &mix.sources {
                     match src.kind {
@@ -3345,12 +3571,15 @@ impl App {
                                                 .await
                                                 .map_err(|e| e.to_string())
                                         },
-                                        |res| match res {
+                                        move |res| match res {
                                             Ok(playlist) => Message::PlaylistLoaded {
                                                 playlist,
                                                 action: PlaylistLoadAction::Merge,
                                             },
-                                            Err(err) => Message::ApiError(err),
+                                            Err(err) => Message::PlaylistLoadFailed {
+                                                playlist_id: pid,
+                                                error: err,
+                                            },
                                         },
                                     ));
                                 }
@@ -3366,9 +3595,47 @@ impl App {
                 }
                 self.persist_queue();
                 self.show_toast(format!("Loaded mix: {}", mix.name));
-                if let Some(first) = self.pick_initial_playable_track() {
+                if let Some(first) = self
+                    .pick_initial_playable_track()
+                    .filter(|t| !self.queue.is_blocked(t))
+                {
+                    self.pending_mix_autoplay = false;
                     self.maybe_cold_open_on_start(&first);
                     tasks.push(self.start_playing_track(first));
+                } else {
+                    if self.queue.is_empty() {
+                        self.emit_track_ended_if_needed(false, true);
+                        self.expected_playing = false;
+                        self.playback_generation = self.alloc_generation();
+                        self.active_stream_loading_gen = None;
+                        self.pending_load_baseline = None;
+                        self.active_load_started_at = None;
+                        self.active_fallback_streams.clear();
+                        self.pending_reload_seek_secs = None;
+                        self.engine_loaded_track_id = None;
+                        self.clear_swap_baselines();
+                        if let Some(engine) = &self.engine {
+                            let _ = engine.pause();
+                        }
+                        if self.active_backend == ActiveBackend::DrmWebView
+                            || self.drm_fade_out_deadline.is_some()
+                        {
+                            self.stop_drm_deck_per_policy();
+                        }
+                        self.active_backend = ActiveBackend::Native;
+                        self.current_track = None;
+                        self.current_waveform = default_waveform();
+                        self.fullscreen_now_playing = false;
+                        self.reset_lyrics_state();
+                        self.playback_notice = None;
+                        self.track_listen_accum_secs = 0.0;
+                        self.track_listen_last_sample = None;
+                        self.refresh_companion_artwork_from_disk();
+                        self.dock_anim.set_target(0.0);
+                        self.push_platform_now_playing(true);
+                    }
+                    self.pending_mix_autoplay =
+                        self.queue.is_empty() && !self.pending_mix_playlists.is_empty();
                 }
                 tasks.push(self.queue_visible_queue_artwork_fetches());
                 Task::batch(tasks)
@@ -3963,6 +4230,9 @@ impl App {
                                 .optimize_upcoming_for_dj(self.settings.dj_archetype);
                         }
                         if diff.added > 0 || diff.removed > 0 || diff.updated > 0 {
+                            if diff.added > 0 || diff.removed > 0 {
+                                self.cancel_queue_drag();
+                            }
                             self.invalidate_standby();
                             self.persist_queue();
                         }
@@ -3997,12 +4267,21 @@ impl App {
                     if play_next {
                         return self.update(Message::PlayNextTrack(track));
                     }
+                    if self.queue.is_blocked(&track) {
+                        self.status_line = "Track is blocked".to_string();
+                        self.show_toast("Track is blocked");
+                        return Task::none();
+                    }
                     self.cancel_dj_voice_overlay();
                     self.consecutive_playback_errors = 0;
                     if self.current_track.as_ref().is_some_and(|t| t.id == track.id) {
                         return self.start_playing_track(track);
                     }
-                    let next = self.queue.play_now(track.clone()).cloned().unwrap_or(track);
+                    let Some(next) = self.queue.play_now(track).cloned() else {
+                        self.status_line = "Track is blocked".to_string();
+                        self.show_toast("Track is blocked");
+                        return Task::none();
+                    };
                     self.persist_queue();
                     return self.start_playing_track(next);
                 }
@@ -4029,12 +4308,21 @@ impl App {
                 if play_next {
                     self.update(Message::PlayNextTrack(track))
                 } else {
+                    if self.queue.is_blocked(&track) {
+                        self.status_line = "Track is blocked".to_string();
+                        self.show_toast("Track is blocked");
+                        return Task::none();
+                    }
                     self.cancel_dj_voice_overlay();
                     self.consecutive_playback_errors = 0;
                     if self.current_track.as_ref().is_some_and(|t| t.id == track.id) {
                         return self.start_playing_track(track);
                     }
-                    let next = self.queue.play_now(track.clone()).cloned().unwrap_or(track);
+                    let Some(next) = self.queue.play_now(track).cloned() else {
+                        self.status_line = "Track is blocked".to_string();
+                        self.show_toast("Track is blocked");
+                        return Task::none();
+                    };
                     self.persist_queue();
                     self.start_playing_track(next)
                 }
@@ -4053,15 +4341,21 @@ impl App {
             }
             Message::ToggleQueuePanel => {
                 self.context_menu = None;
+                self.cancel_queue_drag();
                 self.show_queue = !self.show_queue;
                 self.right_panel_anim
                     .set_target(if self.show_queue { 1.0 } else { 0.0 });
                 if self.settings.scripts_enabled || self.companion_server.is_some() {
                     self.push_script_state_and_event(None);
                 }
-                self.queue_visible_queue_artwork_fetches()
+                let art_task = self.queue_visible_queue_artwork_fetches();
+                if self.show_queue && self.queue_tab == QueueTab::Lyrics {
+                    return Task::batch([art_task, self.ensure_lyrics_for_current_track()]);
+                }
+                art_task
             }
             Message::SetQueueTab(tab) => {
+                self.cancel_queue_drag();
                 self.queue_tab = tab;
                 self.queue_scroll_y = 0.0;
                 self.lyrics_last_active_idx = None;
@@ -4085,6 +4379,7 @@ impl App {
                 ])
             }
             Message::ReshuffleQueue => {
+                self.cancel_queue_drag();
                 self.queue.reshuffle();
                 self.invalidate_standby();
                 self.status_line = format!("Queue reshuffled (Round #{})", self.queue.round());
@@ -4101,6 +4396,7 @@ impl App {
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::RemoveMergedSource(src) => {
+                self.cancel_queue_drag();
                 let removed = self.queue.remove_source(&src);
                 self.status_line = format!("Removed source (-{removed} tracks)");
                 self.invalidate_standby();
@@ -4112,6 +4408,11 @@ impl App {
             }
             Message::PlayHistoryTrack(track) => {
                 self.context_menu = None;
+                if self.queue.is_blocked(&track) {
+                    self.status_line = "Track is blocked".to_string();
+                    self.show_toast("Track is blocked");
+                    return Task::none();
+                }
                 self.cancel_dj_voice_overlay();
                 self.consecutive_playback_errors = 0;
                 if self.current_track.as_ref().is_some_and(|t| t.id == track.id) {
@@ -4120,7 +4421,11 @@ impl App {
                         self.queue_visible_queue_artwork_fetches(),
                     ]);
                 }
-                let next = self.queue.play_now(track.clone()).cloned().unwrap_or(track);
+                let Some(next) = self.queue.play_now(track).cloned() else {
+                    self.status_line = "Track is blocked".to_string();
+                    self.show_toast("Track is blocked");
+                    return Task::none();
+                };
                 self.persist_queue();
                 Task::batch([
                     self.start_playing_track(next),
@@ -4141,6 +4446,7 @@ impl App {
             }
             Message::RemoveQueueItem(idx) => {
                 self.context_menu = None;
+                self.cancel_queue_drag();
                 self.queue.remove_at(idx);
                 self.invalidate_standby();
                 self.show_toast("Removed from queue");
@@ -4165,6 +4471,7 @@ impl App {
             Message::SelectTheme(mode) => {
                 self.settings.theme = mode;
                 theme::set_palette_override(None);
+                self.script_palette_owner = None;
                 self.show_toast(format!("{}: {}", self.tr().lbl_theme, mode.display_name()));
                 self.persist_settings();
                 if self.settings.scripts_enabled || self.companion_server.is_some() {
@@ -4257,7 +4564,7 @@ impl App {
                     self.persist_settings();
                     if was_drm_active {
                         let policy = self.effective_shuffle_drm_policy();
-                        if let Some(next) = self.queue.advance_next(policy).cloned() {
+                        if let Some(next) = self.advance_queue_next(policy) {
                             self.persist_queue();
                             return self.start_playing_track(next);
                         }
@@ -4266,6 +4573,7 @@ impl App {
                             let _ = engine.pause();
                         }
                         self.current_track = None;
+                        self.fullscreen_now_playing = false;
                         self.status_line = "DRM WebView playback disabled".to_string();
                         self.push_platform_now_playing(true);
                     }
@@ -4320,6 +4628,8 @@ impl App {
                             );
                             self.last_logged_stream_errors = 0;
                             self.last_logged_underruns = 0;
+                            self.last_audio_sample_rate = Some(engine.sample_rate());
+                            self.engine_loaded_track_id = None;
                             self.status_line = format!("Audio output: {dev_name}");
                             self.engine = Some(engine);
                             if let Some(track) = self.current_track.clone() {
@@ -4378,6 +4688,13 @@ impl App {
                 }
             }
             Message::ClearQueueSearchOrNotice => {
+                if QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
+                    || self.queue_drag_from.is_some()
+                    || self.queue_drag_track_id.is_some()
+                {
+                    self.cancel_queue_drag();
+                    return Task::none();
+                }
                 if self.context_menu.take().is_some() {
                     return Task::none();
                 }
@@ -4712,8 +5029,10 @@ impl App {
                 self.script_manager
                     .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
                 if !self.settings.scripts_enabled {
-                    theme::set_palette_override(None);
-                    self.script_status_badge = None;
+                    if self.script_palette_owner.as_deref() != Some("companion-api") {
+                        theme::set_palette_override(None);
+                        self.script_palette_owner = None;
+                    }
                     self.pending_script_cmds.clear();
                 } else {
                     self.push_script_state_and_event(None);
@@ -5178,6 +5497,7 @@ impl App {
         self.script_manager.shutdown();
         self.pending_script_cmds.clear();
         theme::set_palette_override(None);
+        self.script_palette_owner = None;
         self.dj_voice_client.shutdown();
         self.drm_deck.shutdown();
         self.engine = None;
@@ -5259,12 +5579,20 @@ impl App {
         self.loaded_playlists.clear();
         self.loaded_playlist_order.clear();
         self.script_loading_playlists.clear();
+        self.pending_mix_playlists.clear();
+        self.pending_mix_autoplay = false;
+        self.cancel_queue_drag();
         self.search_results.clear();
         self.resolved_tracks.clear();
         self.resolved_url = None;
         self.queue = TrueShuffleQueue::new(self.queue.shuffle_enabled());
+        self.apply_blocklist_to_queue();
         self.current_track = None;
         self.current_waveform = default_waveform();
+        self.fullscreen_now_playing = false;
+        self.reset_lyrics_state();
+        self.engine_loaded_track_id = None;
+        self.pending_reload_seek_secs = None;
         self.track_listen_accum_secs = 0.0;
         self.track_listen_last_sample = None;
         self.refresh_companion_artwork_from_disk();
@@ -5623,6 +5951,7 @@ impl App {
             self.queue.current_index(),
             cur_queue_len.min(MAX_SCRIPT_SNAPSHOT_QUEUE),
         );
+        let cur_queue_rev = self.queue.revision();
         let cur_eq = compute_script_eq_info(&self.settings);
         let cur_crossfade = compute_script_crossfade_info(
             &self.settings,
@@ -5653,11 +5982,8 @@ impl App {
                 muted: cur_muted,
             });
         }
-        if cur_queue_len != self.last_script_queue_len
-            || cur_queue_index != self.last_script_queue_index
-        {
-            self.last_script_queue_len = cur_queue_len;
-            self.last_script_queue_index = cur_queue_index;
+        if cur_queue_rev != self.last_script_queue_rev {
+            self.last_script_queue_rev = cur_queue_rev;
             events.push(ScriptEvent::QueueChanged {
                 len: cur_queue_len,
                 current_index: cur_queue_index,
@@ -6239,6 +6565,11 @@ impl App {
             crate::diagnostics::info("scripts", format!("companion API server stopped ({addr})"));
         }
         while self.companion_cmd_rx.try_recv().is_ok() {}
+        self.script_status_badge = None;
+        if self.script_palette_owner.as_deref() == Some("companion-api") {
+            theme::set_palette_override(None);
+            self.script_palette_owner = None;
+        }
     }
 
     fn execute_script_command(&mut self, source: &str, cmd: ScriptCommand) -> Task<Message> {
@@ -6264,14 +6595,7 @@ impl App {
                 if !position_secs.is_finite() {
                     return Task::none();
                 }
-                let dur = self.active_duration_secs();
-                if dur > 0.0 {
-                    self.update(Message::SeekFraction(
-                        (position_secs / dur).clamp(0.0, 1.0) as f32,
-                    ))
-                } else {
-                    Task::none()
-                }
+                self.seek_to_seconds(position_secs)
             }
             ScriptCommand::SetVolume { volume } => {
                 if !volume.is_finite() {
@@ -6318,7 +6642,43 @@ impl App {
                 crate::diagnostics::record_breadcrumb(format!(
                     "[{source}] play_playlist id={playlist_id} shuffle={shuffle}"
                 ));
-                self.update(Message::PlayPlaylistById(playlist_id, shuffle))
+                if self.loaded_playlists.contains_key(&playlist_id) {
+                    return self.update(Message::PlayPlaylistById(playlist_id, shuffle));
+                }
+                if self.script_loading_playlists.len() >= MAX_SCRIPT_LOADING_PLAYLISTS
+                    || !self.script_loading_playlists.insert(playlist_id)
+                {
+                    return Task::none();
+                }
+                let secret = self
+                    .playlists
+                    .iter()
+                    .find(|p| p.id == playlist_id)
+                    .and_then(|p| p.secret_token.clone());
+                self.loading = true;
+                Task::perform(
+                    async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .fetch_playlist_full(playlist_id, secret.as_deref())
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| match res {
+                        Ok(playlist) => Message::PlaylistLoaded {
+                            playlist,
+                            action: PlaylistLoadAction::Play {
+                                force_shuffle: shuffle,
+                            },
+                        },
+                        Err(err) => Message::PlaylistLoadFailed {
+                            playlist_id,
+                            error: err,
+                        },
+                    },
+                )
             }
             ScriptCommand::PlayLikes { shuffle } => {
                 if self.likes.is_empty() {
@@ -6384,6 +6744,18 @@ impl App {
                     return Task::none();
                 }
                 crate::diagnostics::record_breadcrumb(format!("[{source}] search_and_play"));
+                let blocked_tracks: HashSet<u64> = self
+                    .blocklist
+                    .iter()
+                    .filter(|e| e.kind == BlocklistKind::Track)
+                    .map(|e| e.target_id)
+                    .collect();
+                let blocked_artists: HashSet<u64> = self
+                    .blocklist
+                    .iter()
+                    .filter(|e| e.kind == BlocklistKind::Artist)
+                    .map(|e| e.target_id)
+                    .collect();
                 Task::perform(
                     async move {
                         let _permit = script_net_semaphore().acquire_owned().await.ok();
@@ -6393,7 +6765,13 @@ impl App {
                             .search_tracks(&q, 25)
                             .await
                             .map_err(|e| e.to_string())?;
-                        Ok(page.items.into_iter().next())
+                        Ok(page.items.into_iter().find(|t| {
+                            !blocked_tracks.contains(&t.id)
+                                && !t
+                                    .user
+                                    .as_ref()
+                                    .is_some_and(|u| u.id > 0 && blocked_artists.contains(&u.id))
+                        }))
                     },
                     Message::ScriptPlayTrackResult,
                 )
@@ -6465,7 +6843,40 @@ impl App {
                 crate::diagnostics::record_breadcrumb(format!(
                     "[{source}] queue_merge_playlist id={playlist_id}"
                 ));
-                self.update(Message::MergePlaylistPressed(playlist_id))
+                if self.loaded_playlists.contains_key(&playlist_id) {
+                    return self.update(Message::MergePlaylistPressed(playlist_id));
+                }
+                if self.script_loading_playlists.len() >= MAX_SCRIPT_LOADING_PLAYLISTS
+                    || !self.script_loading_playlists.insert(playlist_id)
+                {
+                    return Task::none();
+                }
+                let secret = self
+                    .playlists
+                    .iter()
+                    .find(|p| p.id == playlist_id)
+                    .and_then(|p| p.secret_token.clone());
+                Task::perform(
+                    async move {
+                        let _permit = script_net_semaphore().acquire_owned().await.ok();
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .fetch_playlist_full(playlist_id, secret.as_deref())
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| match res {
+                        Ok(playlist) => Message::PlaylistLoaded {
+                            playlist,
+                            action: PlaylistLoadAction::Merge,
+                        },
+                        Err(err) => Message::PlaylistLoadFailed {
+                            playlist_id,
+                            error: err,
+                        },
+                    },
+                )
             }
             ScriptCommand::QueueJumpTo { index } => {
                 if index >= self.queue.order().len() {
@@ -6647,7 +7058,9 @@ impl App {
                     if let Some(id) = track_id {
                         self.find_known_track(id)
                     } else {
-                        self.queue.current_track().cloned()
+                        self.current_track
+                            .clone()
+                            .or_else(|| self.queue.current_track().cloned())
                     }
                 } else {
                     None
@@ -7061,8 +7474,10 @@ impl App {
                 };
                 if ov != theme::PaletteOverride::default() {
                     theme::set_palette_override(Some(ov));
+                    self.script_palette_owner = Some(source.to_string());
                 } else if !had_non_empty {
                     theme::set_palette_override(None);
+                    self.script_palette_owner = None;
                 } else {
                     crate::diagnostics::warn(
                         "scripts",
@@ -7073,6 +7488,7 @@ impl App {
             }
             ScriptCommand::ResetPalette => {
                 theme::set_palette_override(None);
+                self.script_palette_owner = None;
                 Task::none()
             }
             ScriptCommand::ShowToast { message } => {
@@ -7083,9 +7499,13 @@ impl App {
                 Task::none()
             }
             ScriptCommand::SetStatusBadge { text } => {
-                self.script_status_badge = text
-                    .map(|t| clip_chars(t.trim(), 40))
-                    .filter(|t| !t.is_empty());
+                if source == "companion-api" {
+                    self.script_status_badge = text
+                        .map(|t| clip_chars(t.trim(), 40))
+                        .filter(|t| !t.is_empty());
+                } else {
+                    self.sync_script_ui_snapshot();
+                }
                 Task::none()
             }
             ScriptCommand::CopyToClipboard { text } => {
@@ -7434,7 +7854,7 @@ impl App {
                     return sync_task;
                 }
                 let policy = self.effective_shuffle_drm_policy();
-                if let Some(next) = self.queue.advance_next(policy).cloned() {
+                if let Some(next) = self.advance_queue_next(policy) {
                     self.persist_queue();
                     self.maybe_announce_natural_transition(&next);
                     if self.standby_track_id == Some(next.id)
@@ -7516,7 +7936,7 @@ impl App {
                 let out_gen = self.playback_generation;
                 let expected_id = self.standby_track_id;
                 self.crossfade_triggered_for_gen = Some(out_gen);
-                let Some(next) = self.queue.advance_next(policy).cloned() else {
+                let Some(next) = self.advance_queue_next(policy) else {
                     return sync_task;
                 };
                 self.emit_track_ended_if_needed(true, false);
@@ -7569,7 +7989,8 @@ impl App {
                 return Task::batch([sync_task, self.start_playing_track(next)]);
             }
 
-            let preload_window = native_preload_window_secs(self.settings.crossfade_duration_secs);
+            let preload_window =
+                native_preload_window_secs(self.settings.crossfade_duration_secs, 1.0);
             let needs_native_standby = peeked_next
                 .as_ref()
                 .is_some_and(|n| !is_drm_only_track(n) && self.standby_track_id != Some(n.id));
@@ -7601,6 +8022,35 @@ impl App {
         {
             self.pending_load_baseline = None;
             self.active_load_started_at = None;
+            if let Some((reload_gen, target_secs, should_play)) =
+                self.pending_reload_seek_secs.take()
+                && reload_gen == self.playback_generation
+                && let Some(engine) = &self.engine
+            {
+                if target_secs > 0.05 {
+                    match engine.try_seek(target_secs) {
+                        Ok(true) => {
+                            self.seek_base_secs = target_secs;
+                            self.engine_pos_at_seek = engine.telemetry().active_position_secs;
+                            self.last_persisted_secs = target_secs as u64;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            crate::diagnostics::warn(
+                                "audio",
+                                format!(
+                                    "hot-swap re-seek failed: {}",
+                                    crate::diagnostics::redact_secrets(&err.to_string())
+                                ),
+                            );
+                        }
+                    }
+                }
+                if !should_play {
+                    let _ = engine.pause();
+                    self.expected_playing = false;
+                }
+            }
         }
 
         if tel.stream_errors > self.last_logged_stream_errors {
@@ -7655,6 +8105,38 @@ impl App {
         let load_pending =
             is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline);
         let pos_secs = self.current_position_secs(tel.active_position_secs);
+        if tel.sample_rate > 0 {
+            if let Some(prev_rate) = self.last_audio_sample_rate
+                && prev_rate != tel.sample_rate
+            {
+                self.last_audio_sample_rate = Some(tel.sample_rate);
+                crate::diagnostics::warn(
+                    "audio",
+                    format!(
+                        "audio sample rate changed ({prev_rate}Hz -> {}Hz); invalidating standby and reloading active track",
+                        tel.sample_rate
+                    ),
+                );
+                self.invalidate_standby();
+                if self.active_backend == ActiveBackend::Native
+                    && !load_pending
+                    && let Some(track) = self.current_track.clone()
+                {
+                    let resume_pos = pos_secs.max(0.0);
+                    let was_playing = self.expected_playing;
+                    self.last_ended_playback_gen = Some(self.playback_generation);
+                    let reload_task = self.start_playing_track(track);
+                    self.pending_reload_seek_secs =
+                        Some((self.playback_generation, resume_pos, was_playing));
+                    if !was_playing {
+                        self.expected_playing = false;
+                    }
+                    return reload_task;
+                }
+            } else if self.last_audio_sample_rate.is_none() {
+                self.last_audio_sample_rate = Some(tel.sample_rate);
+            }
+        }
         self.push_platform_now_playing(false);
 
         if !load_pending && tel.playing {
@@ -7812,8 +8294,14 @@ impl App {
         } else {
             f64::MAX
         };
-        let decoder_eof_drained = !self.is_swap_in_flight()
-            && pos_secs >= 1.0
+        let speed = self.settings.playback_speed.clamp(0.5, 1.75) as f64;
+        let remaining_wall = if has_dur {
+            remaining / speed
+        } else {
+            f64::MAX
+        };
+        let decoder_eof_drained = !load_pending
+            && !self.is_swap_in_flight()
             && tel.active_deck_drained
             && self
                 .engine
@@ -7855,14 +8343,17 @@ impl App {
                     && self.drm_standby_track_id == Some(n.id)
                     && self.drm_deck.is_running()
             });
-        let preload_window = native_preload_window_secs(self.settings.crossfade_duration_secs);
+        let preload_window = native_preload_window_secs(
+            self.settings.crossfade_duration_secs,
+            self.settings.playback_speed,
+        );
 
         // JIT cue upcoming DRM track before crossfade starts (~0 ms overlap gap when transition fires!).
         if self.settings.drm_webview_playback_enabled
             && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
             && has_dur
             && remaining <= preload_window
-            && remaining > 1.0
+            && remaining_wall > 1.0
             && self.drm_fade_out_deadline.is_none()
             && let Some(next) = peeked_next.as_ref()
             && is_drm_only_track(next)
@@ -7897,25 +8388,28 @@ impl App {
             }
         }
 
-        let eff_xfade = compute_effective_crossfade_secs(
+        let eff_xfade = varispeed_crossfade_check(
             self.settings.crossfade_duration_secs,
             remaining,
             dur_secs,
+            self.settings.playback_speed,
         );
         if self.settings.crossfade_enabled
             && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
             && has_dur
-            && remaining <= self.settings.crossfade_duration_secs as f64
-            && remaining > 0.25
             && next_matches_standby
             && self.crossfade_triggered_for_gen != Some(self.playback_generation)
             && let Some(eff_dur) = eff_xfade
         {
             let expected_id = self.standby_track_id;
             self.crossfade_triggered_for_gen = Some(self.playback_generation);
+            let prev_round = self.queue.round();
             let Some(next) = self.queue.advance_next(policy).cloned() else {
                 return sync_task;
             };
+            if self.queue.round() != prev_round {
+                self.cancel_queue_drag();
+            }
             self.emit_track_ended_if_needed(true, false);
             self.persist_queue();
             self.maybe_announce_natural_transition(&next);
@@ -7943,8 +8437,6 @@ impl App {
         } else if self.settings.crossfade_enabled
             && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
             && has_dur
-            && remaining <= self.settings.crossfade_duration_secs as f64
-            && remaining > 0.25
             && next_is_cued_drm
             && self.crossfade_triggered_for_gen != Some(self.playback_generation)
             && let Some(eff_dur) = eff_xfade
@@ -7953,9 +8445,13 @@ impl App {
             let expected_id = self.drm_standby_track_id;
             let expected_cue_gen = self.drm_standby_gen;
             self.crossfade_triggered_for_gen = Some(self.playback_generation);
+            let prev_round = self.queue.round();
             let Some(next) = self.queue.advance_next(policy).cloned() else {
                 return sync_task;
             };
+            if self.queue.round() != prev_round {
+                self.cancel_queue_drag();
+            }
             self.emit_track_ended_if_needed(true, false);
             self.persist_queue();
             self.maybe_announce_natural_transition(&next);
@@ -7985,7 +8481,11 @@ impl App {
             return Task::batch([sync_task, self.start_playing_track(next)]);
         } else if should_trigger_native_eof(remaining, dur_secs, decoder_eof_drained) {
             self.emit_track_ended_if_needed(true, false);
+            let prev_round = self.queue.round();
             if let Some(next) = self.queue.advance_next(policy).cloned() {
+                if self.queue.round() != prev_round {
+                    self.cancel_queue_drag();
+                }
                 if !has_dur || remaining > 0.05 {
                     crate::diagnostics::record_breadcrumb(format!(
                         "eof-advance (track_id={})",
@@ -8166,7 +8666,7 @@ impl App {
         if !self.settings.drm_webview_playback_enabled
             && self.settings.drm_policy == DrmPolicy::SkipInShuffle
             && is_drm_only_track(&cur)
-            && let Some(next) = self.queue.advance_next(DrmPolicy::SkipInShuffle).cloned()
+            && let Some(next) = self.advance_queue_next(DrmPolicy::SkipInShuffle)
         {
             return Some(next);
         }
@@ -8198,7 +8698,7 @@ impl App {
             self.status_line = msg.clone();
             self.show_toast(msg);
             let policy = self.effective_shuffle_drm_policy();
-            if let Some(next) = self.queue.advance_next(policy).cloned()
+            if let Some(next) = self.advance_queue_next(policy)
                 && next.id != track.id
             {
                 self.persist_queue();
@@ -8282,6 +8782,8 @@ impl App {
         self.pending_load_baseline = None;
         self.active_load_started_at = None;
         self.active_fallback_streams.clear();
+        self.pending_reload_seek_secs = None;
+        self.engine_loaded_track_id = None;
         self.active_playback_progressed = false;
         self.crossfade_triggered_for_gen = None;
         self.clear_swap_baselines();
@@ -8340,7 +8842,9 @@ impl App {
         self.pin_current_track_artwork(track.effective_artwork_url());
         let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), false);
         let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), false);
-        Task::batch([wf_task, art_task, hero_task])
+        let q_art_task = self.queue_visible_queue_artwork_fetches();
+        let lyrics_task = self.ensure_lyrics_for_current_track();
+        Task::batch([wf_task, art_task, hero_task, q_art_task, lyrics_task])
     }
 
     fn start_drm_track(&mut self, track: Track) -> Task<Message> {
@@ -8375,6 +8879,8 @@ impl App {
         self.pending_load_baseline = None;
         self.active_load_started_at = None;
         self.active_fallback_streams.clear();
+        self.pending_reload_seek_secs = None;
+        self.engine_loaded_track_id = None;
         self.active_playback_progressed = false;
         self.crossfade_triggered_for_gen = None;
         self.clear_swap_baselines();
@@ -8459,6 +8965,7 @@ impl App {
             self.invalidate_standby();
             self.playback_generation = self.alloc_generation();
             self.current_track = None;
+            self.fullscreen_now_playing = false;
             self.track_listen_accum_secs = 0.0;
             self.track_listen_last_sample = None;
             self.refresh_companion_artwork_from_disk();
@@ -8487,6 +8994,7 @@ impl App {
         self.pending_load_baseline = None;
         self.active_load_started_at = Some(Instant::now());
         self.active_fallback_streams.clear();
+        self.pending_reload_seek_secs = None;
         self.active_playback_progressed = false;
         self.drm_load_started_at = None;
         self.drm_last_progress_pos = 0.0;
@@ -8554,6 +9062,8 @@ impl App {
         self.drm_cue_failed_for = None;
         self.expected_playing = true;
         self.crossfade_triggered_for_gen = None;
+        self.pending_reload_seek_secs = None;
+        self.engine_loaded_track_id = Some(track.id);
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = engine_pos;
         self.last_persisted_secs = 0;
@@ -8584,7 +9094,11 @@ impl App {
         let dur_secs = track.duration as f64 / 1000.0;
         let preload_task = if !self.is_swap_in_flight()
             && dur_secs > 0.0
-            && dur_secs <= native_preload_window_secs(self.settings.crossfade_duration_secs)
+            && dur_secs
+                <= native_preload_window_secs(
+                    self.settings.crossfade_duration_secs,
+                    self.settings.playback_speed,
+                )
         {
             self.maybe_preload_standby()
         } else {
@@ -8616,7 +9130,13 @@ impl App {
         }
         let dur_secs = self.active_duration_secs();
         let remaining = dur_secs - self.active_position_secs();
-        if dur_secs <= 0.0 || remaining > native_preload_window_secs(self.settings.crossfade_duration_secs) {
+        if dur_secs <= 0.0
+            || remaining
+                > native_preload_window_secs(
+                    self.settings.crossfade_duration_secs,
+                    self.settings.playback_speed,
+                )
+        {
             return Task::none();
         }
         let Some(next) = self
@@ -8793,9 +9313,105 @@ impl App {
             && self.current_track.is_some()
             && let Some(ci) = self.queue.current_index()
         {
-            return filtered.into_iter().filter(|&idx| idx > ci).collect();
+            return if self.queue.is_current_removed() {
+                filtered.into_iter().filter(|&idx| idx >= ci).collect()
+            } else {
+                filtered.into_iter().filter(|&idx| idx > ci).collect()
+            };
         }
         filtered
+    }
+
+    fn queue_min_movable(&self) -> usize {
+        self.queue
+            .current_index()
+            .map(|ci| {
+                if self.queue.is_current_removed() {
+                    ci
+                } else if self.current_track.is_some() {
+                    ci + 1
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    fn cancel_queue_drag(&mut self) {
+        QUEUE_DRAG_ACTIVE.store(false, Ordering::Relaxed);
+        self.queue_drag_from = None;
+        self.queue_drag_over = None;
+        self.queue_drag_track_id = None;
+    }
+
+    fn advance_queue_next(&mut self, policy: DrmPolicy) -> Option<Track> {
+        let prev_round = self.queue.round();
+        let next = self.queue.advance_next(policy).cloned();
+        if self.queue.round() != prev_round {
+            self.cancel_queue_drag();
+        }
+        next
+    }
+
+    fn seek_to_seconds(&mut self, target_secs: f64) -> Task<Message> {
+        if !target_secs.is_finite() || self.current_track.is_none() {
+            return Task::none();
+        }
+        let dur_secs = self.active_duration_secs();
+        let target = if dur_secs > 0.0 {
+            target_secs.clamp(0.0, dur_secs)
+        } else {
+            target_secs.max(0.0)
+        };
+        let frac = if dur_secs > 0.0 {
+            (target / dur_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if self.active_backend == ActiveBackend::DrmWebView {
+            self.drm_deck.seek(target);
+            self.drm_telemetry.position_secs = target;
+            self.drm_last_progress_pos = target;
+            self.drm_last_progress_at = Some(Instant::now());
+            if dur_secs > 0.0 {
+                self.playhead_anim.snap(frac);
+            }
+            self.push_platform_now_playing(true);
+            return Task::none();
+        }
+        if self.is_swap_in_flight()
+            || is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline)
+        {
+            return Task::none();
+        }
+        if let Some(engine) = &self.engine {
+            match engine.try_seek(target) {
+                Ok(true) => {
+                    self.seek_base_secs = target;
+                    self.engine_pos_at_seek = engine.telemetry().active_position_secs;
+                    self.last_persisted_secs = target as u64;
+                    if dur_secs > 0.0 {
+                        self.playhead_anim.snap(frac);
+                    }
+                    self.push_platform_now_playing(true);
+                }
+                Ok(false) => {
+                    crate::diagnostics::record_breadcrumb(
+                        "direct seek ignored: active decoder unavailable or at EOF",
+                    );
+                }
+                Err(err) => {
+                    crate::diagnostics::warn(
+                        "audio",
+                        format!(
+                            "direct seek failed: {}",
+                            crate::diagnostics::redact_secrets(&err.to_string())
+                        ),
+                    );
+                }
+            }
+        }
+        Task::none()
     }
 
     fn queue_visible_queue_artwork_fetches(&mut self) -> Task<Message> {
@@ -9012,8 +9628,10 @@ impl App {
 
     fn persist_settings(&self) {
         if let Some(storage) = &self.storage
-            && let Ok(st) = storage.lock()
+            && let Ok(mut st) = storage.lock()
         {
+            st.artwork
+                .set_max_bytes(self.settings.artwork_cache_max_mb.saturating_mul(1024 * 1024));
             let _ = st.db.save_settings(&self.settings, now_unix());
         }
     }
@@ -9816,6 +10434,18 @@ impl App {
 
     fn sync_script_ui_snapshot(&mut self) {
         self.script_ui = self.script_manager.ui_snapshot();
+        if let Some(owner) = self.script_palette_owner.as_deref()
+            && owner != "companion-api"
+            && (!self.settings.scripts_enabled
+                || !self
+                    .script_ui
+                    .scripts
+                    .iter()
+                    .any(|s| s.manifest.id == owner && s.running))
+        {
+            theme::set_palette_override(None);
+            self.script_palette_owner = None;
+        }
         self.last_logged_script_errors.retain(|id, _| {
             self.script_ui
                 .scripts
@@ -12422,9 +13052,15 @@ impl App {
         }
 
         if let Some(badge) = self
-            .script_status_badge
+            .script_ui
+            .status_badge
             .as_deref()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.script_status_badge
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
         {
             content = content.push(
                 container(
@@ -14530,15 +15166,7 @@ impl App {
                         OVERSCAN_ROWS,
                     );
                     let cur_idx = self.queue.current_index();
-                    let min_movable = cur_idx
-                        .map(|ci| {
-                            if self.queue_search.trim().is_empty() && self.current_track.is_some() {
-                                ci + 1
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
+                    let min_movable = self.queue_min_movable();
                     let mut col = column![Space::new().height(win.top_spacer)]
                         .spacing(0)
                         .padding(iced::Padding {
@@ -14552,7 +15180,7 @@ impl App {
                         let Some(track) = self.queue.track_at(q_idx) else {
                             continue;
                         };
-                        let is_current = cur_idx == Some(q_idx);
+                        let is_current = cur_idx == Some(q_idx) && !self.queue.is_current_removed();
                         let can_drag = q_idx >= min_movable;
                         let is_drop_target = self.queue_drag_from.is_some()
                             && self.queue_drag_over == Some(q_idx)
@@ -14976,13 +15604,91 @@ impl App {
         self.queue.set_blocklist(tracks, artists);
     }
 
+    fn reset_lyrics_state(&mut self) {
+        self.lyrics_track_id = None;
+        self.lyrics_loading = false;
+        self.lyrics_data = None;
+        self.lyrics_error = None;
+        self.lyrics_last_active_idx = None;
+        self.lyrics_manual_scroll_until = None;
+        self.lyrics_last_auto_scroll_panel = None;
+        self.lyrics_last_auto_scroll_fs = None;
+    }
+
     fn advance_after_block(&mut self) -> Task<Message> {
+        self.emit_track_ended_if_needed(false, true);
         let policy = self.effective_shuffle_drm_policy();
-        if let Some(next) = self.queue.advance_next(policy).cloned() {
-            return self.start_playing_track(next);
+        let was_playing = self.expected_playing;
+        if let Some(next) = self.advance_queue_next(policy) {
+            self.persist_queue();
+            if was_playing {
+                return self.start_playing_track(next);
+            }
+            self.cancel_dj_voice_overlay();
+            self.invalidate_standby();
+            self.playback_generation = self.alloc_generation();
+            self.active_stream_loading_gen = None;
+            self.pending_load_baseline = None;
+            self.active_load_started_at = None;
+            self.active_fallback_streams.clear();
+            self.pending_reload_seek_secs = None;
+            self.engine_loaded_track_id = None;
+            self.active_playback_progressed = false;
+            self.crossfade_triggered_for_gen = None;
+            self.clear_swap_baselines();
+            self.drm_fade_out_gen = None;
+            self.drm_fade_out_deadline = None;
+            self.drm_load_started_at = None;
+            self.drm_last_progress_pos = 0.0;
+            self.drm_last_progress_at = None;
+            self.drm_telemetry = DrmTelemetry::default();
+            self.stop_drm_deck_per_policy();
+            self.expected_playing = false;
+            self.active_backend = ActiveBackend::Native;
+            if let Some(engine) = &self.engine {
+                let _ = engine.pause();
+            }
+            self.current_track = Some(next.clone());
+            self.current_waveform = default_waveform();
+            self.seek_base_secs = 0.0;
+            self.engine_pos_at_seek = 0.0;
+            self.last_persisted_secs = 0;
+            self.track_listen_accum_secs = 0.0;
+            self.track_listen_last_sample = None;
+            self.playback_notice = None;
+            self.refresh_companion_artwork_from_disk();
+            self.reset_lyrics_state();
+            self.playhead_anim.snap(0.0);
+            self.refresh_current_auto_level();
+            self.status_line = format!("Paused: {} — {}", next.artist_name(), next.title);
+            self.push_platform_now_playing(true);
+            let wf_task = fetch_waveform_task(self.http.clone(), next.clone());
+            self.pin_current_track_artwork(next.effective_artwork_url());
+            let art_task = self.fetch_artwork_if_needed(next.effective_artwork_url(), false);
+            let hero_task = self.fetch_large_artwork_if_needed(next.effective_artwork_url(), false);
+            let q_art_task = self.queue_visible_queue_artwork_fetches();
+            let lyrics_task = self.ensure_lyrics_for_current_track();
+            return Task::batch([wf_task, art_task, hero_task, q_art_task, lyrics_task]);
         }
         self.cancel_dj_voice_overlay();
-        self.drm_deck.stop_idle();
+        self.invalidate_standby();
+        self.playback_generation = self.alloc_generation();
+        self.active_stream_loading_gen = None;
+        self.pending_load_baseline = None;
+        self.active_load_started_at = None;
+        self.active_fallback_streams.clear();
+        self.pending_reload_seek_secs = None;
+        self.engine_loaded_track_id = None;
+        self.active_playback_progressed = false;
+        self.crossfade_triggered_for_gen = None;
+        self.clear_swap_baselines();
+        self.drm_fade_out_gen = None;
+        self.drm_fade_out_deadline = None;
+        self.drm_load_started_at = None;
+        self.drm_last_progress_pos = 0.0;
+        self.drm_last_progress_at = None;
+        self.drm_telemetry = DrmTelemetry::default();
+        self.stop_drm_deck_per_policy();
         self.expected_playing = false;
         self.active_backend = ActiveBackend::Native;
         if let Some(engine) = &self.engine {
@@ -14990,32 +15696,39 @@ impl App {
         }
         self.current_track = None;
         self.current_waveform = default_waveform();
+        self.seek_base_secs = 0.0;
+        self.engine_pos_at_seek = 0.0;
+        self.last_persisted_secs = 0;
+        self.track_listen_accum_secs = 0.0;
+        self.track_listen_last_sample = None;
+        self.refresh_companion_artwork_from_disk();
+        self.push_platform_now_playing(true);
         self.fullscreen_now_playing = false;
-        self.lyrics_track_id = None;
-        self.lyrics_loading = false;
-        self.lyrics_data = None;
-        self.lyrics_error = None;
-        self.lyrics_last_active_idx = None;
+        self.reset_lyrics_state();
         self.playback_notice = None;
         self.dock_anim.set_target(0.0);
         Task::none()
     }
 
     fn ensure_lyrics_for_current_track(&mut self) -> Task<Message> {
-        let visible = self.queue_tab == QueueTab::Lyrics
+        self.ensure_lyrics_for_current_track_inner(false)
+    }
+
+    fn ensure_lyrics_for_current_track_inner(&mut self, force_refresh: bool) -> Task<Message> {
+        let cur_id = self.current_track.as_ref().map(|t| t.id);
+        if cur_id != self.lyrics_track_id {
+            self.reset_lyrics_state();
+        }
+        let visible = (self.show_queue && self.queue_tab == QueueTab::Lyrics)
             || (self.fullscreen_now_playing && self.fullscreen_show_lyrics);
         if !visible {
             return Task::none();
         }
         let Some(track) = self.current_track.clone() else {
-            self.lyrics_track_id = None;
-            self.lyrics_loading = false;
-            self.lyrics_data = None;
-            self.lyrics_error = None;
-            self.lyrics_last_active_idx = None;
             return Task::none();
         };
-        if self.lyrics_track_id == Some(track.id)
+        if !force_refresh
+            && self.lyrics_track_id == Some(track.id)
             && (self.lyrics_loading || self.lyrics_data.is_some() || self.lyrics_error.is_some())
         {
             return Task::none();
@@ -15025,6 +15738,7 @@ impl App {
         self.lyrics_data = None;
         self.lyrics_error = None;
         self.lyrics_last_active_idx = None;
+        self.lyrics_manual_scroll_until = None;
 
         let track_id = track.id;
         let artist = track.artist_name().to_string();
@@ -15035,23 +15749,17 @@ impl App {
 
         Task::perform(
             async move {
-                let key = crate::metadata::EnrichmentCache::cache_key(&artist, &title, true);
-                if let Some(hit) = cache.lock().await.get(&key) {
-                    return Ok(hit);
-                }
-                let res = crate::metadata::fetch_external_enrichment(
+                fetch_enrichment_cached_with_mode(
                     &http,
+                    &cache,
                     &artist,
                     &title,
                     dur_secs,
                     true,
                     Some(track_id),
+                    force_refresh,
                 )
-                .await;
-                if let Ok(ref data) = res {
-                    cache.lock().await.insert(key, data.clone());
-                }
-                res
+                .await
             },
             move |result| Message::LyricsLoaded { track_id, result },
         )
@@ -15061,6 +15769,18 @@ impl App {
         let in_fullscreen = self.fullscreen_now_playing && self.fullscreen_show_lyrics;
         let in_panel = self.queue_tab == QueueTab::Lyrics && self.show_queue;
         if !in_fullscreen && !in_panel {
+            return Task::none();
+        }
+        let Some(track) = &self.current_track else {
+            return Task::none();
+        };
+        if self.lyrics_track_id != Some(track.id) {
+            return Task::none();
+        }
+        if self
+            .lyrics_manual_scroll_until
+            .is_some_and(|until| Instant::now() < until)
+        {
             return Task::none();
         }
         let Some(data) = &self.lyrics_data else {
@@ -15074,23 +15794,45 @@ impl App {
             return Task::none();
         }
         self.lyrics_last_active_idx = active;
-        let Some(idx) = active else {
-            return Task::none();
-        };
         let mut tasks = Vec::new();
-        if in_panel {
-            let y = ((idx as f32) * 30.0 - 100.0).max(0.0);
-            tasks.push(iced::widget::operation::scroll_to(
-                lyrics_scroll_id(),
-                iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
-            ));
-        }
-        if in_fullscreen {
-            let y = ((idx as f32) * 44.0 - 140.0).max(0.0);
-            tasks.push(iced::widget::operation::scroll_to(
-                fullscreen_lyrics_scroll_id(),
-                iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
-            ));
+        let now = Instant::now();
+        match active {
+            Some(idx) => {
+                if in_panel {
+                    let panel_w = self.layout_metrics().right_panel_w;
+                    let y = estimate_lyric_scroll_y(&data.synced_lyrics, idx, false, panel_w);
+                    self.lyrics_last_auto_scroll_panel = Some((y, now));
+                    tasks.push(iced::widget::operation::scroll_to(
+                        lyrics_scroll_id(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
+                    ));
+                }
+                if in_fullscreen {
+                    let fs_w = (self.window_size.width * 0.52).max(240.0);
+                    let y = estimate_lyric_scroll_y(&data.synced_lyrics, idx, true, fs_w);
+                    self.lyrics_last_auto_scroll_fs = Some((y, now));
+                    tasks.push(iced::widget::operation::scroll_to(
+                        fullscreen_lyrics_scroll_id(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
+                    ));
+                }
+            }
+            None => {
+                if in_panel {
+                    self.lyrics_last_auto_scroll_panel = Some((0.0, now));
+                    tasks.push(iced::widget::operation::scroll_to(
+                        lyrics_scroll_id(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                    ));
+                }
+                if in_fullscreen {
+                    self.lyrics_last_auto_scroll_fs = Some((0.0, now));
+                    tasks.push(iced::widget::operation::scroll_to(
+                        fullscreen_lyrics_scroll_id(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+                    ));
+                }
+            }
         }
         Task::batch(tasks)
     }
@@ -15109,7 +15851,8 @@ impl App {
                 .align_x(Alignment::Center)
                 .into();
         };
-        if self.lyrics_loading && self.lyrics_track_id == Some(track.id) {
+        let track_matches = self.lyrics_track_id == Some(track.id);
+        if self.lyrics_loading && track_matches {
             return container(
                 text(t.lyrics_loading)
                     .size(if large { 15 } else { 12 })
@@ -15120,7 +15863,7 @@ impl App {
             .align_x(Alignment::Center)
             .into();
         }
-        if let Some(err) = &self.lyrics_error {
+        if track_matches && let Some(err) = &self.lyrics_error {
             return container(
                 column![
                     text(truncate_chars(err, 96)).size(12).color(p.text_muted),
@@ -15137,7 +15880,7 @@ impl App {
             .align_x(Alignment::Center)
             .into();
         }
-        let Some(data) = &self.lyrics_data else {
+        let Some(data) = self.lyrics_data.as_ref().filter(|_| track_matches) else {
             return container(
                 column![
                     text(t.lyrics_empty)
@@ -15208,6 +15951,10 @@ impl App {
                 .id(scroll_id)
                 .height(Length::Fill)
                 .style(theme::scrollable_style)
+                .on_scroll(move |vp| Message::LyricsScrolled {
+                    fullscreen: large,
+                    y: vp.absolute_offset().y,
+                })
                 .into();
         }
         if let Some(plain) = data.plain_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -16703,8 +17450,34 @@ async fn fetch_enrichment_cached(
     include_lyrics: bool,
     track_id: Option<u64>,
 ) -> Result<ScriptTrackEnrichment, String> {
+    fetch_enrichment_cached_with_mode(
+        external_http,
+        cache,
+        artist,
+        title,
+        duration_secs,
+        include_lyrics,
+        track_id,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_enrichment_cached_with_mode(
+    external_http: &reqwest::Client,
+    cache: &Arc<tokio::sync::Mutex<crate::metadata::EnrichmentCache>>,
+    artist: &str,
+    title: &str,
+    duration_secs: Option<f64>,
+    include_lyrics: bool,
+    track_id: Option<u64>,
+    force_refresh: bool,
+) -> Result<ScriptTrackEnrichment, String> {
     let key = crate::metadata::EnrichmentCache::cache_key(artist, title, include_lyrics);
-    if let Some(mut cached) = cache.lock().await.get(&key) {
+    if force_refresh {
+        cache.lock().await.remove(&key);
+    } else if let Some(mut cached) = cache.lock().await.get(&key) {
         cached.track_id = track_id;
         return Ok(cached);
     }
@@ -16717,7 +17490,9 @@ async fn fetch_enrichment_cached(
         track_id,
     )
     .await?;
-    cache.lock().await.insert(key, enrichment.clone());
+    if !enrichment.sources.is_empty() {
+        cache.lock().await.insert(key, enrichment.clone());
+    }
     Ok(enrichment)
 }
 
@@ -18016,6 +18791,9 @@ mod tests {
             seek_base_secs: 0.0,
             engine_pos_at_seek: 0.0,
             muted: false,
+            last_audio_sample_rate: None,
+            engine_loaded_track_id: None,
+            pending_reload_seek_secs: None,
             last_persisted_secs: 0,
             last_logged_stream_errors: 0,
             last_logged_underruns: 0,
@@ -18091,6 +18869,7 @@ mod tests {
             pending_script_cmds: VecDeque::new(),
             script_ui: ScriptManagerUiSnapshot::default(),
             script_status_badge: None,
+            script_palette_owner: None,
             script_fade_in_secs: None,
             script_fade_out_secs: None,
             last_ended_playback_gen: None,
@@ -18100,8 +18879,7 @@ mod tests {
             last_script_playing: false,
             last_script_volume: 1.0,
             last_script_muted: false,
-            last_script_queue_len: 0,
-            last_script_queue_index: None,
+            last_script_queue_rev: 0,
             last_script_eq: initial_script_eq,
             last_script_crossfade: initial_script_crossfade,
             last_script_auto_level: initial_script_auto_level,
@@ -18117,15 +18895,20 @@ mod tests {
             lyrics_data: None,
             lyrics_error: None,
             lyrics_last_active_idx: None,
+            lyrics_manual_scroll_until: None,
+            lyrics_last_auto_scroll_panel: None,
+            lyrics_last_auto_scroll_fs: None,
             fullscreen_now_playing: false,
             fullscreen_show_lyrics: true,
             queue_drag_from: None,
             queue_drag_over: None,
+            queue_drag_track_id: None,
             blocklist: Vec::new(),
             saved_mixes: Vec::new(),
             mix_save_row_open: false,
             mix_save_name: String::new(),
             pending_mix_playlists: Vec::new(),
+            pending_mix_autoplay: false,
         }
     }
 
@@ -18482,5 +19265,368 @@ mod tests {
         assert_eq!(active_lyric_line_index(&lines, 12.40), Some(1));
         assert_eq!(active_lyric_line_index(&lines, 18.0), Some(1));
         assert_eq!(active_lyric_line_index(&lines, 99.0), Some(2));
+    }
+
+    #[test]
+    fn load_saved_mix_defers_autoplay_and_handles_playlist_failure() {
+        let mut app = test_app();
+        app.saved_mixes.push(SavedMix {
+            id: 1,
+            name: "Late Night".to_string(),
+            sources: vec![SavedMixSource {
+                kind: SavedMixSourceKind::Playlist,
+                playlist_id: Some(901),
+                label: "Night PL".to_string(),
+            }],
+            created_at: 100,
+        });
+        app.current_track = Some(test_track(55, 180_000));
+        app.expected_playing = true;
+        app.fullscreen_now_playing = true;
+
+        let _ = app.update(Message::LoadSavedMix(1));
+        assert!(app.pending_mix_autoplay);
+        assert_eq!(app.pending_mix_playlists.len(), 1);
+        assert!(app.current_track.is_none());
+        assert!(!app.expected_playing);
+        assert!(!app.fullscreen_now_playing);
+
+        let pl = Playlist {
+            id: 901,
+            title: "Night PL".to_string(),
+            tracks: vec![test_track(10, 180_000), test_track(11, 180_000)],
+            ..Default::default()
+        };
+        let _ = app.update(Message::PlaylistLoaded {
+            playlist: pl,
+            action: PlaylistLoadAction::Merge,
+        });
+        assert!(!app.pending_mix_autoplay);
+        assert!(app.pending_mix_playlists.is_empty());
+        assert!(app.current_track.is_some());
+        assert!(app.expected_playing);
+
+        // Failure path clears pending_mix_playlists and pending_mix_autoplay.
+        let mut app2 = test_app();
+        app2.pending_mix_playlists
+            .push((902, "Broken PL".to_string()));
+        app2.pending_mix_autoplay = true;
+        let _ = app2.update(Message::PlaylistLoadFailed {
+            playlist_id: 902,
+            error: "network timeout".to_string(),
+        });
+        assert!(app2.pending_mix_playlists.is_empty());
+        assert!(!app2.pending_mix_autoplay);
+        assert!(app2.status_line.contains("Playlist load error"));
+    }
+
+    #[test]
+    fn confirm_save_mix_falls_back_in_memory_without_storage() {
+        let mut app = test_app();
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![test_track(1, 120_000)],
+            Some(1),
+        );
+        app.mix_save_row_open = true;
+        app.mix_save_name = "Favorites".to_string();
+
+        let _ = app.update(Message::ConfirmSaveMix);
+        assert_eq!(app.saved_mixes.len(), 1);
+        assert_eq!(app.saved_mixes[0].name, "Favorites");
+        assert!(!app.mix_save_row_open);
+        assert!(app.mix_save_name.is_empty());
+    }
+
+    #[test]
+    fn advance_after_block_clears_state_and_respects_paused() {
+        let mut app = test_app();
+        let cur = test_track(1, 180_000);
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![cur.clone()],
+            Some(1),
+        );
+        app.current_track = Some(cur);
+        app.playback_generation = 3;
+        app.next_playback_gen = 3;
+        app.active_stream_loading_gen = Some(3);
+        app.pending_load_baseline = Some(9);
+        app.active_load_started_at = Some(Instant::now());
+        app.fullscreen_now_playing = true;
+        app.lyrics_track_id = Some(1);
+        app.lyrics_loading = true;
+        app.blocklist.push(BlocklistEntry {
+            kind: BlocklistKind::Track,
+            target_id: 1,
+            label: "Blocked".to_string(),
+            created_at: 1,
+        });
+        app.apply_blocklist_to_queue();
+
+        let _ = app.advance_after_block();
+        assert!(app.playback_generation > 3);
+        assert_eq!(app.active_stream_loading_gen, None);
+        assert_eq!(app.pending_load_baseline, None);
+        assert!(app.active_load_started_at.is_none());
+        assert!(!app.fullscreen_now_playing);
+        assert_eq!(app.lyrics_track_id, None);
+        assert!(!app.lyrics_loading);
+        assert!(app.current_track.is_none());
+
+        // Paused user blocking track advances queue without blasting playback.
+        let mut app2 = test_app();
+        let t1 = test_track(10, 180_000);
+        let t2 = test_track(11, 180_000);
+        app2.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![t1.clone(), t2.clone()],
+            Some(10),
+        );
+        app2.current_track = Some(t1);
+        app2.expected_playing = false;
+        app2.engine_loaded_track_id = Some(10);
+        app2.blocklist.push(BlocklistEntry {
+            kind: BlocklistKind::Track,
+            target_id: 10,
+            label: "T10".to_string(),
+            created_at: 1,
+        });
+        app2.apply_blocklist_to_queue();
+        let _ = app2.advance_after_block();
+        assert!(!app2.expected_playing);
+        assert_eq!(app2.current_track.as_ref().map(|t| t.id), Some(11));
+        assert_eq!(app2.engine_loaded_track_id, None);
+    }
+
+    #[test]
+    fn reset_session_state_preserves_blocklist_and_clears_mix_and_lyrics() {
+        let mut app = test_app();
+        app.blocklist.push(BlocklistEntry {
+            kind: BlocklistKind::Track,
+            target_id: 42,
+            label: "No Play".to_string(),
+            created_at: 1,
+        });
+        app.pending_mix_playlists.push((7, "MixPL".to_string()));
+        app.pending_mix_autoplay = true;
+        app.fullscreen_now_playing = true;
+        app.lyrics_track_id = Some(42);
+        app.lyrics_loading = true;
+        app.reset_session_state();
+
+        let blocked = test_track(42, 120_000);
+        assert!(app.queue.is_blocked(&blocked));
+        assert!(app.pending_mix_playlists.is_empty());
+        assert!(!app.pending_mix_autoplay);
+        assert!(!app.fullscreen_now_playing);
+        assert_eq!(app.lyrics_track_id, None);
+        assert!(!app.lyrics_loading);
+    }
+
+    #[test]
+    fn lyrics_loaded_clears_loading_when_track_changed_mid_flight() {
+        let mut app = test_app();
+        app.current_track = Some(test_track(20, 180_000));
+        app.lyrics_track_id = Some(10);
+        app.lyrics_loading = true;
+
+        let _ = app.update(Message::LyricsLoaded {
+            track_id: 10,
+            result: Ok(ScriptTrackEnrichment {
+                track_id: Some(10),
+                query_artist: "A".to_string(),
+                query_title: "Old".to_string(),
+                sources: vec!["lrclib".to_string()],
+                ..Default::default()
+            }),
+        });
+        assert!(!app.lyrics_loading);
+        assert_eq!(app.lyrics_track_id, None);
+        assert!(app.lyrics_data.is_none());
+    }
+
+    #[test]
+    fn retry_lyrics_evicts_cached_entry() {
+        let mut app = test_app();
+        let track = test_track(77, 180_000);
+        let key = crate::metadata::EnrichmentCache::cache_key(
+            track.artist_name(),
+            &track.title,
+            true,
+        );
+        app.queue_tab = QueueTab::Lyrics;
+        app.show_queue = true;
+        app.current_track = Some(track.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            app.enrichment_cache.lock().await.insert(
+                key.clone(),
+                ScriptTrackEnrichment {
+                    query_artist: track.artist_name().to_string(),
+                    query_title: track.title.clone(),
+                    sources: vec!["lrclib".to_string()],
+                    ..Default::default()
+                },
+            );
+            assert!(app.enrichment_cache.lock().await.get(&key).is_some());
+            // force_refresh=true must evict before hitting the network (use empty title so it fails fast offline).
+            let err = fetch_enrichment_cached_with_mode(
+                &app.external_http,
+                &app.enrichment_cache,
+                track.artist_name(),
+                "",
+                None,
+                true,
+                Some(track.id),
+                true,
+            )
+            .await;
+            let empty_key =
+                crate::metadata::EnrichmentCache::cache_key(track.artist_name(), "", true);
+            assert!(err.is_err());
+            assert!(app.enrichment_cache.lock().await.get(&empty_key).is_none());
+
+            // Pre-seed the empty key and confirm force_refresh=true removes it even on fast error.
+            app.enrichment_cache.lock().await.insert(
+                empty_key.clone(),
+                ScriptTrackEnrichment {
+                    query_artist: track.artist_name().to_string(),
+                    query_title: "".to_string(),
+                    sources: vec!["lrclib".to_string()],
+                    ..Default::default()
+                },
+            );
+            assert!(app.enrichment_cache.lock().await.get(&empty_key).is_some());
+            let _ = fetch_enrichment_cached_with_mode(
+                &app.external_http,
+                &app.enrichment_cache,
+                track.artist_name(),
+                "",
+                None,
+                true,
+                Some(track.id),
+                true,
+            )
+            .await;
+            assert!(app.enrichment_cache.lock().await.get(&empty_key).is_none());
+        });
+
+        // Calling Message::RetryLyricsFetch resets state and enters loading cleanly.
+        app.lyrics_track_id = Some(track.id);
+        app.lyrics_error = Some("transient".to_string());
+        let _ = app.update(Message::RetryLyricsFetch);
+        assert!(app.lyrics_loading);
+        assert!(app.lyrics_error.is_none());
+        assert_eq!(app.lyrics_track_id, Some(track.id));
+    }
+
+    #[test]
+    fn varispeed_crossfade_uses_wall_clock_seconds() {
+        // Remaining 5.0 source secs, duration 100.0 source secs, configured xfade 4.0 wall secs:
+        // At 0.50x: 10.0s wall left (> 4.0s) -> must NOT trigger yet.
+        assert_eq!(varispeed_crossfade_check(4.0, 5.0, 100.0, 0.50), None);
+        // At 0.50x with 2.0 source secs left (4.0s wall left) -> triggers!
+        assert_eq!(varispeed_crossfade_check(4.0, 2.0, 100.0, 0.50), Some(3.9));
+        // At 0.84x: 5.0 / 0.84 = 5.95s wall left (> 4.0s) -> not yet; 3.0 / 0.84 = 3.57s -> triggers.
+        assert_eq!(varispeed_crossfade_check(4.0, 5.0, 100.0, 0.84), None);
+        let xf_084 = varispeed_crossfade_check(4.0, 3.0, 100.0, 0.84).unwrap();
+        assert!((xf_084 - ((3.0_f64 / 0.84) - 0.1) as f32).abs() < 1e-3);
+        // At 1.24x: 5.0 / 1.24 = 4.03s (> 4.0s); 4.5 / 1.24 = 3.63s -> triggers.
+        assert_eq!(varispeed_crossfade_check(4.0, 5.0, 100.0, 1.24), None);
+        let xf_124 = varispeed_crossfade_check(4.0, 4.5, 100.0, 1.24).unwrap();
+        assert!((xf_124 - ((4.5_f64 / 1.24) - 0.1) as f32).abs() < 1e-3);
+        // At 1.75x: 5.0 / 1.75 = 2.86s (<= 4.0s) -> triggers immediately with clamped duration!
+        let xf_175 = varispeed_crossfade_check(4.0, 5.0, 100.0, 1.75).unwrap();
+        assert!((xf_175 - ((5.0_f64 / 1.75) - 0.1) as f32).abs() < 1e-3);
+
+        // Preload window scales up by speed.max(1.0).
+        assert!((native_preload_window_secs(4.0, 0.50) - 20.0).abs() < 1e-6);
+        assert!((native_preload_window_secs(4.0, 0.84) - 20.0).abs() < 1e-6);
+        assert!((native_preload_window_secs(4.0, 1.24) - 24.8).abs() < 1e-6);
+        assert!((native_preload_window_secs(4.0, 1.75) - 35.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn toggle_play_pause_does_not_restart_when_eof_but_undrained() {
+        assert!(!should_restart_on_play(5, Some(10), 10, true, false, false, false));
+        assert!(should_restart_on_play(5, Some(10), 10, true, true, false, false));
+        assert!(should_restart_on_play(5, Some(9), 10, false, false, false, false));
+    }
+
+    #[test]
+    fn queue_drag_checks_track_id_and_current_removed_bounds() {
+        let mut app = test_app();
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![
+                test_track(1, 180_000),
+                test_track(2, 180_000),
+                test_track(3, 180_000),
+            ],
+            Some(1),
+        );
+        app.current_track = Some(test_track(1, 180_000));
+        // Even with queue_search active, min_movable stays anchored at ci + 1.
+        app.queue_search = "track".to_string();
+        assert_eq!(app.queue_min_movable(), 1);
+        app.queue_search.clear();
+
+        // Removing the current slot shifts visible indices and min_movable to ci (0).
+        app.queue.remove_at(0);
+        assert!(app.queue.is_current_removed());
+        assert_eq!(app.queue_min_movable(), 0);
+        assert_eq!(app.visible_queue_indices(), vec![0, 1]);
+
+        // Mismatched queue_drag_track_id aborts drop cleanly.
+        let _ = app.update(Message::QueueDragStart(0));
+        app.queue_drag_over = Some(1);
+        app.queue_drag_track_id = Some(999);
+        let _ = app.update(Message::QueueDragEnd);
+        assert_eq!(app.queue.track_at(0).map(|t| t.id), Some(2));
+        assert!(!QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn tick_scripts_emits_queue_changed_on_equal_length_reorder() {
+        let mut app = test_app();
+        app.settings.scripts_enabled = true;
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![
+                test_track(1, 180_000),
+                test_track(2, 180_000),
+                test_track(3, 180_000),
+            ],
+            Some(1),
+        );
+        let mut rx = app.script_event_tx.subscribe();
+        let _ = app.tick_scripts();
+        let mut saw_initial = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ScriptEvent::QueueChanged { len: 3, current_index: Some(0) }) {
+                saw_initial = true;
+            }
+        }
+        assert!(saw_initial);
+
+        // Equal-length reorder keeps len=3 and current_index=0, only revision changes.
+        assert!(app.queue.move_slot(1, 2));
+        let _ = app.tick_scripts();
+        let mut saw_reorder = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, ScriptEvent::QueueChanged { len: 3, current_index: Some(0) }) {
+                saw_reorder = true;
+            }
+        }
+        assert!(saw_reorder);
     }
 }

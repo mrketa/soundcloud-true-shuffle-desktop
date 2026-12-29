@@ -51,11 +51,18 @@ impl EnrichmentCache {
     }
 
     pub fn insert(&mut self, key: String, value: ScriptTrackEnrichment) {
+        if value.sources.is_empty() {
+            return;
+        }
         self.entries.retain(|(k, _)| k != &key);
         if self.entries.len() >= MAX_CACHE_ENTRIES {
             self.entries.pop_front();
         }
         self.entries.push_back((key, value));
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.entries.retain(|(k, _)| k != key);
     }
 }
 
@@ -636,11 +643,42 @@ bad line
                 ScriptTrackEnrichment {
                     query_artist: "A".to_string(),
                     query_title: format!("T{i}"),
+                    sources: vec!["itunes".to_string()],
                     ..Default::default()
                 },
             );
         }
         assert!(cache.get("k-0").is_none());
         assert!(cache.get(&format!("k-{MAX_CACHE_ENTRIES}")).is_some());
+    }
+
+    #[test]
+    fn enrichment_cache_skips_empty_sources_and_supports_remove() {
+        let mut cache = EnrichmentCache::default();
+        let key = EnrichmentCache::cache_key("Artist", "Song", true);
+        cache.insert(
+            key.clone(),
+            ScriptTrackEnrichment {
+                query_artist: "Artist".to_string(),
+                query_title: "Song".to_string(),
+                sources: Vec::new(),
+                ..Default::default()
+            },
+        );
+        assert!(cache.get(&key).is_none());
+
+        cache.insert(
+            key.clone(),
+            ScriptTrackEnrichment {
+                query_artist: "Artist".to_string(),
+                query_title: "Song".to_string(),
+                sources: vec!["lrclib".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(cache.get(&key).is_some());
+
+        cache.remove(&key);
+        assert!(cache.get(&key).is_none());
     }
 }
