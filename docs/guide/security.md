@@ -86,7 +86,9 @@ Scripts with `ui:actions` can bind keyboard shortcuts via `sc.ui.registerHotkey(
 - Strict `Host` validation (`127.0.0.1:<port>` or `localhost:<port>`) blocks DNS-rebinding attacks.
 - Strict `Origin` validation allows only absent, `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` (no wildcard `*` CORS).
 - All HTTP responses enforce `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Endpoint-specific v2.0 hardening:**
+- **Endpoint-specific v2.0 / v2.1 hardening:**
+  - `GET /api/v1/tracks/<id>` & `GET /api/v1/resolve`: `resolve` accepts only HTTPS `soundcloud.com` / `www.soundcloud.com` / `m.soundcloud.com` / `on.soundcloud.com` URLs without userinfo (max 512 chars) to block SSRF; both enforce the rate limiter, a **6 s** timeout, track list capping (100), and error redaction.
+  - `GET /api/v1/metadata/current` & `GET /api/v1/metadata` (and `sc.library.fetchMetadata`): Uses a dedicated **cookie-less, auth-less** `reqwest::Client` (no SoundCloud headers or tokens ever sent to iTunes/LRCLIB), enforces a **256 KB** response body cap, **6 s** upstream / **8 s** route timeout, 128-entry FIFO cache, and upgrades artwork strictly on `https://*.mzstatic.com`. In JS scripts, `fetchMetadata` requires **both** `library:read` and `net:fetch`.
   - `GET /api/v1/artwork/current`: Validates the cached MIME type strictly against `image/jpeg`, `image/png`, and `image/webp` (rejecting all other types with `404`), served with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
   - `GET /api/v1/now-playing.txt`: Bounds `?fmt=` to **160** characters (rejecting duplicates), strips CR (`\r`), LF (`\n`), and NUL (`\0`) from both the template and track metadata to prevent header/log/text-file injection, and performs single-pass token replacement.
   - `GET /api/v1/search`: Bounds `q` to `1..=200` non-control chars, clamps `limit` to `1..=25`, enforces the command rate limiter and a **5 s** timeout, and redacts upstream errors (`502`).

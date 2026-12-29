@@ -1,4 +1,4 @@
-# JavaScript Script API (v2.0)
+# JavaScript Script API (v2.1)
 
 Complete reference for sandboxed ES2022 plugin scripts (`*.js`) executed by the `boa_engine` runtime.
 
@@ -32,7 +32,7 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 ## Runtime Constants, Logging & Events
 
 ### Read-Only Metadata Constants
-- `sc.apiVersion: string` — Script API version (`"2.0"`).
+- `sc.apiVersion: string` — Script API version (`"2.1"`).
 - `sc.appVersion: string` — Desktop player version (e.g. `"0.2.0"`).
 - `sc.scriptId: string` — Sanitized script ID derived from the filename.
 
@@ -58,6 +58,9 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 | `audio_levels` | `playback:read` | `{ levels: ScriptAudioLevels }` *(throttled ~5 Hz while playing)* |
 | `dj_spoke` | `playback:read` | `{ text: string; voice: string; track_id: number \| null }` |
 | `search_results` | `library:read` | `{ request_id: string; query: string; tracks: ScriptTrackInfo[]; error: string \| null }` |
+| `track_info` | `library:read` | `{ request_id: string; track: ScriptTrackInfo \| null; error: string \| null }` |
+| `url_resolved` | `library:read` | `{ request_id: string; url: string; resource_type: string \| null; title: string \| null; tracks: ScriptTrackInfo[]; error: string \| null }` |
+| `track_enrichment` | `library:read` + `net:fetch` | `{ request_id: string; enrichment: ScriptTrackEnrichment \| null; error: string \| null }` |
 | `theme_changed` | `playback:read` | `{ theme: string }` |
 | `action_triggered` | `ui:actions` | `{ script_id: string; action_id: string; track_id: number \| null }` *(scoped to owning script)* |
 | `hotkey_triggered` | `ui:actions` | `{ script_id: string; action_id: string; shortcut: string }` *(scoped to owning script)* |
@@ -69,7 +72,7 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 
 **Read methods** (require `playback:read`):
 - `getState(): ScriptStateSnapshot` — Returns a permission-filtered state snapshot. *(Redacts `queue`/`current_index`/`history` without `queue:read`; redacts `likes`/`playlists`/`feed`/`stats`/`top_tracks`/`playlist_tracks` without `library:read`; `waveform` and `audio_levels` require `playback:read`.)*
-- `getCurrentTrack(): ScriptTrackInfo | null` — Includes v2.0 metadata fields: `tags: string[]` (up to 32 parsed SoundCloud tags), `created_at: string | null`, and `waveform_url: string | null` alongside `id`, `title`, `artist`, `duration_ms`, `permalink_url`, `artwork_url`, `genre`, `bpm`, `playback_count`, `likes_count`, and `is_drm_only`.
+- `getCurrentTrack(): ScriptTrackInfo | null` — Includes v2.0/v2.1 metadata fields: `clean_title`, `clean_artist`, `description` (redacted, capped at 4,000 chars), `reposts_count`, `comment_count`, `label_name`, `release_date`, `artist_id`, `artist_url`, `artist_avatar_url`, `tags: string[]` (up to 32 parsed SoundCloud tags), `created_at: string | null`, and `waveform_url: string | null` alongside `id`, `title`, `artist`, `duration_ms`, `permalink_url`, `artwork_url`, `genre`, `bpm`, `playback_count`, `likes_count`, and `is_drm_only`.
 - `getWaveform(): number[]` — Returns normalized waveform peak samples for the active track (capped at 256 samples).
 - `isPlaying(): boolean`
 - `getPosition(): number` (seconds)
@@ -157,6 +160,19 @@ Requires `library:read`:
 - `getStats(): ScriptStatsInfo` — `{ total_plays, total_played_ms, unique_tracks }`
 - `getTopTracks(limit?: number): ScriptTopTrackStat[]` — Top played tracks (`{ track_id, title, artist, play_count, total_played_ms, permalink_url }`).
 - `search(query: string, callback?: (result: ScriptEventMap["search_results"]) => void): string` — Runs a live SoundCloud search (query trimmed, max 200 chars), returns a unique `request_id`, delivers results to the optional one-shot `callback` (up to 64 pending callbacks per script), and also emits `search_results`. *(Runtime also accepts an optional numeric limit as the 2nd argument: `search(query, limit, callback?)`, clamped `1..25`.)*
+- `getTrack(trackId: number, callback?: (result: ScriptEventMap["track_info"]) => void): string` — Live-fetches full `ScriptTrackInfo` (including description, repost/comment counts, label, release date, and artist details) for a SoundCloud track ID, returns `request_id`, invokes `callback`, and emits `track_info`.
+- `resolveUrl(url: string, callback?: (result: ScriptEventMap["url_resolved"]) => void): string` — Resolves an HTTPS `soundcloud.com` / `on.soundcloud.com` track, playlist, system playlist, or user URL (rejects non-SoundCloud/insecure URLs), returns `request_id`, invokes `callback`, and emits `url_resolved`.
+- `fetchMetadata(optionsOrTrackId?: ScriptMetadataOptions | number | null, callback?: (result: ScriptEventMap["track_enrichment"]) => void): string` — Enriches the current track, a specified `trackId`, or explicit `{ artist, title, durationSecs, lyrics }` via **iTunes Search** + **LRCLIB** (clean title/artist, album, release year, genre, 600 px `mzstatic.com` artwork URL, plain lyrics, parsed LRC `synced_lyrics: ScriptSyncedLyricLine[]`, `instrumental`, and `sources`). **Requires BOTH `library:read` AND `net:fetch`** (no `@connect` domain needed — the desktop host uses a dedicated cookie-less, auth-less HTTP client with 256 KB body cap and caching). Returns `request_id`, invokes `callback`, and emits `track_enrichment`.
+
+```ts
+interface ScriptMetadataOptions {
+  trackId?: number;
+  artist?: string;
+  title?: string;
+  durationSecs?: number;
+  lyrics?: boolean; // default true
+}
+```
 
 ---
 

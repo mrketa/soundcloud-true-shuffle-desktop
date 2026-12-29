@@ -453,3 +453,44 @@ print(send_batch([
     {"id": "badge", "cmd": "set_status_badge", "text": "PY"},
 ]))
 ```
+
+## 6. Live Metadata, Resolve & Synced Lyrics (Companion API v2.1)
+
+Fetch clean track metadata, album/year, 600 px artwork, and LRC-parsed synced lyrics without maintaining SoundCloud cookies or external API keys:
+
+### curl
+```bash
+# Compact current playback + full ScriptTrackInfo (clean_title, clean_artist, counts, label)
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/now-playing
+
+# Enrich currently playing track via iTunes Search + LRCLIB (pass ?lyrics=0 to skip lyrics)
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/metadata/current
+
+# Lookup an arbitrary SoundCloud track ID or resolve a SoundCloud URL
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/tracks/123456789
+
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  "http://127.0.0.1:38471/api/v1/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Ftrack"
+```
+
+### Python Synced Lyrics Ticker
+```python
+import time
+
+np = get_json("/api/v1/now-playing")
+meta = get_json("/api/v1/metadata/current?lyrics=1")
+pos = np.get("position_secs", 0.0)
+lines = meta.get("synced_lyrics", [])
+active = ""
+for entry in lines:
+    if entry["time_secs"] <= pos:
+        active = entry["text"]
+    else:
+        break
+print(f"{meta.get('matched_artist') or meta['query_artist']} — {meta.get('matched_title') or meta['query_title']}")
+print("Album:", meta.get("album"), meta.get("release_year"))
+print("Current line:", active or ("(Instrumental)" if meta.get("instrumental") else "(No synced lyrics)"))
+```

@@ -356,3 +356,79 @@ sc.on("hotkey_triggered", (data) => {
   }
 });
 ```
+
+## 8. Live Lyrics & Clean Track Info (`live-lyrics-and-info.js`)
+
+Included with the **Examples** button (5th starter script). Uses API v2.1 `sc.library.fetchMetadata(...)` (requires `library:read` + `net:fetch`, no `@connect` domain needed) to fetch clean album metadata and synced lyrics from iTunes Search and LRCLIB and display the active lyric line in the sidebar status badge.
+
+```js
+// @name Live Lyrics & Clean Info
+// @version 1.0.0
+// @author True Shuffle
+// @description Fetches clean album metadata and synced lyrics from iTunes and LRCLIB and shows the active line in the sidebar badge.
+// @permissions playback:read, library:read, net:fetch, ui:actions
+
+sc.ui.registerSetting("show_badge", "Show synced lyric line in sidebar", { type: "toggle" }, true);
+sc.ui.registerAction("refresh_metadata", "Fetch Track Info & Lyrics", "sidebar");
+
+let currentLines = [];
+let currentTrackId = null;
+
+function loadMetadataForCurrent() {
+  const track = sc.playback.getCurrentTrack();
+  if (!track) {
+    currentLines = [];
+    currentTrackId = null;
+    sc.ui.setStatusBadge(null);
+    return;
+  }
+  currentTrackId = track.id;
+  currentLines = [];
+  sc.library.fetchMetadata(
+    {
+      trackId: track.id,
+      artist: track.clean_artist || track.artist,
+      title: track.clean_title || track.title,
+      durationSecs: track.duration_ms > 0 ? track.duration_ms / 1000 : undefined,
+      lyrics: true,
+    },
+    (res) => {
+      if (!res || !res.enrichment || track.id !== currentTrackId) return;
+      const e = res.enrichment;
+      currentLines = Array.isArray(e.synced_lyrics) ? e.synced_lyrics : [];
+      const summary = [
+        e.matched_artist || e.query_artist,
+        e.matched_title || e.query_title,
+        e.album ? "(" + e.album + (e.release_year ? ", " + e.release_year : "") + ")" : null,
+      ]
+        .filter(Boolean)
+        .join(" - ");
+      if (summary) sc.ui.toast(summary);
+      if (currentLines.length === 0) {
+        sc.ui.setStatusBadge(e.instrumental ? "Instrumental" : null);
+      }
+    },
+  );
+}
+
+sc.on("track_changed", () => loadMetadataForCurrent());
+
+sc.on("track_progress", (data) => {
+  if (sc.ui.getSetting("show_badge") === false || currentLines.length === 0) {
+    return;
+  }
+  const pos = data.position_secs || 0;
+  let active = null;
+  for (let i = 0; i < currentLines.length; i++) {
+    if (currentLines[i].time_secs <= pos) active = currentLines[i].text;
+    else break;
+  }
+  sc.ui.setStatusBadge(active ? active.slice(0, 48) : null);
+});
+
+sc.on("action_triggered", (data) => {
+  if (data && data.action_id === "refresh_metadata") loadMetadataForCurrent();
+});
+
+loadMetadataForCurrent();
+```

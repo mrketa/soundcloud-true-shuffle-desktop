@@ -1,10 +1,10 @@
 macro_rules! script_api_dts {
     () => {
-        r#"// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.0)
+        r#"// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.1)
 //
 // Declare metadata and permissions in leading `// @tag` comments (first 80 lines):
 //   // @name My Script
-//   // @version 2.0.0
+//   // @version 2.1.0
 //   // @author Your Name
 //   // @description What this script does.
 //   // @permissions playback:read, playback:control, ui:actions
@@ -53,6 +53,45 @@ interface ScriptTrackInfo {
   tags: string[];
   created_at: string | null;
   waveform_url: string | null;
+  clean_title: string;
+  clean_artist: string;
+  description: string | null;
+  reposts_count: number | null;
+  comment_count: number | null;
+  label_name: string | null;
+  release_date: string | null;
+  artist_id: number | null;
+  artist_url: string | null;
+  artist_avatar_url: string | null;
+}
+
+interface ScriptSyncedLyricLine {
+  time_secs: number;
+  text: string;
+}
+
+interface ScriptTrackEnrichment {
+  track_id: number | null;
+  query_artist: string;
+  query_title: string;
+  matched_artist: string | null;
+  matched_title: string | null;
+  album: string | null;
+  release_year: number | null;
+  genre: string | null;
+  artwork_url: string | null;
+  plain_lyrics: string | null;
+  synced_lyrics: ScriptSyncedLyricLine[];
+  instrumental: boolean;
+  sources: string[];
+}
+
+interface ScriptMetadataOptions {
+  trackId?: number;
+  artist?: string;
+  title?: string;
+  durationSecs?: number;
+  lyrics?: boolean;
 }
 
 interface ScriptPlaylistInfo {
@@ -191,6 +230,24 @@ interface ScriptEventMap {
     request_id: string;
     query: string;
     tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
+  track_info: {
+    request_id: string;
+    track: ScriptTrackInfo | null;
+    error: string | null;
+  };
+  url_resolved: {
+    request_id: string;
+    url: string;
+    resource_type: string | null;
+    title: string | null;
+    tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
+  track_enrichment: {
+    request_id: string;
+    enrichment: ScriptTrackEnrichment | null;
     error: string | null;
   };
   theme_changed: { theme: string };
@@ -347,6 +404,22 @@ declare const sc: {
       query: string,
       callback?: (result: ScriptEventMap["search_results"]) => void,
     ): string;
+    getTrack(
+      trackId: number,
+      callback?: (result: ScriptEventMap["track_info"]) => void,
+    ): string;
+    resolveUrl(
+      url: string,
+      callback?: (result: ScriptEventMap["url_resolved"]) => void,
+    ): string;
+    /** Requires BOTH "library:read" AND "net:fetch" (no @connect needed: uses iTunes + LRCLIB). */
+    fetchMetadata(
+      optionsOrTrackId?:
+        | number
+        | ScriptMetadataOptions
+        | ((result: ScriptEventMap["track_enrichment"]) => void),
+      callback?: (result: ScriptEventMap["track_enrichment"]) => void,
+    ): string;
   };
 
   dj: {
@@ -429,7 +502,7 @@ declare function clearInterval(timerId: number): void;
 pub const SCRIPT_API_DTS: &str = script_api_dts!();
 
 pub const AI_VIBECODE_PROMPT: &str = concat!(
-    r#"You are writing a single JavaScript plugin file for the SoundCloud True Shuffle Desktop Player (Script API v2.0).
+    r#"You are writing a single JavaScript plugin file for the SoundCloud True Shuffle Desktop Player (Script API v2.1).
 
 Rules:
 1. Output ONLY valid, self-contained ES2022 JavaScript — no TypeScript syntax, no imports/exports, no Node.js APIs (`require`, `fs`, `process`, `Buffer`), and no browser DOM APIs (`window`, `document`, `localStorage`, global `fetch`).
@@ -472,7 +545,12 @@ Requests must carry a matching `Host` header (`127.0.0.1:<port>` or `localhost:<
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/v1/health` | Authenticated liveness check (`{ "ok": true, "version": "1" }`). |
-| `GET` | `/api/v1/state` | Current `ScriptStateSnapshot` JSON (v2.0 fields included). |
+| `GET` | `/api/v1/state` | Current `ScriptStateSnapshot` JSON (v2.1 fields included). |
+| `GET` | `/api/v1/now-playing` | Lightweight current track & playback status (`playing`, `position_secs`, `duration_secs`, `muted`, `volume`, `track`). |
+| `GET` | `/api/v1/tracks/<id>` | Live-fetch full `ScriptTrackInfo` by numeric SoundCloud track ID (rate-limited, 6s timeout, `404` if not found). |
+| `GET` | `/api/v1/resolve?url=<url>` | Resolve an HTTPS `soundcloud.com` / `on.soundcloud.com` URL (rate-limited, 6s timeout, `400` on invalid/non-SoundCloud URL). |
+| `GET` | `/api/v1/metadata/current?lyrics=0\|1` | Enrich the currently playing track via iTunes Search + LRCLIB (clean title/artist, album, year, artwork, plain & synced lyrics; `404` if idle, 8s timeout). |
+| `GET` | `/api/v1/metadata?artist=<a>&title=<t>&duration=<s>&lyrics=0\|1` | Enrich an arbitrary track via iTunes Search + LRCLIB (`title` required 1..=200 chars, 8s timeout). |
 | `GET` | `/api/v1/queue` | Current `queue`, `current_index`, `history`, and `shuffle_enabled`. |
 | `GET` | `/api/v1/library` | Likes, playlists, and feed. |
 | `GET` | `/api/v1/stats` | Listening summary stats (`ScriptStatsInfo`). |
@@ -482,7 +560,7 @@ Requests must carry a matching `Host` header (`127.0.0.1:<port>` or `localhost:<
 | `GET` | `/api/v1/now-playing.txt` | Plain-text now playing (`text/plain; charset=utf-8`, `Cache-Control: no-store`). Optional `?fmt=...` (max 160 chars, CR/LF stripped) with `{artist}`, `{title}`, `{genre}`, `{status}` (`playing`/`paused`/`idle`). Defaults to `"{artist} — {title}"` (empty body when idle). |
 | `GET` | `/api/v1/search?q=<q>&limit=<n>` | Live SoundCloud search (`q` 1..=200 chars, `limit` 1..=25 default 10, rate-limited, 5s timeout). Returns `{ "query": ..., "tracks": [...] }` (`503` if unavailable, `504` on timeout). |
 | `GET` | `/api/v1/diagnostics` | Redacted numeric audio/runtime health (`CompanionDiagnosticsSnapshot`). |
-| `GET` | `/api/v1/spec` | Script API TypeScript definitions (`v2.0`) and Companion docs. |
+| `GET` | `/api/v1/spec` | Script API TypeScript definitions (`v2.1`) and Companion docs. |
 | `POST` | `/api/v1/command` | Execute a single `ScriptCommand` JSON body (`{ "cmd": "..." }`); returns `{ "ok": true }`. |
 | `POST` | `/api/v1/commands` | Batch-execute up to 16 `ScriptCommand` objects (`[{ "id"?: "...", "cmd": "..." }]`); rate-limited per command; returns `{ "ok": true, "results": [{ "id"?: "...", "ok": boolean, "error"?: string }] }` (`400` if >16 commands). |
 | `GET` | `/api/v1/ws` | WebSocket stream sending `{ "type": "hello", "state": ... }` and `{ "type": "event", "payload": ScriptEvent }`. By default forwards all events except `audio_levels`. Send `{ "type": "subscribe", "events": ["track_changed", "audio_levels"] }` (or `["*"]`) to customize filters (replies `{ "type": "subscribed", "events": [...] }`). Incoming `ScriptCommand` frames accept an optional `"id"` (max 64 chars) echoed in `ack` / `error` replies. |
@@ -493,6 +571,15 @@ Requests must carry a matching `Host` header (`127.0.0.1:<port>` or `localhost:<
 ```bash
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   http://127.0.0.1:38471/api/v1/state
+
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/now-playing
+
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/metadata/current
+
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  "http://127.0.0.1:38471/api/v1/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Ftrack"
 
 curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
   "http://127.0.0.1:38471/api/v1/now-playing.txt?fmt=%7Bartist%7D%20-%20%7Btitle%7D"
@@ -684,6 +771,79 @@ sc.on("track_ended", (data) => {
 });
 "#,
     ),
+    (
+        "live-lyrics-and-info.js",
+        r#"// @name Live Lyrics & Clean Info
+// @version 1.0.0
+// @author True Shuffle
+// @description Fetches clean album metadata and synced lyrics from iTunes and LRCLIB and shows the active line in the sidebar badge.
+// @permissions playback:read, library:read, net:fetch, ui:actions
+
+sc.ui.registerSetting("show_badge", "Show synced lyric line in sidebar", { type: "toggle" }, true);
+sc.ui.registerAction("refresh_metadata", "Fetch Track Info & Lyrics", "sidebar");
+
+let currentLines = [];
+let currentTrackId = null;
+
+function loadMetadataForCurrent() {
+  const track = sc.playback.getCurrentTrack();
+  if (!track) {
+    currentLines = [];
+    currentTrackId = null;
+    sc.ui.setStatusBadge(null);
+    return;
+  }
+  currentTrackId = track.id;
+  currentLines = [];
+  sc.library.fetchMetadata(
+    {
+      trackId: track.id,
+      artist: track.clean_artist || track.artist,
+      title: track.clean_title || track.title,
+      durationSecs: track.duration_ms > 0 ? track.duration_ms / 1000 : undefined,
+      lyrics: true,
+    },
+    (res) => {
+      if (!res || !res.enrichment || track.id !== currentTrackId) return;
+      const e = res.enrichment;
+      currentLines = Array.isArray(e.synced_lyrics) ? e.synced_lyrics : [];
+      const summary = [
+        e.matched_artist || e.query_artist,
+        e.matched_title || e.query_title,
+        e.album ? "(" + e.album + (e.release_year ? ", " + e.release_year : "") + ")" : null,
+      ]
+        .filter(Boolean)
+        .join(" - ");
+      if (summary) sc.ui.toast(summary);
+      if (currentLines.length === 0) {
+        sc.ui.setStatusBadge(e.instrumental ? "Instrumental" : null);
+      }
+    },
+  );
+}
+
+sc.on("track_changed", () => loadMetadataForCurrent());
+
+sc.on("track_progress", (data) => {
+  if (sc.ui.getSetting("show_badge") === false || currentLines.length === 0) {
+    return;
+  }
+  const pos = data.position_secs || 0;
+  let active = null;
+  for (let i = 0; i < currentLines.length; i++) {
+    if (currentLines[i].time_secs <= pos) active = currentLines[i].text;
+    else break;
+  }
+  sc.ui.setStatusBadge(active ? active.slice(0, 48) : null);
+});
+
+sc.on("action_triggered", (data) => {
+  if (data && data.action_id === "refresh_metadata") loadMetadataForCurrent();
+});
+
+loadMetadataForCurrent();
+"#,
+    ),
 ];
 
 #[cfg(test)]
@@ -707,8 +867,13 @@ mod tests {
         assert!(COMPANION_API_DOC.contains("/api/v1/artwork/current"));
         assert!(COMPANION_API_DOC.contains("/api/v1/now-playing.txt"));
         assert!(COMPANION_API_DOC.contains("/api/v1/commands"));
+        assert!(COMPANION_API_DOC.contains("/api/v1/now-playing"));
+        assert!(COMPANION_API_DOC.contains("/api/v1/tracks/<id>"));
+        assert!(COMPANION_API_DOC.contains("/api/v1/resolve"));
+        assert!(COMPANION_API_DOC.contains("/api/v1/metadata/current"));
+        assert!(COMPANION_API_DOC.contains("/api/v1/metadata"));
         assert!(COMPANION_API_DOC.contains("Authorization: Bearer"));
-        assert_eq!(EXAMPLE_SCRIPTS.len(), 4);
+        assert_eq!(EXAMPLE_SCRIPTS.len(), 5);
     }
 
     #[test]

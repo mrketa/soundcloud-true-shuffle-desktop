@@ -18,8 +18,8 @@ pub use settings::{
     TrackPlayStats,
 };
 pub use track::{
-    ResolvedStream, StreamEncryption, StreamPreference, Track, TrackMedia, TrackUser, Transcoding,
-    TranscodingFormat, TranscodingSummary, classify_transcoding, codec_priority,
-    parse_signed_stream_expiry_ms,
+    ParsedTrackTitle, ResolvedStream, StreamEncryption, StreamPreference, Track, TrackMedia,
+    TrackUser, Transcoding, TranscodingFormat, TranscodingSummary, classify_transcoding,
+    codec_priority, parse_clean_track_metadata, parse_signed_stream_expiry_ms,
 };
 pub use user::{ResolvedResource, UserProfile};

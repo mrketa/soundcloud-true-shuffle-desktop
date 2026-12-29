@@ -1,24 +1,25 @@
-# SoundCloud True Shuffle Desktop — Complete AI Reference (v0.2.0 / Script API v2.0)
+# SoundCloud True Shuffle Desktop — Complete AI Reference (v0.2.0 / Script API v2.1)
 
-You are writing a plugin script or local integration for SoundCloud True Shuffle Desktop (Script API v2.0).
+You are writing a plugin script or local integration for SoundCloud True Shuffle Desktop (Script API v2.1).
 
 Rules for In-App JS Scripts:
 1. Output ONLY valid, self-contained ES2022 JavaScript — no TypeScript syntax, no imports/exports, no Node.js APIs (`require`, `fs`, `process`, `Buffer`), and no browser DOM APIs (`window`, `document`, `localStorage`, global `fetch`).
 2. Start the file with `// @tag value` header comments (within first 80 lines): `@name`, `@version`, `@author`, `@description`, `@permissions` (12 keys; `ui:clipboard` is write-only), and `@connect` (only if using `net:fetch`; exact lowercase HTTPS hostnames only).
 3. Keep permissions minimal. Use `sc.off(...)` / `sc.once(...)` to clean up temporary listeners. Never attempt to bypass the sandbox or access SoundCloud credentials (none are exposed).
 4. Prefer `sc.ui.registerSetting(...)` + `sc.ui.getSetting(...)` + `"setting_changed"` for user-configurable options. For in-app hotkeys, bind a non-reserved `Ctrl`/`Alt` shortcut with `sc.ui.registerHotkey(...)`.
-5. Available timers: `setTimeout`, `clearTimeout`, `setInterval` (min 100 ms), `clearInterval`.
+5. `sc.library.fetchMetadata(...)` uses a dedicated cookie-less, auth-less host client for iTunes Search + LRCLIB (requires both `library:read` and `net:fetch`, no `@connect` needed).
+6. Available timers: `setTimeout`, `clearTimeout`, `setInterval` (min 100 ms), `clearInterval`.
 
 ---
 
 ## Full TypeScript Definitions (`sc-api.d.ts`)
 
 ```ts
-// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.0)
+// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.1)
 //
 // Declare metadata and permissions in leading `// @tag` comments (first 80 lines):
 //   // @name My Script
-//   // @version 2.0.0
+//   // @version 2.1.0
 //   // @author Your Name
 //   // @description What this script does.
 //   // @permissions playback:read, playback:control, ui:actions
@@ -67,6 +68,45 @@ interface ScriptTrackInfo {
   tags: string[];
   created_at: string | null;
   waveform_url: string | null;
+  clean_title: string;
+  clean_artist: string;
+  description: string | null;
+  reposts_count: number | null;
+  comment_count: number | null;
+  label_name: string | null;
+  release_date: string | null;
+  artist_id: number | null;
+  artist_url: string | null;
+  artist_avatar_url: string | null;
+}
+
+interface ScriptSyncedLyricLine {
+  time_secs: number;
+  text: string;
+}
+
+interface ScriptTrackEnrichment {
+  track_id: number | null;
+  query_artist: string;
+  query_title: string;
+  matched_artist: string | null;
+  matched_title: string | null;
+  album: string | null;
+  release_year: number | null;
+  genre: string | null;
+  artwork_url: string | null;
+  plain_lyrics: string | null;
+  synced_lyrics: ScriptSyncedLyricLine[];
+  instrumental: boolean;
+  sources: string[];
+}
+
+interface ScriptMetadataOptions {
+  trackId?: number;
+  artist?: string;
+  title?: string;
+  durationSecs?: number;
+  lyrics?: boolean;
 }
 
 interface ScriptPlaylistInfo {
@@ -205,6 +245,24 @@ interface ScriptEventMap {
     request_id: string;
     query: string;
     tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
+  track_info: {
+    request_id: string;
+    track: ScriptTrackInfo | null;
+    error: string | null;
+  };
+  url_resolved: {
+    request_id: string;
+    url: string;
+    resource_type: string | null;
+    title: string | null;
+    tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
+  track_enrichment: {
+    request_id: string;
+    enrichment: ScriptTrackEnrichment | null;
     error: string | null;
   };
   theme_changed: { theme: string };
@@ -361,6 +419,22 @@ declare const sc: {
       query: string,
       callback?: (result: ScriptEventMap["search_results"]) => void,
     ): string;
+    getTrack(
+      trackId: number,
+      callback?: (result: ScriptEventMap["track_info"]) => void,
+    ): string;
+    resolveUrl(
+      url: string,
+      callback?: (result: ScriptEventMap["url_resolved"]) => void,
+    ): string;
+    /** Requires BOTH "library:read" AND "net:fetch" (no @connect needed: uses iTunes + LRCLIB). */
+    fetchMetadata(
+      optionsOrTrackId?:
+        | number
+        | ScriptMetadataOptions
+        | ((result: ScriptEventMap["track_enrichment"]) => void),
+      callback?: (result: ScriptEventMap["track_enrichment"]) => void,
+    ): string;
   };
 
   dj: {
@@ -440,7 +514,7 @@ declare function clearInterval(timerId: number): void;
 
 ---
 
-# JavaScript Script API (v2.0)
+# JavaScript Script API (v2.1)
 
 Complete reference for sandboxed ES2022 plugin scripts (`*.js`) executed by the `boa_engine` runtime.
 
@@ -474,7 +548,7 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 ## Runtime Constants, Logging & Events
 
 ### Read-Only Metadata Constants
-- `sc.apiVersion: string` — Script API version (`"2.0"`).
+- `sc.apiVersion: string` — Script API version (`"2.1"`).
 - `sc.appVersion: string` — Desktop player version (e.g. `"0.2.0"`).
 - `sc.scriptId: string` — Sanitized script ID derived from the filename.
 
@@ -500,6 +574,9 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 | `audio_levels` | `playback:read` | `{ levels: ScriptAudioLevels }` *(throttled ~5 Hz while playing)* |
 | `dj_spoke` | `playback:read` | `{ text: string; voice: string; track_id: number \| null }` |
 | `search_results` | `library:read` | `{ request_id: string; query: string; tracks: ScriptTrackInfo[]; error: string \| null }` |
+| `track_info` | `library:read` | `{ request_id: string; track: ScriptTrackInfo \| null; error: string \| null }` |
+| `url_resolved` | `library:read` | `{ request_id: string; url: string; resource_type: string \| null; title: string \| null; tracks: ScriptTrackInfo[]; error: string \| null }` |
+| `track_enrichment` | `library:read` + `net:fetch` | `{ request_id: string; enrichment: ScriptTrackEnrichment \| null; error: string \| null }` |
 | `theme_changed` | `playback:read` | `{ theme: string }` |
 | `action_triggered` | `ui:actions` | `{ script_id: string; action_id: string; track_id: number \| null }` *(scoped to owning script)* |
 | `hotkey_triggered` | `ui:actions` | `{ script_id: string; action_id: string; shortcut: string }` *(scoped to owning script)* |
@@ -511,7 +588,7 @@ Declare metadata and permissions in leading `// @tag` comments (within the first
 
 **Read methods** (require `playback:read`):
 - `getState(): ScriptStateSnapshot` — Returns a permission-filtered state snapshot. *(Redacts `queue`/`current_index`/`history` without `queue:read`; redacts `likes`/`playlists`/`feed`/`stats`/`top_tracks`/`playlist_tracks` without `library:read`; `waveform` and `audio_levels` require `playback:read`.)*
-- `getCurrentTrack(): ScriptTrackInfo | null` — Includes v2.0 metadata fields: `tags: string[]` (up to 32 parsed SoundCloud tags), `created_at: string | null`, and `waveform_url: string | null` alongside `id`, `title`, `artist`, `duration_ms`, `permalink_url`, `artwork_url`, `genre`, `bpm`, `playback_count`, `likes_count`, and `is_drm_only`.
+- `getCurrentTrack(): ScriptTrackInfo | null` — Includes v2.0/v2.1 metadata fields: `clean_title`, `clean_artist`, `description` (redacted, capped at 4,000 chars), `reposts_count`, `comment_count`, `label_name`, `release_date`, `artist_id`, `artist_url`, `artist_avatar_url`, `tags: string[]` (up to 32 parsed SoundCloud tags), `created_at: string | null`, and `waveform_url: string | null` alongside `id`, `title`, `artist`, `duration_ms`, `permalink_url`, `artwork_url`, `genre`, `bpm`, `playback_count`, `likes_count`, and `is_drm_only`.
 - `getWaveform(): number[]` — Returns normalized waveform peak samples for the active track (capped at 256 samples).
 - `isPlaying(): boolean`
 - `getPosition(): number` (seconds)
@@ -599,6 +676,19 @@ Requires `library:read`:
 - `getStats(): ScriptStatsInfo` — `{ total_plays, total_played_ms, unique_tracks }`
 - `getTopTracks(limit?: number): ScriptTopTrackStat[]` — Top played tracks (`{ track_id, title, artist, play_count, total_played_ms, permalink_url }`).
 - `search(query: string, callback?: (result: ScriptEventMap["search_results"]) => void): string` — Runs a live SoundCloud search (query trimmed, max 200 chars), returns a unique `request_id`, delivers results to the optional one-shot `callback` (up to 64 pending callbacks per script), and also emits `search_results`. *(Runtime also accepts an optional numeric limit as the 2nd argument: `search(query, limit, callback?)`, clamped `1..25`.)*
+- `getTrack(trackId: number, callback?: (result: ScriptEventMap["track_info"]) => void): string` — Live-fetches full `ScriptTrackInfo` (including description, repost/comment counts, label, release date, and artist details) for a SoundCloud track ID, returns `request_id`, invokes `callback`, and emits `track_info`.
+- `resolveUrl(url: string, callback?: (result: ScriptEventMap["url_resolved"]) => void): string` — Resolves an HTTPS `soundcloud.com` / `on.soundcloud.com` track, playlist, system playlist, or user URL (rejects non-SoundCloud/insecure URLs), returns `request_id`, invokes `callback`, and emits `url_resolved`.
+- `fetchMetadata(optionsOrTrackId?: ScriptMetadataOptions | number | null, callback?: (result: ScriptEventMap["track_enrichment"]) => void): string` — Enriches the current track, a specified `trackId`, or explicit `{ artist, title, durationSecs, lyrics }` via **iTunes Search** + **LRCLIB** (clean title/artist, album, release year, genre, 600 px `mzstatic.com` artwork URL, plain lyrics, parsed LRC `synced_lyrics: ScriptSyncedLyricLine[]`, `instrumental`, and `sources`). **Requires BOTH `library:read` AND `net:fetch`** (no `@connect` domain needed — the desktop host uses a dedicated cookie-less, auth-less HTTP client with 256 KB body cap and caching). Returns `request_id`, invokes `callback`, and emits `track_enrichment`.
+
+```ts
+interface ScriptMetadataOptions {
+  trackId?: number;
+  artist?: string;
+  title?: string;
+  durationSecs?: number;
+  lyrics?: boolean; // default true
+}
+```
 
 ---
 
@@ -782,7 +872,9 @@ Scripts with `ui:actions` can bind keyboard shortcuts via `sc.ui.registerHotkey(
 - Strict `Host` validation (`127.0.0.1:<port>` or `localhost:<port>`) blocks DNS-rebinding attacks.
 - Strict `Origin` validation allows only absent, `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` (no wildcard `*` CORS).
 - All HTTP responses enforce `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **Endpoint-specific v2.0 hardening:**
+- **Endpoint-specific v2.0 / v2.1 hardening:**
+  - `GET /api/v1/tracks/<id>` & `GET /api/v1/resolve`: `resolve` accepts only HTTPS `soundcloud.com` / `www.soundcloud.com` / `m.soundcloud.com` / `on.soundcloud.com` URLs without userinfo (max 512 chars) to block SSRF; both enforce the rate limiter, a **6 s** timeout, track list capping (100), and error redaction.
+  - `GET /api/v1/metadata/current` & `GET /api/v1/metadata` (and `sc.library.fetchMetadata`): Uses a dedicated **cookie-less, auth-less** `reqwest::Client` (no SoundCloud headers or tokens ever sent to iTunes/LRCLIB), enforces a **256 KB** response body cap, **6 s** upstream / **8 s** route timeout, 128-entry FIFO cache, and upgrades artwork strictly on `https://*.mzstatic.com`. In JS scripts, `fetchMetadata` requires **both** `library:read` and `net:fetch`.
   - `GET /api/v1/artwork/current`: Validates the cached MIME type strictly against `image/jpeg`, `image/png`, and `image/webp` (rejecting all other types with `404`), served with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
   - `GET /api/v1/now-playing.txt`: Bounds `?fmt=` to **160** characters (rejecting duplicates), strips CR (`\r`), LF (`\n`), and NUL (`\0`) from both the template and track metadata to prevent header/log/text-file injection, and performs single-pass token replacement.
   - `GET /api/v1/search`: Bounds `q` to `1..=200` non-control chars, clamps `limit` to `1..=25`, enforces the command rate limiter and a **5 s** timeout, and redacts upstream errors (`502`).
@@ -821,7 +913,12 @@ Authorization: Bearer YOUR_TOKEN
 | Method | Path | Response |
 | --- | --- | --- |
 | `GET` | `/api/v1/health` | `{ "ok": true, "version": "1" }` |
-| `GET` | `/api/v1/state` | Full zero-secret `ScriptStateSnapshot` JSON (including v2.0 fields) |
+| `GET` | `/api/v1/state` | Full zero-secret `ScriptStateSnapshot` JSON (including v2.1 fields) |
+| `GET` | `/api/v1/now-playing` | Lightweight current track & playback status (`playing`, `position_secs`, `duration_secs`, `muted`, `volume`, `track`) |
+| `GET` | `/api/v1/tracks/<id>` | Live-fetch full `ScriptTrackInfo` by numeric SoundCloud track ID (`404` if not found, `6 s` timeout) |
+| `GET` | `/api/v1/resolve?url=<url>` | Resolve an HTTPS `soundcloud.com` / `on.soundcloud.com` URL (`400` on invalid/non-SoundCloud URL, `6 s` timeout) |
+| `GET` | `/api/v1/metadata/current?lyrics=0\|1` | Enrich the active track via iTunes Search + LRCLIB (clean metadata, album, year, artwork, plain & synced lyrics; `404` if idle, `8 s` timeout) |
+| `GET` | `/api/v1/metadata?artist=<a>&title=<t>&duration=<s>&lyrics=0\|1` | Enrich an arbitrary track via iTunes Search + LRCLIB (`title` required 1..=200 chars, `8 s` timeout) |
 | `GET` | `/api/v1/queue` | `{ "queue": [...], "current_index": ..., "history": [...], "shuffle_enabled": ... }` |
 | `GET` | `/api/v1/library` | `{ "likes": [...], "playlists": [...], "feed": [...] }` |
 | `GET` | `/api/v1/stats` | `{ "total_plays": ..., "total_played_ms": ..., "unique_tracks": ... }` |
@@ -831,12 +928,25 @@ Authorization: Bearer YOUR_TOKEN
 | `GET` | `/api/v1/now-playing.txt` | `text/plain; charset=utf-8` now-playing string (supports optional `?fmt=...`) |
 | `GET` | `/api/v1/search?q=<q>&limit=<n>` | Live SoundCloud search: `{ "query": "...", "tracks": [ScriptTrackInfo, ...] }` |
 | `GET` | `/api/v1/diagnostics` | Redacted numeric engine health (`CompanionDiagnosticsSnapshot`) |
-| `GET` | `/api/v1/spec` | `{ "dts": "...", "companion_api_doc": "..." }` (Script API v2.0 spec) |
+| `GET` | `/api/v1/spec` | `{ "dts": "...", "companion_api_doc": "..." }` (Script API v2.1 spec) |
 | `POST` | `/api/v1/command` | Body: single `ScriptCommand` JSON (`{ "cmd": "..." }`). Returns `{ "ok": true }`. |
 | `POST` | `/api/v1/commands` | Body: JSON array of up to **16** commands (`[{ "id"?: "...", "cmd": "..." }]`). Returns `{ "ok": true, "results": [...] }`. |
 | `GET` | `/api/v1/ws` | WebSocket upgrade (real-time events, subscriptions, and commands). |
 
-### Endpoint Details (v2.0)
+### Endpoint Details (v2.0 / v2.1)
+
+#### `GET /api/v1/now-playing`
+Returns a compact JSON payload describing the active track and transport state without pulling the full queue/library snapshot:
+`{ "playing": boolean, "position_secs": number, "duration_secs": number, "muted": boolean, "volume": number, "track": ScriptTrackInfo | null }`.
+
+#### `GET /api/v1/tracks/<id>`
+Live-fetches full SoundCloud metadata (`ScriptTrackInfo`, including v2.1 `clean_title`, `clean_artist`, redacted `description`, `reposts_count`, `comment_count`, `label_name`, `release_date`, `artist_id`, `artist_url`, `artist_avatar_url`) by positive numeric track ID. Consumes **1** rate-limit token, enforces a **6 s** timeout, and returns `400` (invalid ID), `404` (not found), `429`, `502`, `503`, or `504`.
+
+#### `GET /api/v1/resolve?url=<https_url>`
+Resolves an HTTPS URL strictly on `soundcloud.com`, `www.soundcloud.com`, `m.soundcloud.com`, or `on.soundcloud.com` (rejects userinfo, non-HTTPS, and other hosts with `400` to prevent SSRF). Returns `{ "url": "...", "resource_type": "track" | "playlist" | "system_playlist" | "user", "title": "...", "tracks": ScriptTrackInfo[] }` (capped at 100 tracks; `6 s` timeout; rate-limited).
+
+#### `GET /api/v1/metadata/current?lyrics=0|1` & `GET /api/v1/metadata?artist=<a>&title=<t>&duration=<s>&lyrics=0|1`
+Enriches either the currently playing track (`/current`, returns `404` if idle) or an explicit query (`title` required `1..=200` chars; `lyrics` defaults to `1`) concurrently via **iTunes Search** and **LRCLIB** using a cookie-less, auth-less HTTP client (`8 s` timeout, 128-entry FIFO cache, 256 KB body cap). Returns `ScriptTrackEnrichment` (`track_id`, `query_artist`, `query_title`, `matched_artist`, `matched_title`, `album`, `release_year`, `genre`, `artwork_url` upgraded to `600x600bb` on `https://*.mzstatic.com`, `plain_lyrics`, LRC-parsed `synced_lyrics`, `instrumental`, and `sources`).
 
 #### `GET /api/v1/artwork/current`
 Returns the cached cover art bytes for the currently playing track with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Only `image/jpeg`, `image/png`, and `image/webp` content types are served; returns `404 Not Found` JSON if no cover art is cached or if the cached entry is empty/unsupported. Because HTTP routes require `Authorization: Bearer`, browser overlays should `fetch()` it with the Bearer header and create a `URL.createObjectURL(blob)`.
@@ -926,7 +1036,7 @@ Executes a batch of up to **16** (`MAX_BATCH_COMMANDS`) `ScriptCommand` objects 
      }
    }
    ```
-   Supported event names: `track_changed`, `track_ended`, `playback_state_changed`, `track_progress`, `queue_changed`, `volume_changed`, `audio_settings_changed`, `audio_levels`, `dj_spoke`, `search_results`, `theme_changed`, `action_triggered`, `hotkey_triggered`, `setting_changed`.
+   Supported event names (17): `track_changed`, `track_ended`, `playback_state_changed`, `track_progress`, `queue_changed`, `volume_changed`, `audio_settings_changed`, `audio_levels`, `dj_spoke`, `search_results`, `track_info`, `url_resolved`, `track_enrichment`, `theme_changed`, `action_triggered`, `hotkey_triggered`, `setting_changed`.
 5. **To execute a command**, send any `ScriptCommand` JSON text frame (with an optional `"id"` of `1..=64` chars):
    ```json
    { "id": "req-1", "cmd": "next" }
@@ -943,7 +1053,7 @@ Executes a batch of up to **16** (`MAX_BATCH_COMMANDS`) `ScriptCommand` objects 
 
 ---
 
-## Complete `ScriptCommand` JSON Reference (All 54 Commands)
+## Complete `ScriptCommand` JSON Reference (All 57 Commands)
 
 ### Transport & Playback (16)
 | Command | JSON Payload |
@@ -978,11 +1088,14 @@ Executes a batch of up to **16** (`MAX_BATCH_COMMANDS`) `ScriptCommand` objects 
 | Set Order | `{ "cmd": "queue_set_order", "track_ids": [1, 2, 3] }` |
 | Optimize for DJ | `{ "cmd": "queue_optimize_for_dj" }` |
 
-### Library (2)
+### Library (5)
 | Command | JSON Payload |
 | --- | --- |
 | Search Library / SoundCloud | `{ "cmd": "library_search", "request_id": "req-1", "query": "synthwave", "limit": 10 }` *(`limit` optional)* |
 | Load Playlist Tracks | `{ "cmd": "library_load_playlist", "playlist_id": 789 }` |
+| Get Full Track Info | `{ "cmd": "library_get_track", "request_id": "req-2", "track_id": 123456 }` |
+| Resolve SoundCloud URL | `{ "cmd": "library_resolve_url", "request_id": "req-3", "url": "https://soundcloud.com/artist/track" }` |
+| Fetch External Metadata & Lyrics | `{ "cmd": "library_fetch_metadata", "request_id": "req-4", "track_id": 123456, "artist": "Artist", "title": "Title", "duration_secs": 215, "include_lyrics": true }` *(optional fields fall back to active track)* |
 
 ### Audio Studio (9)
 | Command | JSON Payload |
@@ -1382,6 +1495,82 @@ sc.on("hotkey_triggered", (data) => {
     sc.log("Triggered via hotkey " + data.shortcut);
   }
 });
+```
+
+## 8. Live Lyrics & Clean Track Info (`live-lyrics-and-info.js`)
+
+Included with the **Examples** button (5th starter script). Uses API v2.1 `sc.library.fetchMetadata(...)` (requires `library:read` + `net:fetch`, no `@connect` domain needed) to fetch clean album metadata and synced lyrics from iTunes Search and LRCLIB and display the active lyric line in the sidebar status badge.
+
+```js
+// @name Live Lyrics & Clean Info
+// @version 1.0.0
+// @author True Shuffle
+// @description Fetches clean album metadata and synced lyrics from iTunes and LRCLIB and shows the active line in the sidebar badge.
+// @permissions playback:read, library:read, net:fetch, ui:actions
+
+sc.ui.registerSetting("show_badge", "Show synced lyric line in sidebar", { type: "toggle" }, true);
+sc.ui.registerAction("refresh_metadata", "Fetch Track Info & Lyrics", "sidebar");
+
+let currentLines = [];
+let currentTrackId = null;
+
+function loadMetadataForCurrent() {
+  const track = sc.playback.getCurrentTrack();
+  if (!track) {
+    currentLines = [];
+    currentTrackId = null;
+    sc.ui.setStatusBadge(null);
+    return;
+  }
+  currentTrackId = track.id;
+  currentLines = [];
+  sc.library.fetchMetadata(
+    {
+      trackId: track.id,
+      artist: track.clean_artist || track.artist,
+      title: track.clean_title || track.title,
+      durationSecs: track.duration_ms > 0 ? track.duration_ms / 1000 : undefined,
+      lyrics: true,
+    },
+    (res) => {
+      if (!res || !res.enrichment || track.id !== currentTrackId) return;
+      const e = res.enrichment;
+      currentLines = Array.isArray(e.synced_lyrics) ? e.synced_lyrics : [];
+      const summary = [
+        e.matched_artist || e.query_artist,
+        e.matched_title || e.query_title,
+        e.album ? "(" + e.album + (e.release_year ? ", " + e.release_year : "") + ")" : null,
+      ]
+        .filter(Boolean)
+        .join(" - ");
+      if (summary) sc.ui.toast(summary);
+      if (currentLines.length === 0) {
+        sc.ui.setStatusBadge(e.instrumental ? "Instrumental" : null);
+      }
+    },
+  );
+}
+
+sc.on("track_changed", () => loadMetadataForCurrent());
+
+sc.on("track_progress", (data) => {
+  if (sc.ui.getSetting("show_badge") === false || currentLines.length === 0) {
+    return;
+  }
+  const pos = data.position_secs || 0;
+  let active = null;
+  for (let i = 0; i < currentLines.length; i++) {
+    if (currentLines[i].time_secs <= pos) active = currentLines[i].text;
+    else break;
+  }
+  sc.ui.setStatusBadge(active ? active.slice(0, 48) : null);
+});
+
+sc.on("action_triggered", (data) => {
+  if (data && data.action_id === "refresh_metadata") loadMetadataForCurrent();
+});
+
+loadMetadataForCurrent();
 ```
 
 ---
@@ -1840,4 +2029,45 @@ print(send_batch([
     {"id": "toast", "cmd": "show_toast", "message": "Connected from Python"},
     {"id": "badge", "cmd": "set_status_badge", "text": "PY"},
 ]))
+```
+
+## 6. Live Metadata, Resolve & Synced Lyrics (Companion API v2.1)
+
+Fetch clean track metadata, album/year, 600 px artwork, and LRC-parsed synced lyrics without maintaining SoundCloud cookies or external API keys:
+
+### curl
+```bash
+# Compact current playback + full ScriptTrackInfo (clean_title, clean_artist, counts, label)
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/now-playing
+
+# Enrich currently playing track via iTunes Search + LRCLIB (pass ?lyrics=0 to skip lyrics)
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/metadata/current
+
+# Lookup an arbitrary SoundCloud track ID or resolve a SoundCloud URL
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  http://127.0.0.1:38471/api/v1/tracks/123456789
+
+curl -sS -H "Authorization: Bearer YOUR_TOKEN" \
+  "http://127.0.0.1:38471/api/v1/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Ftrack"
+```
+
+### Python Synced Lyrics Ticker
+```python
+import time
+
+np = get_json("/api/v1/now-playing")
+meta = get_json("/api/v1/metadata/current?lyrics=1")
+pos = np.get("position_secs", 0.0)
+lines = meta.get("synced_lyrics", [])
+active = ""
+for entry in lines:
+    if entry["time_secs"] <= pos:
+        active = entry["text"]
+    else:
+        break
+print(f"{meta.get('matched_artist') or meta['query_artist']} — {meta.get('matched_title') or meta['query_title']}")
+print("Album:", meta.get("album"), meta.get("release_year"))
+print("Current line:", active or ("(Instrumental)" if meta.get("instrumental") else "(No synced lyrics)"))
 ```

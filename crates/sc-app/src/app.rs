@@ -21,15 +21,16 @@ use sc_model::{
     AppLanguage, AppSettings, AutoLevelStats, CrossfadeCurve, CrossfadePreset, DjArchetype,
     DjTalkFrequency, DjVoiceId, DjVoiceModel, DrmPolicy, EqSettings, ListeningSummary, Playlist,
     ResolvedResource, SavedEqPreset, StreamPreference, ThemeMode, TopTrackStat, Track, UserProfile,
-    builtin_crossfade_presets, builtin_eq_presets,
+    builtin_crossfade_presets, builtin_eq_presets, parse_clean_track_metadata,
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
 use sc_scripts::protocol::{
-    ActionLocation, CompanionArtwork, CompanionDiagnosticsSnapshot, CompanionSearchRequest,
-    ScriptAudioLevels, ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEqPresetInfo,
-    ScriptEvent, ScriptManagerUiSnapshot, ScriptPlaylistInfo, ScriptSettingKind,
-    ScriptSettingValue, ScriptStateSnapshot, ScriptStatsInfo, ScriptTopTrackStat, ScriptTrackInfo,
-    validate_script_shortcut,
+    ActionLocation, CompanionArtwork, CompanionDiagnosticsSnapshot, CompanionLookupKind,
+    CompanionLookupRequest, CompanionLookupResult, CompanionSearchRequest, ScriptAudioLevels,
+    ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEqPresetInfo, ScriptEvent,
+    ScriptManagerUiSnapshot, ScriptPlaylistInfo, ScriptSettingKind, ScriptSettingValue,
+    ScriptStateSnapshot, ScriptStatsInfo, ScriptTopTrackStat, ScriptTrackEnrichment,
+    ScriptTrackInfo, is_valid_soundcloud_resolve_url, validate_script_shortcut,
 };
 use sc_scripts::runtime::{ScriptManagerHandle, install_example_scripts};
 use sc_scripts::server::{CompanionServerExtras, CompanionServerHandle, generate_api_token};
@@ -568,6 +569,20 @@ pub enum Message {
         query: String,
         result: Result<Vec<Track>, String>,
     },
+    ScriptTrackInfoFinished {
+        request_id: String,
+        track_id: u64,
+        result: Result<Track, String>,
+    },
+    ScriptUrlResolvedFinished {
+        request_id: String,
+        url: String,
+        result: Result<(String, String, Vec<Track>), String>,
+    },
+    ScriptEnrichmentFinished {
+        request_id: String,
+        result: Result<ScriptTrackEnrichment, String>,
+    },
     ScriptPlaylistLoaded {
         playlist_id: u64,
         result: Result<Playlist, String>,
@@ -723,7 +738,7 @@ fn handle_app_event(
             Some(Message::ClearQueueSearchOrNotice)
         }
         keyboard::Key::Named(keyboard::key::Named::F11)
-            if !primary && !alt && !modifiers.shift() && !repeat =>
+            if !primary && !modifiers.control() && !alt && !modifiers.shift() && !repeat =>
         {
             Some(Message::ToggleFullscreenWindow)
         }
@@ -907,6 +922,10 @@ pub struct App {
     companion_diagnostics: Arc<std::sync::RwLock<CompanionDiagnosticsSnapshot>>,
     companion_search_tx: tokio::sync::mpsc::UnboundedSender<CompanionSearchRequest>,
     companion_search_rx: Option<tokio::sync::mpsc::UnboundedReceiver<CompanionSearchRequest>>,
+    companion_lookup_tx: tokio::sync::mpsc::UnboundedSender<CompanionLookupRequest>,
+    companion_lookup_rx: Option<tokio::sync::mpsc::UnboundedReceiver<CompanionLookupRequest>>,
+    enrichment_cache: Arc<tokio::sync::Mutex<crate::metadata::EnrichmentCache>>,
+    external_http: reqwest::Client,
     script_search_cache: Arc<Mutex<VecDeque<Track>>>,
     script_loading_playlists: HashSet<u64>,
     companion_server: Option<CompanionServerHandle>,
@@ -1021,6 +1040,11 @@ impl App {
         let (script_event_tx, _) = tokio::sync::broadcast::channel(128);
         let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (companion_search_tx, companion_search_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (companion_lookup_tx, companion_lookup_rx) = tokio::sync::mpsc::unbounded_channel();
+        let enrichment_cache = Arc::new(tokio::sync::Mutex::new(
+            crate::metadata::EnrichmentCache::default(),
+        ));
+        let external_http = crate::metadata::build_external_http_client();
         let companion_artwork = Arc::new(std::sync::RwLock::new(None));
         let companion_diagnostics = Arc::new(std::sync::RwLock::new(
             CompanionDiagnosticsSnapshot {
@@ -1167,6 +1191,10 @@ impl App {
             companion_diagnostics,
             companion_search_tx,
             companion_search_rx: Some(companion_search_rx),
+            companion_lookup_tx,
+            companion_lookup_rx: Some(companion_lookup_rx),
+            enrichment_cache,
+            external_http,
             script_search_cache,
             script_loading_playlists: HashSet::new(),
             companion_server: None,
@@ -1476,6 +1504,31 @@ impl App {
                                     cache_script_search_tracks(&cache_clone, items);
                                     Ok(infos)
                                 }
+                                .await;
+                                let _ = req.reply_tx.send(res);
+                            });
+                        }
+                    });
+                }
+                if let Some(mut lookup_rx) = self.companion_lookup_rx.take() {
+                    let search_cache = Arc::clone(&self.script_search_cache);
+                    let enrichment_cache = Arc::clone(&self.enrichment_cache);
+                    let external_http = self.external_http.clone();
+                    handle.spawn(async move {
+                        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                        while let Some(req) = lookup_rx.recv().await {
+                            let sem_clone = Arc::clone(&sem);
+                            let cache_clone = Arc::clone(&search_cache);
+                            let enrich_clone = Arc::clone(&enrichment_cache);
+                            let http_clone = external_http.clone();
+                            tokio::spawn(async move {
+                                let _permit = sem_clone.acquire_owned().await.ok();
+                                let res = handle_companion_lookup(
+                                    req.kind,
+                                    &cache_clone,
+                                    &enrich_clone,
+                                    &http_clone,
+                                )
                                 .await;
                                 let _ = req.reply_tx.send(res);
                             });
@@ -4274,6 +4327,80 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ScriptTrackInfoFinished {
+                request_id,
+                track_id,
+                result,
+            } => {
+                let (track, error) = match result {
+                    Ok(item) => {
+                        let info = track_to_script_info(&item);
+                        cache_script_search_tracks(&self.script_search_cache, vec![item]);
+                        (Some(info), None)
+                    }
+                    Err(err) => {
+                        let redacted = crate::diagnostics::redact_secrets(&err);
+                        crate::diagnostics::warn(
+                            "scripts",
+                            format!("library_get_track id={track_id} failed: {redacted}"),
+                        );
+                        (None, Some(redacted))
+                    }
+                };
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.emit_script_event_only(ScriptEvent::TrackInfo {
+                        request_id,
+                        track,
+                        error,
+                    });
+                }
+                Task::none()
+            }
+            Message::ScriptUrlResolvedFinished {
+                request_id,
+                url,
+                result,
+            } => {
+                let (resource_type, title, tracks, error) = match result {
+                    Ok((res_type, res_title, items)) => {
+                        let infos: Vec<ScriptTrackInfo> =
+                            items.iter().map(track_to_script_info).collect();
+                        cache_script_search_tracks(&self.script_search_cache, items);
+                        (Some(res_type), Some(res_title), infos, None)
+                    }
+                    Err(err) => (
+                        None,
+                        None,
+                        Vec::new(),
+                        Some(crate::diagnostics::redact_secrets(&err)),
+                    ),
+                };
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.emit_script_event_only(ScriptEvent::UrlResolved {
+                        request_id,
+                        url,
+                        resource_type,
+                        title,
+                        tracks,
+                        error,
+                    });
+                }
+                Task::none()
+            }
+            Message::ScriptEnrichmentFinished { request_id, result } => {
+                let (enrichment, error) = match result {
+                    Ok(info) => (Some(info), None),
+                    Err(err) => (None, Some(crate::diagnostics::redact_secrets(&err))),
+                };
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.emit_script_event_only(ScriptEvent::TrackEnrichment {
+                        request_id,
+                        enrichment,
+                        error,
+                    });
+                }
+                Task::none()
+            }
             Message::ScriptPlaylistLoaded {
                 playlist_id,
                 result,
@@ -5402,6 +5529,7 @@ impl App {
             artwork: Arc::clone(&self.companion_artwork),
             diagnostics: Arc::clone(&self.companion_diagnostics),
             search_tx: Some(self.companion_search_tx.clone()),
+            lookup_tx: Some(self.companion_lookup_tx.clone()),
         };
         let mut last_err = None;
         for attempt in 0..5 {
@@ -5766,6 +5894,163 @@ impl App {
                     },
                     move |result| Message::ScriptPlaylistLoaded {
                         playlist_id,
+                        result,
+                    },
+                )
+            }
+            ScriptCommand::LibraryGetTrack {
+                request_id,
+                track_id,
+            } => {
+                let req_id = clip_chars(request_id.trim(), 128);
+                if track_id == 0 {
+                    self.emit_script_event_only(ScriptEvent::TrackInfo {
+                        request_id: req_id,
+                        track: None,
+                        error: Some("track_id must be a positive integer".to_string()),
+                    });
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] library_get_track id={track_id}"
+                ));
+                Task::perform(
+                    fetch_sc_track_by_id(track_id),
+                    move |result| Message::ScriptTrackInfoFinished {
+                        request_id: req_id,
+                        track_id,
+                        result,
+                    },
+                )
+            }
+            ScriptCommand::LibraryResolveUrl { request_id, url } => {
+                let req_id = clip_chars(request_id.trim(), 128);
+                let trimmed = clip_chars(url.trim(), 512);
+                if !is_valid_soundcloud_resolve_url(&trimmed) {
+                    self.emit_script_event_only(ScriptEvent::UrlResolved {
+                        request_id: req_id,
+                        url: trimmed,
+                        resource_type: None,
+                        title: None,
+                        tracks: Vec::new(),
+                        error: Some("invalid SoundCloud HTTPS URL".to_string()),
+                    });
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!("[{source}] library_resolve_url"));
+                let url_for_task = trimmed.clone();
+                Task::perform(
+                    resolve_sc_url_summary(url_for_task),
+                    move |result| Message::ScriptUrlResolvedFinished {
+                        request_id: req_id,
+                        url: trimmed,
+                        result,
+                    },
+                )
+            }
+            ScriptCommand::LibraryFetchMetadata {
+                request_id,
+                track_id,
+                artist,
+                title,
+                duration_secs,
+                include_lyrics,
+            } => {
+                let req_id = clip_chars(request_id.trim(), 128);
+                let explicit_artist = artist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_chars(s, 200));
+                let explicit_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_chars(s, 300));
+                let explicit_dur =
+                    duration_secs.filter(|d| d.is_finite() && *d > 0.0 && *d <= 86_400.0);
+
+                let local_track = if explicit_title.is_none() {
+                    if let Some(id) = track_id {
+                        self.find_known_track(id)
+                    } else {
+                        self.queue.current_track().cloned()
+                    }
+                } else {
+                    None
+                };
+
+                let needs_remote_track = explicit_title.is_none() && local_track.is_none();
+                let resolved_track_id = track_id.or_else(|| local_track.as_ref().map(|t| t.id));
+                let resolved_artist = explicit_artist.unwrap_or_else(|| {
+                    local_track
+                        .as_ref()
+                        .map(|t| t.artist_name().to_string())
+                        .unwrap_or_default()
+                });
+                let resolved_title = explicit_title.unwrap_or_else(|| {
+                    local_track
+                        .as_ref()
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default()
+                });
+                let resolved_dur = explicit_dur.or_else(|| {
+                    local_track
+                        .as_ref()
+                        .filter(|t| t.duration > 0)
+                        .map(|t| t.duration as f64 / 1000.0)
+                });
+
+                if resolved_title.is_empty() && !(needs_remote_track && resolved_track_id.is_some())
+                {
+                    self.emit_script_event_only(ScriptEvent::TrackEnrichment {
+                        request_id: req_id,
+                        enrichment: None,
+                        error: Some(
+                            "no track playing and no title/track_id supplied".to_string(),
+                        ),
+                    });
+                    return Task::none();
+                }
+
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] library_fetch_metadata lyrics={include_lyrics}"
+                ));
+                let external_http = self.external_http.clone();
+                let enrichment_cache = Arc::clone(&self.enrichment_cache);
+                let search_cache = Arc::clone(&self.script_search_cache);
+                Task::perform(
+                    async move {
+                        let (artist_q, title_q, dur_q) = if needs_remote_track {
+                            let id = resolved_track_id.unwrap_or(0);
+                            let track = fetch_sc_track_by_id(id).await?;
+                            let a = if resolved_artist.is_empty() {
+                                track.artist_name().to_string()
+                            } else {
+                                resolved_artist
+                            };
+                            let t = track.title.clone();
+                            let d = resolved_dur.or_else(|| {
+                                (track.duration > 0).then_some(track.duration as f64 / 1000.0)
+                            });
+                            cache_script_search_tracks(&search_cache, vec![track]);
+                            (a, t, d)
+                        } else {
+                            (resolved_artist, resolved_title, resolved_dur)
+                        };
+                        fetch_enrichment_cached(
+                            &external_http,
+                            &enrichment_cache,
+                            &artist_q,
+                            &title_q,
+                            dur_q,
+                            include_lyrics,
+                            resolved_track_id,
+                        )
+                        .await
+                    },
+                    move |result| Message::ScriptEnrichmentFinished {
+                        request_id: req_id,
                         result,
                     },
                 )
@@ -14441,6 +14726,123 @@ fn cache_script_search_tracks(cache: &Arc<Mutex<VecDeque<Track>>>, tracks: Vec<T
     }
 }
 
+async fn fetch_sc_track_by_id(track_id: u64) -> Result<Track, String> {
+    if track_id == 0 {
+        return Err("track_id must be a positive integer".to_string());
+    }
+    let mut client = ScClient::new(KeyringCredentialStore::default())
+        .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
+    let tracks = client
+        .fetch_tracks_batch(&[track_id])
+        .await
+        .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
+    tracks
+        .into_iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| "track not found".to_string())
+}
+
+async fn resolve_sc_url_summary(url: String) -> Result<(String, String, Vec<Track>), String> {
+    if !is_valid_soundcloud_resolve_url(&url) {
+        return Err("invalid SoundCloud HTTPS URL".to_string());
+    }
+    let mut client = ScClient::new(KeyringCredentialStore::default())
+        .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
+    let resource = client
+        .resolve_url(&url)
+        .await
+        .map_err(|e| crate::diagnostics::redact_secrets(&e.to_string()))?;
+    let (resource_type, title, mut tracks) = match resource {
+        ResolvedResource::Track(track) => ("track".to_string(), track.title.clone(), vec![track]),
+        ResolvedResource::Playlist(pl) => ("playlist".to_string(), pl.title, pl.tracks),
+        ResolvedResource::SystemPlaylist(pl) => {
+            ("system_playlist".to_string(), pl.title, pl.tracks)
+        }
+        ResolvedResource::User(user) => {
+            let tracks = client
+                .fetch_user_tracks_page(user.id, None, 25)
+                .await
+                .map(|p| p.items)
+                .unwrap_or_default();
+            ("user".to_string(), user.username, tracks)
+        }
+    };
+    tracks.truncate(100);
+    Ok((resource_type, title, tracks))
+}
+
+async fn fetch_enrichment_cached(
+    external_http: &reqwest::Client,
+    cache: &Arc<tokio::sync::Mutex<crate::metadata::EnrichmentCache>>,
+    artist: &str,
+    title: &str,
+    duration_secs: Option<f64>,
+    include_lyrics: bool,
+    track_id: Option<u64>,
+) -> Result<ScriptTrackEnrichment, String> {
+    let key = crate::metadata::EnrichmentCache::cache_key(artist, title, include_lyrics);
+    if let Some(mut cached) = cache.lock().await.get(&key) {
+        cached.track_id = track_id;
+        return Ok(cached);
+    }
+    let enrichment = crate::metadata::fetch_external_enrichment(
+        external_http,
+        artist,
+        title,
+        duration_secs,
+        include_lyrics,
+        track_id,
+    )
+    .await?;
+    cache.lock().await.insert(key, enrichment.clone());
+    Ok(enrichment)
+}
+
+async fn handle_companion_lookup(
+    kind: CompanionLookupKind,
+    search_cache: &Arc<Mutex<VecDeque<Track>>>,
+    enrichment_cache: &Arc<tokio::sync::Mutex<crate::metadata::EnrichmentCache>>,
+    external_http: &reqwest::Client,
+) -> Result<CompanionLookupResult, String> {
+    match kind {
+        CompanionLookupKind::TrackById { track_id } => {
+            let track = fetch_sc_track_by_id(track_id).await?;
+            let info = track_to_script_info(&track);
+            cache_script_search_tracks(search_cache, vec![track]);
+            Ok(CompanionLookupResult::Track { track: info })
+        }
+        CompanionLookupKind::ResolveUrl { url } => {
+            let (resource_type, title, tracks) = resolve_sc_url_summary(url).await?;
+            let infos: Vec<ScriptTrackInfo> = tracks.iter().map(track_to_script_info).collect();
+            cache_script_search_tracks(search_cache, tracks);
+            Ok(CompanionLookupResult::Resolved {
+                resource_type,
+                title,
+                tracks: infos,
+            })
+        }
+        CompanionLookupKind::EnrichTrack {
+            track_id,
+            artist,
+            title,
+            duration_secs,
+            include_lyrics,
+        } => {
+            let enrichment = fetch_enrichment_cached(
+                external_http,
+                enrichment_cache,
+                &artist,
+                &title,
+                duration_secs,
+                include_lyrics,
+                track_id,
+            )
+            .await?;
+            Ok(CompanionLookupResult::Enrichment { enrichment })
+        }
+    }
+}
+
 fn detect_companion_image_content_type(data: &[u8]) -> Option<&'static str> {
     if data.len() < 12 {
         return None;
@@ -14762,10 +15164,42 @@ fn track_to_script_info(track: &Track) -> ScriptTrackInfo {
         .waveform_url
         .as_deref()
         .and_then(sanitize_https_url_strip_query);
+    let artist = track.artist_name().to_string();
+    let parsed = parse_clean_track_metadata(&track.title, &artist);
+    let description = track
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clip_chars(&crate::diagnostics::redact_secrets(s), 4_000));
+    let label_name = track
+        .label_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clip_chars(s, 256));
+    let release_date = track
+        .release_date
+        .as_deref()
+        .or(track.display_date.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let artist_id = track.user.as_ref().map(|u| u.id).filter(|&id| id > 0);
+    let artist_url = track
+        .user
+        .as_ref()
+        .map(|u| sanitize_public_url(&u.permalink_url))
+        .filter(|s| !s.is_empty());
+    let artist_avatar_url = track
+        .user
+        .as_ref()
+        .and_then(|u| u.avatar_url.as_deref())
+        .and_then(sanitize_https_url_strip_query);
     ScriptTrackInfo {
         id: track.id,
         title: track.title.clone(),
-        artist: track.artist_name().to_string(),
+        artist,
         duration_ms: track.duration,
         permalink_url: sanitize_public_url(&track.permalink_url),
         artwork_url,
@@ -14777,6 +15211,16 @@ fn track_to_script_info(track: &Track) -> ScriptTrackInfo {
         tags: track.parsed_tags(),
         created_at: track.created_at.clone(),
         waveform_url,
+        clean_title: parsed.clean_title,
+        clean_artist: parsed.clean_artist,
+        description,
+        reposts_count: track.reposts_count,
+        comment_count: track.comment_count,
+        label_name,
+        release_date,
+        artist_id,
+        artist_url,
+        artist_avatar_url,
     }
 }
 
@@ -15114,7 +15558,7 @@ mod tests {
     fn track_to_script_info_populates_v2_metadata_and_strips_query() {
         let track = Track {
             id: 99,
-            title: "Midnight Run".to_string(),
+            title: "Artist X - Midnight Run (Free Download)".to_string(),
             duration: 215_000,
             permalink_url: "https://soundcloud.com/dj/midnight-run".to_string(),
             waveform_url: Some("https://wave.sndcdn.com/abc.json?token=secret".to_string()),
@@ -15123,6 +15567,17 @@ mod tests {
             bpm: Some(124.5),
             playback_count: Some(12_345),
             likes_count: Some(678),
+            description: Some("Contact bearer supersecretvalue1234567890".to_string()),
+            reposts_count: Some(42),
+            comment_count: Some(19),
+            label_name: Some("Nightwave Records".to_string()),
+            release_date: Some("2026-01-10T00:00:00Z".to_string()),
+            user: Some(sc_model::TrackUser {
+                id: 777,
+                username: "Uploader".to_string(),
+                permalink_url: "https://soundcloud.com/uploader?utm=1".to_string(),
+                avatar_url: Some("https://i1.sndcdn.com/avatars-abc.jpg?token=hide".to_string()),
+            }),
             ..Default::default()
         };
         let info = track_to_script_info(&track);
@@ -15135,6 +15590,23 @@ mod tests {
         assert_eq!(info.bpm, Some(124.5));
         assert_eq!(info.playback_count, Some(12_345));
         assert_eq!(info.likes_count, Some(678));
+        assert_eq!(info.clean_artist, "Artist X");
+        assert_eq!(info.clean_title, "Midnight Run");
+        assert_eq!(info.reposts_count, Some(42));
+        assert_eq!(info.comment_count, Some(19));
+        assert_eq!(info.label_name.as_deref(), Some("Nightwave Records"));
+        assert_eq!(info.release_date.as_deref(), Some("2026-01-10T00:00:00Z"));
+        assert_eq!(info.artist_id, Some(777));
+        assert_eq!(
+            info.artist_url.as_deref(),
+            Some("https://soundcloud.com/uploader")
+        );
+        assert_eq!(
+            info.artist_avatar_url.as_deref(),
+            Some("https://i1.sndcdn.com/avatars-abc.jpg")
+        );
+        let desc = info.description.as_deref().unwrap_or("");
+        assert!(!desc.contains("supersecretvalue1234567890"));
 
         let bad_bpm = Track {
             bpm: Some(f32::NAN),
@@ -15418,6 +15890,7 @@ mod tests {
         let (script_event_tx, _) = tokio::sync::broadcast::channel(16);
         let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (companion_search_tx, companion_search_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (companion_lookup_tx, companion_lookup_rx) = tokio::sync::mpsc::unbounded_channel();
         let initial_script_eq = compute_script_eq_info(&settings);
         let initial_script_crossfade = compute_script_crossfade_info(&settings, None, None);
         let initial_script_auto_level = settings.auto_level_enabled;
@@ -15556,6 +16029,12 @@ mod tests {
             )),
             companion_search_tx,
             companion_search_rx: Some(companion_search_rx),
+            companion_lookup_tx,
+            companion_lookup_rx: Some(companion_lookup_rx),
+            enrichment_cache: Arc::new(tokio::sync::Mutex::new(
+                crate::metadata::EnrichmentCache::default(),
+            )),
+            external_http: crate::metadata::build_external_http_client(),
             script_search_cache: Arc::new(Mutex::new(VecDeque::new())),
             script_loading_playlists: HashSet::new(),
             companion_server: None,

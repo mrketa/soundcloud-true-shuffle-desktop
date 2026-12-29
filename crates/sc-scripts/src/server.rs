@@ -17,8 +17,9 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::protocol::{
-    CompanionArtwork, CompanionDiagnosticsSnapshot, CompanionSearchRequest, ScriptCommand,
-    ScriptEvent, ScriptStateSnapshot,
+    CompanionArtwork, CompanionDiagnosticsSnapshot, CompanionLookupKind, CompanionLookupRequest,
+    CompanionLookupResult, CompanionSearchRequest, ScriptCommand, ScriptEvent,
+    ScriptStateSnapshot, is_valid_soundcloud_resolve_url,
 };
 use crate::spec::{COMPANION_API_DOC, SCRIPT_API_DTS};
 
@@ -33,6 +34,8 @@ const MAX_HEADER_COUNT: usize = 64;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(6);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(8);
 const MIN_TOKEN_LEN: usize = 16;
 const MAX_NOW_PLAYING_FMT_CHARS: usize = 160;
 const MAX_SEARCH_QUERY_CHARS: usize = 200;
@@ -145,6 +148,7 @@ pub struct CompanionServerExtras {
     pub artwork: Arc<RwLock<Option<CompanionArtwork>>>,
     pub diagnostics: Arc<RwLock<CompanionDiagnosticsSnapshot>>,
     pub search_tx: Option<mpsc::UnboundedSender<CompanionSearchRequest>>,
+    pub lookup_tx: Option<mpsc::UnboundedSender<CompanionLookupRequest>>,
 }
 
 struct ServerContext {
@@ -156,6 +160,7 @@ struct ServerContext {
     artwork: Arc<RwLock<Option<CompanionArtwork>>>,
     diagnostics: Arc<RwLock<CompanionDiagnosticsSnapshot>>,
     search_tx: Option<mpsc::UnboundedSender<CompanionSearchRequest>>,
+    lookup_tx: Option<mpsc::UnboundedSender<CompanionLookupRequest>>,
     search_timeout: Duration,
     rate_limiter: RateLimiter,
 }
@@ -257,6 +262,7 @@ impl CompanionServerHandle {
             artwork: extras.artwork,
             diagnostics: extras.diagnostics,
             search_tx: extras.search_tx,
+            lookup_tx: extras.lookup_tx,
             search_timeout,
             rate_limiter: RateLimiter::new(),
         });
@@ -798,6 +804,124 @@ fn parse_search_query(query: Option<&str>) -> Result<(String, usize), &'static s
     Ok((trimmed.to_string(), limit))
 }
 
+fn parse_resolve_query(query: Option<&str>) -> Result<String, &'static str> {
+    let Some(query) = query else {
+        return Err("missing required query parameter 'url'");
+    };
+    let mut url_val: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "url" {
+            if url_val.is_some() {
+                return Err("duplicate query parameter 'url'");
+            }
+            url_val = Some(v.into_owned());
+        }
+    }
+    let raw = url_val.ok_or("missing required query parameter 'url'")?;
+    if !is_valid_soundcloud_resolve_url(&raw) {
+        return Err("query parameter 'url' must be a valid https://soundcloud.com URL");
+    }
+    Ok(raw.trim().to_string())
+}
+
+fn parse_lyrics_flag(query: Option<&str>) -> Result<bool, &'static str> {
+    let Some(query) = query else {
+        return Ok(true);
+    };
+    let mut val: Option<bool> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "lyrics" {
+            if val.is_some() {
+                return Err("duplicate query parameter 'lyrics'");
+            }
+            val = match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => Some(true),
+                "0" | "false" | "no" => Some(false),
+                _ => return Err("invalid query parameter 'lyrics'"),
+            };
+        }
+    }
+    Ok(val.unwrap_or(true))
+}
+
+fn parse_metadata_query(
+    query: Option<&str>,
+) -> Result<(String, String, Option<f64>, bool), &'static str> {
+    let Some(query) = query else {
+        return Err("missing required query parameter 'title'");
+    };
+    let mut artist: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut duration: Option<f64> = None;
+    let mut lyrics: Option<bool> = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "artist" => {
+                if artist.is_some() {
+                    return Err("duplicate query parameter 'artist'");
+                }
+                let s = v.into_owned();
+                if s.chars().count() > 160 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err("query parameter 'artist' must be 0..=160 printable chars");
+                }
+                artist = Some(s.trim().to_string());
+            }
+            "title" => {
+                if title.is_some() {
+                    return Err("duplicate query parameter 'title'");
+                }
+                let s = v.into_owned();
+                if s.chars().count() > 200 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err("query parameter 'title' must be 1..=200 printable chars");
+                }
+                title = Some(s.trim().to_string());
+            }
+            "duration" => {
+                if duration.is_some() {
+                    return Err("duplicate query parameter 'duration'");
+                }
+                let parsed: f64 = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| "invalid query parameter 'duration'")?;
+                if !parsed.is_finite() || parsed <= 0.0 || parsed > 86_400.0 {
+                    return Err("query parameter 'duration' out of range");
+                }
+                duration = Some(parsed);
+            }
+            "lyrics" => {
+                if lyrics.is_some() {
+                    return Err("duplicate query parameter 'lyrics'");
+                }
+                lyrics = match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" => Some(true),
+                    "0" | "false" | "no" => Some(false),
+                    _ => return Err("invalid query parameter 'lyrics'"),
+                };
+            }
+            _ => {}
+        }
+    }
+    let clean_title = title
+        .filter(|s| !s.is_empty())
+        .ok_or("missing required query parameter 'title'")?;
+    Ok((
+        artist.unwrap_or_default(),
+        clean_title,
+        duration,
+        lyrics.unwrap_or(true),
+    ))
+}
+
+fn parse_track_id_path(path: &str) -> Option<u64> {
+    let rest = path.strip_prefix("/api/v1/tracks/")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id: u64 = rest.parse().ok()?;
+    (id > 0).then_some(id)
+}
+
 fn extract_optional_id(
     map: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<String>, &'static str> {
@@ -1116,6 +1240,22 @@ async fn handle_connection(
             let mut s = reader.into_inner();
             write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
         }
+        ("GET", "/api/v1/now-playing") => {
+            let body = {
+                let state = ctx.shared_state.read().unwrap_or_else(|e| e.into_inner());
+                serde_json::to_vec(&json!({
+                    "playing": state.playing,
+                    "position_secs": state.position_secs,
+                    "duration_secs": state.duration_secs,
+                    "muted": state.muted,
+                    "volume": state.volume,
+                    "track": state.current_track,
+                }))
+                .unwrap_or_default()
+            };
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+        }
         ("GET", "/api/v1/queue") => {
             let body = {
                 let state = ctx.shared_state.read().unwrap_or_else(|e| e.into_inner());
@@ -1333,6 +1473,493 @@ async fn handle_connection(
                 }
             }
         }
+        ("GET", path) if path.starts_with("/api/v1/tracks/") => {
+            let Some(track_id) = parse_track_id_path(path) else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    400,
+                    "Bad Request",
+                    origin,
+                    false,
+                    "invalid track id",
+                )
+                .await;
+                return;
+            };
+            if !ctx.rate_limiter.allow() {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    origin,
+                    false,
+                    "rate limit exceeded",
+                )
+                .await;
+                return;
+            }
+            let Some(lookup_tx) = ctx.lookup_tx.as_ref() else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "lookup bridge unavailable",
+                )
+                .await;
+                return;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if lookup_tx
+                .send(CompanionLookupRequest {
+                    kind: CompanionLookupKind::TrackById { track_id },
+                    reply_tx,
+                })
+                .is_err()
+            {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "lookup bridge unavailable",
+                )
+                .await;
+                return;
+            }
+            let res = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                res = timeout(LOOKUP_TIMEOUT, reply_rx) => res,
+            };
+            let mut s = reader.into_inner();
+            match res {
+                Ok(Ok(Ok(CompanionLookupResult::Track { track }))) => {
+                    let body = serde_json::to_vec(&track).unwrap_or_default();
+                    write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+                }
+                Ok(Ok(Err(msg))) if msg.to_ascii_lowercase().contains("not found") => {
+                    send_json_error(&mut s, 404, "Not Found", origin, false, "track not found")
+                        .await;
+                }
+                Ok(Ok(Err(_))) => {
+                    send_json_error(
+                        &mut s,
+                        502,
+                        "Bad Gateway",
+                        origin,
+                        false,
+                        "track lookup failed",
+                    )
+                    .await;
+                }
+                Ok(Ok(Ok(_))) => {
+                    send_json_error(
+                        &mut s,
+                        502,
+                        "Bad Gateway",
+                        origin,
+                        false,
+                        "unexpected lookup response",
+                    )
+                    .await;
+                }
+                Ok(Err(_)) => {
+                    send_json_error(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        origin,
+                        false,
+                        "lookup bridge unavailable",
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_json_error(
+                        &mut s,
+                        504,
+                        "Gateway Timeout",
+                        origin,
+                        false,
+                        "track lookup timed out",
+                    )
+                    .await;
+                }
+            }
+        }
+        ("GET", "/api/v1/resolve") => {
+            let url = match parse_resolve_query(head.query.as_deref()) {
+                Ok(u) => u,
+                Err(msg) => {
+                    let mut s = reader.into_inner();
+                    send_json_error(&mut s, 400, "Bad Request", origin, false, msg).await;
+                    return;
+                }
+            };
+            if !ctx.rate_limiter.allow() {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    origin,
+                    false,
+                    "rate limit exceeded",
+                )
+                .await;
+                return;
+            }
+            let Some(lookup_tx) = ctx.lookup_tx.as_ref() else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "lookup bridge unavailable",
+                )
+                .await;
+                return;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if lookup_tx
+                .send(CompanionLookupRequest {
+                    kind: CompanionLookupKind::ResolveUrl { url: url.clone() },
+                    reply_tx,
+                })
+                .is_err()
+            {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "lookup bridge unavailable",
+                )
+                .await;
+                return;
+            }
+            let res = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                res = timeout(LOOKUP_TIMEOUT, reply_rx) => res,
+            };
+            let mut s = reader.into_inner();
+            match res {
+                Ok(Ok(Ok(CompanionLookupResult::Resolved {
+                    resource_type,
+                    title,
+                    tracks,
+                }))) => {
+                    let body = serde_json::to_vec(&json!({
+                        "url": url,
+                        "resource_type": resource_type,
+                        "title": title,
+                        "tracks": tracks,
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+                }
+                Ok(Ok(Err(msg))) if msg.to_ascii_lowercase().contains("not found") => {
+                    send_json_error(
+                        &mut s,
+                        404,
+                        "Not Found",
+                        origin,
+                        false,
+                        "resource not found",
+                    )
+                    .await;
+                }
+                Ok(Ok(Err(_))) | Ok(Ok(Ok(_))) => {
+                    send_json_error(&mut s, 502, "Bad Gateway", origin, false, "resolve failed")
+                        .await;
+                }
+                Ok(Err(_)) => {
+                    send_json_error(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        origin,
+                        false,
+                        "lookup bridge unavailable",
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_json_error(
+                        &mut s,
+                        504,
+                        "Gateway Timeout",
+                        origin,
+                        false,
+                        "resolve timed out",
+                    )
+                    .await;
+                }
+            }
+        }
+        ("GET", "/api/v1/metadata/current") => {
+            let include_lyrics = match parse_lyrics_flag(head.query.as_deref()) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let mut s = reader.into_inner();
+                    send_json_error(&mut s, 400, "Bad Request", origin, false, msg).await;
+                    return;
+                }
+            };
+            let cur = {
+                let state = ctx.shared_state.read().unwrap_or_else(|e| e.into_inner());
+                state.current_track.clone()
+            };
+            let Some(track) = cur else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    404,
+                    "Not Found",
+                    origin,
+                    false,
+                    "no track is currently loaded",
+                )
+                .await;
+                return;
+            };
+            if !ctx.rate_limiter.allow() {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    origin,
+                    false,
+                    "rate limit exceeded",
+                )
+                .await;
+                return;
+            }
+            let Some(lookup_tx) = ctx.lookup_tx.as_ref() else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "metadata bridge unavailable",
+                )
+                .await;
+                return;
+            };
+            let artist = if !track.clean_artist.trim().is_empty() {
+                track.clean_artist
+            } else {
+                track.artist
+            };
+            let title = if !track.clean_title.trim().is_empty() {
+                track.clean_title
+            } else {
+                track.title
+            };
+            let duration_secs = (track.duration_ms > 0).then_some(track.duration_ms as f64 / 1000.0);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if lookup_tx
+                .send(CompanionLookupRequest {
+                    kind: CompanionLookupKind::EnrichTrack {
+                        track_id: Some(track.id),
+                        artist,
+                        title,
+                        duration_secs,
+                        include_lyrics,
+                    },
+                    reply_tx,
+                })
+                .is_err()
+            {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "metadata bridge unavailable",
+                )
+                .await;
+                return;
+            }
+            let res = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                res = timeout(METADATA_TIMEOUT, reply_rx) => res,
+            };
+            let mut s = reader.into_inner();
+            match res {
+                Ok(Ok(Ok(CompanionLookupResult::Enrichment { enrichment }))) => {
+                    let body = serde_json::to_vec(&enrichment).unwrap_or_default();
+                    write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+                }
+                Ok(Ok(Err(_))) | Ok(Ok(Ok(_))) => {
+                    send_json_error(
+                        &mut s,
+                        502,
+                        "Bad Gateway",
+                        origin,
+                        false,
+                        "metadata lookup failed",
+                    )
+                    .await;
+                }
+                Ok(Err(_)) => {
+                    send_json_error(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        origin,
+                        false,
+                        "metadata bridge unavailable",
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_json_error(
+                        &mut s,
+                        504,
+                        "Gateway Timeout",
+                        origin,
+                        false,
+                        "metadata lookup timed out",
+                    )
+                    .await;
+                }
+            }
+        }
+        ("GET", "/api/v1/metadata") => {
+            let (artist, title, duration_secs, include_lyrics) =
+                match parse_metadata_query(head.query.as_deref()) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        let mut s = reader.into_inner();
+                        send_json_error(&mut s, 400, "Bad Request", origin, false, msg).await;
+                        return;
+                    }
+                };
+            if !ctx.rate_limiter.allow() {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    429,
+                    "Too Many Requests",
+                    origin,
+                    false,
+                    "rate limit exceeded",
+                )
+                .await;
+                return;
+            }
+            let Some(lookup_tx) = ctx.lookup_tx.as_ref() else {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "metadata bridge unavailable",
+                )
+                .await;
+                return;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if lookup_tx
+                .send(CompanionLookupRequest {
+                    kind: CompanionLookupKind::EnrichTrack {
+                        track_id: None,
+                        artist,
+                        title,
+                        duration_secs,
+                        include_lyrics,
+                    },
+                    reply_tx,
+                })
+                .is_err()
+            {
+                let mut s = reader.into_inner();
+                send_json_error(
+                    &mut s,
+                    503,
+                    "Service Unavailable",
+                    origin,
+                    false,
+                    "metadata bridge unavailable",
+                )
+                .await;
+                return;
+            }
+            let res = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    let _ = changed;
+                    return;
+                }
+                res = timeout(METADATA_TIMEOUT, reply_rx) => res,
+            };
+            let mut s = reader.into_inner();
+            match res {
+                Ok(Ok(Ok(CompanionLookupResult::Enrichment { enrichment }))) => {
+                    let body = serde_json::to_vec(&enrichment).unwrap_or_default();
+                    write_http_response(&mut s, 200, "OK", origin, false, Some(&body)).await;
+                }
+                Ok(Ok(Err(_))) | Ok(Ok(Ok(_))) => {
+                    send_json_error(
+                        &mut s,
+                        502,
+                        "Bad Gateway",
+                        origin,
+                        false,
+                        "metadata lookup failed",
+                    )
+                    .await;
+                }
+                Ok(Err(_)) => {
+                    send_json_error(
+                        &mut s,
+                        503,
+                        "Service Unavailable",
+                        origin,
+                        false,
+                        "metadata bridge unavailable",
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_json_error(
+                        &mut s,
+                        504,
+                        "Gateway Timeout",
+                        origin,
+                        false,
+                        "metadata lookup timed out",
+                    )
+                    .await;
+                }
+            }
+        }
         ("GET", "/api/v1/diagnostics") => {
             let body = {
                 let diag = ctx.diagnostics.read().unwrap_or_else(|e| e.into_inner());
@@ -1496,6 +2123,7 @@ async fn handle_connection(
                 path,
                 "/api/v1/health"
                     | "/api/v1/state"
+                    | "/api/v1/now-playing"
                     | "/api/v1/queue"
                     | "/api/v1/library"
                     | "/api/v1/stats"
@@ -1504,12 +2132,16 @@ async fn handle_connection(
                     | "/api/v1/artwork/current"
                     | "/api/v1/now-playing.txt"
                     | "/api/v1/search"
+                    | "/api/v1/resolve"
+                    | "/api/v1/metadata/current"
+                    | "/api/v1/metadata"
                     | "/api/v1/diagnostics"
                     | "/api/v1/spec"
                     | "/api/v1/command"
                     | "/api/v1/commands"
                     | "/api/v1/ws"
-            ) =>
+            )
+            || path.starts_with("/api/v1/tracks/") =>
         {
             let mut s = reader.into_inner();
             send_json_error(
@@ -2417,6 +3049,7 @@ mod tests {
                 artwork: Arc::new(RwLock::new(None)),
                 diagnostics,
                 search_tx: None,
+                lookup_tx: None,
             },
         )
         .expect("start server");
@@ -2509,6 +3142,7 @@ mod tests {
                 artwork: artwork.clone(),
                 diagnostics: Arc::new(RwLock::new(CompanionDiagnosticsSnapshot::default())),
                 search_tx: None,
+                lookup_tx: None,
             },
         )
         .expect("start server");
@@ -2736,6 +3370,7 @@ mod tests {
                 artwork: Arc::new(RwLock::new(None)),
                 diagnostics: Arc::new(RwLock::new(CompanionDiagnosticsSnapshot::default())),
                 search_tx: Some(search_tx),
+                lookup_tx: None,
             },
             Duration::from_millis(120),
         )
@@ -3246,6 +3881,137 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cmd, ScriptCommand::Pause);
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn v21_lookup_now_playing_resolve_and_metadata_endpoints() {
+        let token = generate_api_token();
+        let state = Arc::new(RwLock::new(sample_state()));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(16);
+        let (lookup_tx, mut lookup_rx) = mpsc::unbounded_channel::<CompanionLookupRequest>();
+
+        tokio::spawn(async move {
+            while let Some(req) = lookup_rx.recv().await {
+                let res = match req.kind {
+                    CompanionLookupKind::TrackById { track_id: 404 } => {
+                        Err("track not found".to_string())
+                    }
+                    CompanionLookupKind::TrackById { track_id } => {
+                        Ok(CompanionLookupResult::Track {
+                            track: ScriptTrackInfo {
+                                id: track_id,
+                                title: "Fetched Track".to_string(),
+                                artist: "Artist".to_string(),
+                                clean_title: "Fetched Track".to_string(),
+                                clean_artist: "Artist".to_string(),
+                                ..Default::default()
+                            },
+                        })
+                    }
+                    CompanionLookupKind::ResolveUrl { .. } => {
+                        Ok(CompanionLookupResult::Resolved {
+                            resource_type: "track".to_string(),
+                            title: "Resolved".to_string(),
+                            tracks: vec![],
+                        })
+                    }
+                    CompanionLookupKind::EnrichTrack {
+                        track_id,
+                        artist,
+                        title,
+                        ..
+                    } => Ok(CompanionLookupResult::Enrichment {
+                        enrichment: crate::protocol::ScriptTrackEnrichment {
+                            track_id,
+                            query_artist: artist,
+                            query_title: title,
+                            album: Some("Test LP".to_string()),
+                            sources: vec!["itunes".to_string()],
+                            ..Default::default()
+                        },
+                    }),
+                };
+                let _ = req.reply_tx.send(res);
+            }
+        });
+
+        let extras = CompanionServerExtras {
+            lookup_tx: Some(lookup_tx),
+            ..Default::default()
+        };
+        let mut server = CompanionServerHandle::start_with_extras(
+            &tokio::runtime::Handle::current(),
+            0,
+            token.clone(),
+            Arc::clone(&state),
+            cmd_tx,
+            event_tx,
+            extras,
+        )
+        .unwrap();
+        let addr = server.bound_addr();
+        let auth = format!("Authorization: Bearer {token}\r\n");
+
+        // 1. /api/v1/now-playing
+        let req = format!("GET /api/v1/now-playing HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, body) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"position_secs\":42.5"));
+        assert!(body.contains("Midnight Loop"));
+
+        // 2. /api/v1/tracks/<id> 200, 404, 400
+        let req = format!("GET /api/v1/tracks/77 HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, body) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"Fetched Track\""));
+
+        let req = format!("GET /api/v1/tracks/404 HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, _) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 404);
+
+        let req = format!("GET /api/v1/tracks/abc HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, _) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 400);
+
+        // 3. /api/v1/resolve 200 + SSRF rejection 400
+        let req = format!(
+            "GET /api/v1/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fa%2Fb HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n"
+        );
+        let (status, _, body) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"resource_type\":\"track\""));
+
+        let req = format!(
+            "GET /api/v1/resolve?url=http%3A%2F%2F127.0.0.1%3A8080%2Fsecret HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n"
+        );
+        let (status, _, _) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 400);
+
+        // 4. /api/v1/metadata 200 + 400 missing title
+        let req = format!(
+            "GET /api/v1/metadata?artist=Nova&title=Drive&lyrics=0 HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n"
+        );
+        let (status, _, body) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"Test LP\""));
+
+        let req = format!("GET /api/v1/metadata?artist=Nova HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, _) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 400);
+
+        // 5. /api/v1/metadata/current 200 + 404 when idle
+        let req = format!("GET /api/v1/metadata/current HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, body) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"Test LP\""));
+
+        state.write().unwrap().current_track = None;
+        let req = format!("GET /api/v1/metadata/current HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        let (status, _, _) = send_raw_http(addr, &req).await;
+        assert_eq!(status, 404);
 
         server.shutdown();
     }

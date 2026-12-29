@@ -10,6 +10,7 @@ mod drm_deck;
 mod eq_editor;
 mod i18n;
 mod icons;
+mod metadata;
 mod theme;
 mod updater;
 mod waveform;

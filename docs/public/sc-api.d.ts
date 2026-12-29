@@ -1,8 +1,8 @@
-// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.0)
+// SoundCloud True Shuffle Desktop Player — Script API TypeScript Definitions (v2.1)
 //
 // Declare metadata and permissions in leading `// @tag` comments (first 80 lines):
 //   // @name My Script
-//   // @version 2.0.0
+//   // @version 2.1.0
 //   // @author Your Name
 //   // @description What this script does.
 //   // @permissions playback:read, playback:control, ui:actions
@@ -51,6 +51,45 @@ interface ScriptTrackInfo {
   tags: string[];
   created_at: string | null;
   waveform_url: string | null;
+  clean_title: string;
+  clean_artist: string;
+  description: string | null;
+  reposts_count: number | null;
+  comment_count: number | null;
+  label_name: string | null;
+  release_date: string | null;
+  artist_id: number | null;
+  artist_url: string | null;
+  artist_avatar_url: string | null;
+}
+
+interface ScriptSyncedLyricLine {
+  time_secs: number;
+  text: string;
+}
+
+interface ScriptTrackEnrichment {
+  track_id: number | null;
+  query_artist: string;
+  query_title: string;
+  matched_artist: string | null;
+  matched_title: string | null;
+  album: string | null;
+  release_year: number | null;
+  genre: string | null;
+  artwork_url: string | null;
+  plain_lyrics: string | null;
+  synced_lyrics: ScriptSyncedLyricLine[];
+  instrumental: boolean;
+  sources: string[];
+}
+
+interface ScriptMetadataOptions {
+  trackId?: number;
+  artist?: string;
+  title?: string;
+  durationSecs?: number;
+  lyrics?: boolean;
 }
 
 interface ScriptPlaylistInfo {
@@ -189,6 +228,24 @@ interface ScriptEventMap {
     request_id: string;
     query: string;
     tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
+  track_info: {
+    request_id: string;
+    track: ScriptTrackInfo | null;
+    error: string | null;
+  };
+  url_resolved: {
+    request_id: string;
+    url: string;
+    resource_type: string | null;
+    title: string | null;
+    tracks: ScriptTrackInfo[];
+    error: string | null;
+  };
+  track_enrichment: {
+    request_id: string;
+    enrichment: ScriptTrackEnrichment | null;
     error: string | null;
   };
   theme_changed: { theme: string };
@@ -344,6 +401,22 @@ declare const sc: {
     search(
       query: string,
       callback?: (result: ScriptEventMap["search_results"]) => void,
+    ): string;
+    getTrack(
+      trackId: number,
+      callback?: (result: ScriptEventMap["track_info"]) => void,
+    ): string;
+    resolveUrl(
+      url: string,
+      callback?: (result: ScriptEventMap["url_resolved"]) => void,
+    ): string;
+    /** Requires BOTH "library:read" AND "net:fetch" (no @connect needed: uses iTunes + LRCLIB). */
+    fetchMetadata(
+      optionsOrTrackId?:
+        | number
+        | ScriptMetadataOptions
+        | ((result: ScriptEventMap["track_enrichment"]) => void),
+      callback?: (result: ScriptEventMap["track_enrichment"]) => void,
     ): string;
   };
 

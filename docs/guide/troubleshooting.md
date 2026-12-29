@@ -33,7 +33,7 @@ This happens automatically whenever you add/remove a permission in `// @permissi
 | `404 Not Found` | Unknown route, or `GET /api/v1/artwork/current` when no cover art is cached for the active track. |
 | `405 Method Not Allowed` | Wrong HTTP verb for an existing endpoint (e.g. `GET` on `/api/v1/command` or `POST` on `/api/v1/state`). |
 | `429 Too Many Requests` | Exceeded **60 commands / second** rate limit (shared across `/api/v1/command`, `/api/v1/commands` per command, `/api/v1/search`, and WebSocket commands). Debounce rapid sliders or volume calls. |
-| `502` / `503` / `504` on `/api/v1/search` | Upstream search failure (`502`), search bridge not yet active (`503`), or 5 s search timeout (`504`). |
+| `502` / `503` / `504` on `/api/v1/search`, `/tracks/<id>`, `/resolve`, or `/metadata*` | Upstream failure (`502`, redacted), host bridge not yet active (`503`), or lookup/metadata timeout (`504`: 5 s search, 6 s track/resolve, 8 s metadata). |
 | No `audio_levels` events on WebSocket | `audio_levels` is opt-in by default to prevent 5 Hz floods. Send `{ "type": "subscribe", "events": ["audio_levels", ...] }` (or `["*"]`) after connecting. |
 | Port already in use | Another process is using port `38471`. Check what is listening locally or change `script_api_port` in settings. |
 | OBS overlay shows blank | Enable **Localhost Companion API**, verify the token inside the HTML file matches **Copy Token**, and confirm `ws://127.0.0.1:38471/api/v1/ws?token=...`. |

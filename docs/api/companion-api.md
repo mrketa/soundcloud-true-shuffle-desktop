@@ -25,7 +25,12 @@ Authorization: Bearer YOUR_TOKEN
 | Method | Path | Response |
 | --- | --- | --- |
 | `GET` | `/api/v1/health` | `{ "ok": true, "version": "1" }` |
-| `GET` | `/api/v1/state` | Full zero-secret `ScriptStateSnapshot` JSON (including v2.0 fields) |
+| `GET` | `/api/v1/state` | Full zero-secret `ScriptStateSnapshot` JSON (including v2.1 fields) |
+| `GET` | `/api/v1/now-playing` | Lightweight current track & playback status (`playing`, `position_secs`, `duration_secs`, `muted`, `volume`, `track`) |
+| `GET` | `/api/v1/tracks/<id>` | Live-fetch full `ScriptTrackInfo` by numeric SoundCloud track ID (`404` if not found, `6 s` timeout) |
+| `GET` | `/api/v1/resolve?url=<url>` | Resolve an HTTPS `soundcloud.com` / `on.soundcloud.com` URL (`400` on invalid/non-SoundCloud URL, `6 s` timeout) |
+| `GET` | `/api/v1/metadata/current?lyrics=0\|1` | Enrich the active track via iTunes Search + LRCLIB (clean metadata, album, year, artwork, plain & synced lyrics; `404` if idle, `8 s` timeout) |
+| `GET` | `/api/v1/metadata?artist=<a>&title=<t>&duration=<s>&lyrics=0\|1` | Enrich an arbitrary track via iTunes Search + LRCLIB (`title` required 1..=200 chars, `8 s` timeout) |
 | `GET` | `/api/v1/queue` | `{ "queue": [...], "current_index": ..., "history": [...], "shuffle_enabled": ... }` |
 | `GET` | `/api/v1/library` | `{ "likes": [...], "playlists": [...], "feed": [...] }` |
 | `GET` | `/api/v1/stats` | `{ "total_plays": ..., "total_played_ms": ..., "unique_tracks": ... }` |
@@ -35,12 +40,25 @@ Authorization: Bearer YOUR_TOKEN
 | `GET` | `/api/v1/now-playing.txt` | `text/plain; charset=utf-8` now-playing string (supports optional `?fmt=...`) |
 | `GET` | `/api/v1/search?q=<q>&limit=<n>` | Live SoundCloud search: `{ "query": "...", "tracks": [ScriptTrackInfo, ...] }` |
 | `GET` | `/api/v1/diagnostics` | Redacted numeric engine health (`CompanionDiagnosticsSnapshot`) |
-| `GET` | `/api/v1/spec` | `{ "dts": "...", "companion_api_doc": "..." }` (Script API v2.0 spec) |
+| `GET` | `/api/v1/spec` | `{ "dts": "...", "companion_api_doc": "..." }` (Script API v2.1 spec) |
 | `POST` | `/api/v1/command` | Body: single `ScriptCommand` JSON (`{ "cmd": "..." }`). Returns `{ "ok": true }`. |
 | `POST` | `/api/v1/commands` | Body: JSON array of up to **16** commands (`[{ "id"?: "...", "cmd": "..." }]`). Returns `{ "ok": true, "results": [...] }`. |
 | `GET` | `/api/v1/ws` | WebSocket upgrade (real-time events, subscriptions, and commands). |
 
-### Endpoint Details (v2.0)
+### Endpoint Details (v2.0 / v2.1)
+
+#### `GET /api/v1/now-playing`
+Returns a compact JSON payload describing the active track and transport state without pulling the full queue/library snapshot:
+`{ "playing": boolean, "position_secs": number, "duration_secs": number, "muted": boolean, "volume": number, "track": ScriptTrackInfo | null }`.
+
+#### `GET /api/v1/tracks/<id>`
+Live-fetches full SoundCloud metadata (`ScriptTrackInfo`, including v2.1 `clean_title`, `clean_artist`, redacted `description`, `reposts_count`, `comment_count`, `label_name`, `release_date`, `artist_id`, `artist_url`, `artist_avatar_url`) by positive numeric track ID. Consumes **1** rate-limit token, enforces a **6 s** timeout, and returns `400` (invalid ID), `404` (not found), `429`, `502`, `503`, or `504`.
+
+#### `GET /api/v1/resolve?url=<https_url>`
+Resolves an HTTPS URL strictly on `soundcloud.com`, `www.soundcloud.com`, `m.soundcloud.com`, or `on.soundcloud.com` (rejects userinfo, non-HTTPS, and other hosts with `400` to prevent SSRF). Returns `{ "url": "...", "resource_type": "track" | "playlist" | "system_playlist" | "user", "title": "...", "tracks": ScriptTrackInfo[] }` (capped at 100 tracks; `6 s` timeout; rate-limited).
+
+#### `GET /api/v1/metadata/current?lyrics=0|1` & `GET /api/v1/metadata?artist=<a>&title=<t>&duration=<s>&lyrics=0|1`
+Enriches either the currently playing track (`/current`, returns `404` if idle) or an explicit query (`title` required `1..=200` chars; `lyrics` defaults to `1`) concurrently via **iTunes Search** and **LRCLIB** using a cookie-less, auth-less HTTP client (`8 s` timeout, 128-entry FIFO cache, 256 KB body cap). Returns `ScriptTrackEnrichment` (`track_id`, `query_artist`, `query_title`, `matched_artist`, `matched_title`, `album`, `release_year`, `genre`, `artwork_url` upgraded to `600x600bb` on `https://*.mzstatic.com`, `plain_lyrics`, LRC-parsed `synced_lyrics`, `instrumental`, and `sources`).
 
 #### `GET /api/v1/artwork/current`
 Returns the cached cover art bytes for the currently playing track with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Only `image/jpeg`, `image/png`, and `image/webp` content types are served; returns `404 Not Found` JSON if no cover art is cached or if the cached entry is empty/unsupported. Because HTTP routes require `Authorization: Bearer`, browser overlays should `fetch()` it with the Bearer header and create a `URL.createObjectURL(blob)`.
@@ -130,7 +148,7 @@ Executes a batch of up to **16** (`MAX_BATCH_COMMANDS`) `ScriptCommand` objects 
      }
    }
    ```
-   Supported event names: `track_changed`, `track_ended`, `playback_state_changed`, `track_progress`, `queue_changed`, `volume_changed`, `audio_settings_changed`, `audio_levels`, `dj_spoke`, `search_results`, `theme_changed`, `action_triggered`, `hotkey_triggered`, `setting_changed`.
+   Supported event names (17): `track_changed`, `track_ended`, `playback_state_changed`, `track_progress`, `queue_changed`, `volume_changed`, `audio_settings_changed`, `audio_levels`, `dj_spoke`, `search_results`, `track_info`, `url_resolved`, `track_enrichment`, `theme_changed`, `action_triggered`, `hotkey_triggered`, `setting_changed`.
 5. **To execute a command**, send any `ScriptCommand` JSON text frame (with an optional `"id"` of `1..=64` chars):
    ```json
    { "id": "req-1", "cmd": "next" }
@@ -147,7 +165,7 @@ Executes a batch of up to **16** (`MAX_BATCH_COMMANDS`) `ScriptCommand` objects 
 
 ---
 
-## Complete `ScriptCommand` JSON Reference (All 54 Commands)
+## Complete `ScriptCommand` JSON Reference (All 57 Commands)
 
 ### Transport & Playback (16)
 | Command | JSON Payload |
@@ -182,11 +200,14 @@ Executes a batch of up to **16** (`MAX_BATCH_COMMANDS`) `ScriptCommand` objects 
 | Set Order | `{ "cmd": "queue_set_order", "track_ids": [1, 2, 3] }` |
 | Optimize for DJ | `{ "cmd": "queue_optimize_for_dj" }` |
 
-### Library (2)
+### Library (5)
 | Command | JSON Payload |
 | --- | --- |
 | Search Library / SoundCloud | `{ "cmd": "library_search", "request_id": "req-1", "query": "synthwave", "limit": 10 }` *(`limit` optional)* |
 | Load Playlist Tracks | `{ "cmd": "library_load_playlist", "playlist_id": 789 }` |
+| Get Full Track Info | `{ "cmd": "library_get_track", "request_id": "req-2", "track_id": 123456 }` |
+| Resolve SoundCloud URL | `{ "cmd": "library_resolve_url", "request_id": "req-3", "url": "https://soundcloud.com/artist/track" }` |
+| Fetch External Metadata & Lyrics | `{ "cmd": "library_fetch_metadata", "request_id": "req-4", "track_id": 123456, "artist": "Artist", "title": "Title", "duration_secs": 215, "include_lyrics": true }` *(optional fields fall back to active track)* |
 
 ### Audio Studio (9)
 | Command | JSON Payload |

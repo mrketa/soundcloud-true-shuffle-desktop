@@ -28,7 +28,7 @@ use crate::protocol::{
     ActionLocation, SCRIPT_API_VERSION, ScriptActionSpec, ScriptAudioLevels, ScriptCommand,
     ScriptEvent, ScriptManagerUiSnapshot, ScriptManifest, ScriptPermission, ScriptRuntimeInfo,
     ScriptSettingKind, ScriptSettingSpec, ScriptSettingValue, ScriptStateSnapshot, ScriptStatsInfo,
-    parse_manifest, sanitize_script_id, validate_script_shortcut,
+    is_valid_soundcloud_resolve_url, parse_manifest, sanitize_script_id, validate_script_shortcut,
 };
 use crate::spec::EXAMPLE_SCRIPTS;
 use crate::storage::{MAX_SCRIPT_ID_LEN, ScriptStorage};
@@ -657,7 +657,10 @@ impl ActiveScript {
             | ScriptEvent::DjSpoke { .. }
             | ScriptEvent::ThemeChanged { .. } => ScriptPermission::PlaybackRead,
             ScriptEvent::QueueChanged { .. } => ScriptPermission::QueueRead,
-            ScriptEvent::SearchResults { .. } => ScriptPermission::LibraryRead,
+            ScriptEvent::SearchResults { .. }
+            | ScriptEvent::TrackInfo { .. }
+            | ScriptEvent::UrlResolved { .. } => ScriptPermission::LibraryRead,
+            ScriptEvent::TrackEnrichment { .. } => ScriptPermission::NetFetch,
             ScriptEvent::ActionTriggered { .. }
             | ScriptEvent::HotkeyTriggered { .. }
             | ScriptEvent::SettingChanged { .. } => ScriptPermission::UiActions,
@@ -665,11 +668,24 @@ impl ActiveScript {
         if !self.host.0.borrow().has_permission(required_perm) {
             return;
         }
+        if matches!(event, ScriptEvent::TrackEnrichment { .. })
+            && !self
+                .host
+                .0
+                .borrow()
+                .has_permission(ScriptPermission::LibraryRead)
+        {
+            return;
+        }
 
-        let search_callback = if let ScriptEvent::SearchResults { request_id, .. } = event {
-            self.take_search_callback(request_id)
-        } else {
-            None
+        let search_callback = match event {
+            ScriptEvent::SearchResults { request_id, .. }
+            | ScriptEvent::TrackInfo { request_id, .. }
+            | ScriptEvent::UrlResolved { request_id, .. }
+            | ScriptEvent::TrackEnrichment { request_id, .. } => {
+                self.take_search_callback(request_id)
+            }
+            _ => None,
         };
         let handlers = self.collect_handlers_and_prune_once(event_name);
         if search_callback.is_none() && handlers.is_empty() {
@@ -2925,6 +2941,295 @@ fn install_script_globals(
             js_string!("search"),
             2,
         )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reg, ctx| {
+                    let track_id = required_u64(args, 0, "trackId", ctx)?;
+                    if track_id == 0 {
+                        return Err(JsNativeError::range()
+                            .with_message("trackId must be greater than 0")
+                            .into());
+                    }
+                    let arg1 = args.get_or_undefined(1);
+                    let callback = if arg1.is_null_or_undefined() {
+                        None
+                    } else if let Some(obj) = arg1.as_object()
+                        && obj.is_callable()
+                    {
+                        Some(obj.clone())
+                    } else {
+                        return Err(JsNativeError::typ()
+                            .with_message("Callback must be a function")
+                            .into());
+                    };
+
+                    let (request_id, evicted_id) = {
+                        let mut state = reg.host.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::LibraryRead,
+                            "sc.library.getTrack",
+                        )?;
+                        let seq = state.next_search_id;
+                        state.next_search_id = state.next_search_id.wrapping_add(1).max(1);
+                        let request_id = format!("{}-track-{seq}", state.manifest.id);
+                        state.enqueue_command(ScriptCommand::LibraryGetTrack {
+                            request_id: request_id.clone(),
+                            track_id,
+                        })?;
+                        let evicted = if callback.is_some() {
+                            let ev = if state.pending_search_ids.len()
+                                >= MAX_PENDING_SEARCH_CALLBACKS
+                            {
+                                state.pending_search_ids.pop_front()
+                            } else {
+                                None
+                            };
+                            state.pending_search_ids.push_back(request_id.clone());
+                            ev
+                        } else {
+                            None
+                        };
+                        (request_id, evicted)
+                    };
+
+                    if let Some(old_id) = evicted_id {
+                        let _ = reg
+                            .search_callbacks
+                            .delete_property_or_throw(js_string!(old_id), ctx);
+                    }
+                    if let Some(cb) = callback {
+                        reg.search_callbacks
+                            .set(js_string!(request_id.clone()), cb, true, ctx)?;
+                    }
+                    Ok(JsValue::from(js_string!(request_id)))
+                },
+                registry.clone(),
+            ),
+            js_string!("getTrack"),
+            2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reg, ctx| {
+                    let raw_url = required_string(args, 0, "url", ctx)?;
+                    let url = raw_url.trim().to_string();
+                    if !is_valid_soundcloud_resolve_url(&url) {
+                        return Err(JsNativeError::typ()
+                            .with_message("url must be a valid https://soundcloud.com URL")
+                            .into());
+                    }
+                    let arg1 = args.get_or_undefined(1);
+                    let callback = if arg1.is_null_or_undefined() {
+                        None
+                    } else if let Some(obj) = arg1.as_object()
+                        && obj.is_callable()
+                    {
+                        Some(obj.clone())
+                    } else {
+                        return Err(JsNativeError::typ()
+                            .with_message("Callback must be a function")
+                            .into());
+                    };
+
+                    let (request_id, evicted_id) = {
+                        let mut state = reg.host.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::LibraryRead,
+                            "sc.library.resolveUrl",
+                        )?;
+                        let seq = state.next_search_id;
+                        state.next_search_id = state.next_search_id.wrapping_add(1).max(1);
+                        let request_id = format!("{}-resolve-{seq}", state.manifest.id);
+                        state.enqueue_command(ScriptCommand::LibraryResolveUrl {
+                            request_id: request_id.clone(),
+                            url,
+                        })?;
+                        let evicted = if callback.is_some() {
+                            let ev = if state.pending_search_ids.len()
+                                >= MAX_PENDING_SEARCH_CALLBACKS
+                            {
+                                state.pending_search_ids.pop_front()
+                            } else {
+                                None
+                            };
+                            state.pending_search_ids.push_back(request_id.clone());
+                            ev
+                        } else {
+                            None
+                        };
+                        (request_id, evicted)
+                    };
+
+                    if let Some(old_id) = evicted_id {
+                        let _ = reg
+                            .search_callbacks
+                            .delete_property_or_throw(js_string!(old_id), ctx);
+                    }
+                    if let Some(cb) = callback {
+                        reg.search_callbacks
+                            .set(js_string!(request_id.clone()), cb, true, ctx)?;
+                    }
+                    Ok(JsValue::from(js_string!(request_id)))
+                },
+                registry.clone(),
+            ),
+            js_string!("resolveUrl"),
+            2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reg, ctx| {
+                    let arg0 = args.get_or_undefined(0);
+                    let arg1 = args.get_or_undefined(1);
+
+                    let mut track_id: Option<u64> = None;
+                    let mut artist: Option<String> = None;
+                    let mut title: Option<String> = None;
+                    let mut duration_secs: Option<f64> = None;
+                    let mut include_lyrics = true;
+                    let callback: Option<JsObject>;
+
+                    if arg0.is_null_or_undefined() {
+                        callback = if arg1.is_null_or_undefined() {
+                            None
+                        } else if let Some(obj) = arg1.as_object()
+                            && obj.is_callable()
+                        {
+                            Some(obj.clone())
+                        } else {
+                            return Err(JsNativeError::typ()
+                                .with_message("Callback must be a function")
+                                .into());
+                        };
+                    } else if let Some(obj) = arg0.as_object() {
+                        if obj.is_callable() {
+                            callback = Some(obj.clone());
+                        } else {
+                            let tid_val = obj.get(js_string!("trackId"), ctx)?;
+                            if !tid_val.is_null_or_undefined() {
+                                let n = tid_val.to_number(ctx)?;
+                                if !n.is_finite() || n <= 0.0 || n > u64::MAX as f64 {
+                                    return Err(JsNativeError::range()
+                                        .with_message("trackId must be a positive integer")
+                                        .into());
+                                }
+                                track_id = Some(n as u64);
+                            }
+                            let artist_val = obj.get(js_string!("artist"), ctx)?;
+                            if !artist_val.is_null_or_undefined() {
+                                artist = Some(truncate_chars(
+                                    artist_val.to_string(ctx)?.to_std_string_escaped().trim(),
+                                    160,
+                                ));
+                            }
+                            let title_val = obj.get(js_string!("title"), ctx)?;
+                            if !title_val.is_null_or_undefined() {
+                                title = Some(truncate_chars(
+                                    title_val.to_string(ctx)?.to_std_string_escaped().trim(),
+                                    200,
+                                ));
+                            }
+                            let dur_val = obj.get(js_string!("durationSecs"), ctx)?;
+                            if !dur_val.is_null_or_undefined() {
+                                let d = dur_val.to_number(ctx)?;
+                                if d.is_finite() && d > 0.0 {
+                                    duration_secs = Some(d);
+                                }
+                            }
+                            let lyrics_val = obj.get(js_string!("lyrics"), ctx)?;
+                            if !lyrics_val.is_null_or_undefined() {
+                                include_lyrics = lyrics_val.to_boolean();
+                            }
+                            callback = if arg1.is_null_or_undefined() {
+                                None
+                            } else if let Some(cb_obj) = arg1.as_object()
+                                && cb_obj.is_callable()
+                            {
+                                Some(cb_obj.clone())
+                            } else {
+                                return Err(JsNativeError::typ()
+                                    .with_message("Callback must be a function")
+                                    .into());
+                            };
+                        }
+                    } else if arg0.is_number() {
+                        let n = arg0.to_number(ctx)?;
+                        if !n.is_finite() || n <= 0.0 || n > u64::MAX as f64 {
+                            return Err(JsNativeError::range()
+                                .with_message("trackId must be a positive integer")
+                                .into());
+                        }
+                        track_id = Some(n as u64);
+                        callback = if arg1.is_null_or_undefined() {
+                            None
+                        } else if let Some(obj) = arg1.as_object()
+                            && obj.is_callable()
+                        {
+                            Some(obj.clone())
+                        } else {
+                            return Err(JsNativeError::typ()
+                                .with_message("Callback must be a function")
+                                .into());
+                        };
+                    } else {
+                        return Err(JsNativeError::typ()
+                            .with_message("Expected options object, trackId, or callback")
+                            .into());
+                    }
+
+                    let (request_id, evicted_id) = {
+                        let mut state = reg.host.0.borrow_mut();
+                        state.require_permission(
+                            ScriptPermission::LibraryRead,
+                            "sc.library.fetchMetadata",
+                        )?;
+                        state.require_permission(
+                            ScriptPermission::NetFetch,
+                            "sc.library.fetchMetadata",
+                        )?;
+                        let seq = state.next_search_id;
+                        state.next_search_id = state.next_search_id.wrapping_add(1).max(1);
+                        let request_id = format!("{}-meta-{seq}", state.manifest.id);
+                        state.enqueue_command(ScriptCommand::LibraryFetchMetadata {
+                            request_id: request_id.clone(),
+                            track_id,
+                            artist,
+                            title,
+                            duration_secs,
+                            include_lyrics,
+                        })?;
+                        let evicted = if callback.is_some() {
+                            let ev = if state.pending_search_ids.len()
+                                >= MAX_PENDING_SEARCH_CALLBACKS
+                            {
+                                state.pending_search_ids.pop_front()
+                            } else {
+                                None
+                            };
+                            state.pending_search_ids.push_back(request_id.clone());
+                            ev
+                        } else {
+                            None
+                        };
+                        (request_id, evicted)
+                    };
+
+                    if let Some(old_id) = evicted_id {
+                        let _ = reg
+                            .search_callbacks
+                            .delete_property_or_throw(js_string!(old_id), ctx);
+                    }
+                    if let Some(cb) = callback {
+                        reg.search_callbacks
+                            .set(js_string!(request_id.clone()), cb, true, ctx)?;
+                    }
+                    Ok(JsValue::from(js_string!(request_id)))
+                },
+                registry.clone(),
+            ),
+            js_string!("fetchMetadata"),
+            2,
+        )
         .build();
 
     let dj = ObjectInitializer::new(ctx)
@@ -5088,6 +5393,162 @@ sc.on("audio_levels", () => {
             toasts.contains(&"vu:88:35:42".to_string())
         });
         assert!(ok, "sc.audio.getLevels() did not see updated levels: {toasts:?}");
+
+        mgr.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v21_library_lookup_and_metadata_permissions_and_callbacks() {
+        let dir = make_temp_dir("v21-metadata");
+        fs::write(
+            dir.join("meta.js"),
+            r#"// @name Meta
+// @permissions library:read, net:fetch, ui:actions
+let badUrlRejected = false;
+try {
+  sc.library.resolveUrl("https://evil.example.com/track");
+} catch (_) {
+  badUrlRejected = true;
+}
+sc.log("BADURL:" + badUrlRejected);
+const tid = sc.library.getTrack(555, (res) => {
+  sc.ui.toast("track-cb:" + (res && res.track ? res.track.id : 0));
+});
+const rid = sc.library.resolveUrl("https://soundcloud.com/artist/song", (res) => {
+  sc.ui.toast("res-cb:" + (res && res.resource_type ? res.resource_type : "none"));
+});
+const mid = sc.library.fetchMetadata(
+  { artist: "Artist", title: "Song", durationSecs: 180, lyrics: true },
+  (res) => {
+    sc.ui.toast(
+      "meta-cb:" +
+        (res && res.enrichment && res.enrichment.album ? res.enrichment.album : "none"),
+    );
+  },
+);
+sc.log("IDS:" + tid + "|" + rid + "|" + mid);
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("no-net.js"),
+            r#"// @name NoNet
+// @permissions library:read, ui:actions
+let denied = false;
+try {
+  sc.library.fetchMetadata({ artist: "A", title: "B" });
+} catch (_) {
+  denied = true;
+}
+sc.log("NONET_DENIED:" + denied);
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        assert!(wait_until(Duration::from_secs(5), || {
+            let ui = mgr.ui_snapshot();
+            ui.scripts.len() == 2 && ui.scripts.iter().all(|s| s.running)
+        }));
+
+        let mut cmds = Vec::new();
+        let got_cmds = wait_until(Duration::from_secs(5), || {
+            cmds.extend(mgr.drain_commands().into_iter().map(|(_, c)| c));
+            cmds.iter()
+                .any(|c| matches!(c, ScriptCommand::LibraryFetchMetadata { .. }))
+        });
+        assert!(got_cmds, "missing LibraryFetchMetadata command: {cmds:?}");
+
+        let track_req_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                ScriptCommand::LibraryGetTrack {
+                    request_id,
+                    track_id: 555,
+                } => Some(request_id.clone()),
+                _ => None,
+            })
+            .expect("missing LibraryGetTrack");
+        let resolve_req_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                ScriptCommand::LibraryResolveUrl { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .expect("missing LibraryResolveUrl");
+        let meta_req_id = cmds
+            .iter()
+            .find_map(|c| match c {
+                ScriptCommand::LibraryFetchMetadata {
+                    request_id,
+                    include_lyrics: true,
+                    ..
+                } => Some(request_id.clone()),
+                _ => None,
+            })
+            .expect("missing LibraryFetchMetadata");
+
+        let ui = mgr.ui_snapshot();
+        let meta_logs = &ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "meta")
+            .unwrap()
+            .logs;
+        let nonet_logs = &ui
+            .scripts
+            .iter()
+            .find(|s| s.manifest.id == "no-net")
+            .unwrap()
+            .logs;
+        assert!(meta_logs.iter().any(|l| l.contains("BADURL:true")));
+        assert!(nonet_logs.iter().any(|l| l.contains("NONET_DENIED:true")));
+
+        mgr.emit_event(ScriptEvent::TrackInfo {
+            request_id: track_req_id,
+            track: Some(ScriptTrackInfo {
+                id: 555,
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                ..Default::default()
+            }),
+            error: None,
+        });
+        mgr.emit_event(ScriptEvent::UrlResolved {
+            request_id: resolve_req_id,
+            url: "https://soundcloud.com/artist/song".to_string(),
+            resource_type: Some("track".to_string()),
+            title: Some("Song".to_string()),
+            tracks: Vec::new(),
+            error: None,
+        });
+        mgr.emit_event(ScriptEvent::TrackEnrichment {
+            request_id: meta_req_id,
+            enrichment: Some(crate::protocol::ScriptTrackEnrichment {
+                query_artist: "Artist".to_string(),
+                query_title: "Song".to_string(),
+                album: Some("BestAlbum".to_string()),
+                ..Default::default()
+            }),
+            error: None,
+        });
+
+        let mut toasts = Vec::new();
+        let got_cbs = wait_until(Duration::from_secs(5), || {
+            for (_, cmd) in mgr.drain_commands() {
+                if let ScriptCommand::ShowToast { message } = cmd {
+                    toasts.push(message);
+                }
+            }
+            toasts.contains(&"track-cb:555".to_string())
+                && toasts.contains(&"res-cb:track".to_string())
+                && toasts.contains(&"meta-cb:BestAlbum".to_string())
+        });
+        assert!(got_cbs, "callbacks did not all fire: {toasts:?}");
 
         mgr.shutdown();
         let _ = fs::remove_dir_all(&dir);

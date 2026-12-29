@@ -106,6 +106,18 @@ pub struct Track {
     #[serde(default)]
     pub likes_count: Option<u64>,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub reposts_count: Option<u64>,
+    #[serde(default)]
+    pub comment_count: Option<u64>,
+    #[serde(default)]
+    pub label_name: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub display_date: Option<String>,
+    #[serde(default)]
     pub policy: String,
     #[serde(default)]
     pub track_authorization: String,
@@ -472,6 +484,179 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedTrackTitle {
+    pub clean_title: String,
+    pub clean_artist: String,
+    pub raw_title: String,
+}
+
+fn is_noise_segment(raw: &str) -> bool {
+    let lower = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || *c == '.')
+        .collect::<String>();
+    let compact = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return true;
+    }
+    const EXACT_NOISE: &[&str] = &[
+        "hq",
+        "hd",
+        "4k",
+        "clip",
+        "snippet",
+        "preview",
+        "premiere",
+        "visualizer",
+        "lyrics",
+        "lyric video",
+        "official audio",
+        "official video",
+        "official music video",
+        "official visualizer",
+        "music video",
+        "audio",
+        "full version",
+        "free download",
+        "free dl",
+        "out now",
+        "out on spotify",
+        "available now",
+        "buy",
+        "dl",
+        "stream now",
+        "new",
+        "exclusive",
+    ];
+    if EXACT_NOISE.contains(&compact.as_str()) {
+        return true;
+    }
+    const PREFIX_NOISE: &[&str] = &[
+        "prod.",
+        "prod by",
+        "produced by",
+        "out on ",
+        "free download",
+        "free dl",
+        "official ",
+        "lyric video",
+        "premiere ",
+        "stream on ",
+        "available on ",
+        "download ",
+    ];
+    PREFIX_NOISE.iter().any(|p| compact.starts_with(p))
+}
+
+fn strip_noise_brackets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close_ch) = close {
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == ch {
+                    depth += 1;
+                } else if chars[j] == close_ch {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 1..j - 1].iter().collect();
+                if is_noise_segment(&inner) {
+                    i = j;
+                    if !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_artist_title(cleaned: &str) -> Option<(&str, &str)> {
+    const SEPS: &[&str] = &[" — ", " – ", " - ", " | "];
+    for sep in SEPS {
+        if let Some(pos) = cleaned.find(sep) {
+            let left = cleaned[..pos].trim();
+            let right = cleaned[pos + sep.len()..].trim();
+            if !left.is_empty() && !right.is_empty() {
+                return Some((left, right));
+            }
+        }
+    }
+    None
+}
+
+/// Parses noisy SoundCloud track titles (e.g. `"Artist - Song (OUT ON SPOTIFY) [FREE DL]"`)
+/// into a clean `(artist, title)` pair while preserving remixes and featured artists.
+pub fn parse_clean_track_metadata(raw_title: &str, uploader: &str) -> ParsedTrackTitle {
+    let trimmed_raw = raw_title.trim().to_string();
+    let trimmed_uploader = uploader.trim();
+    let fallback_artist = if trimmed_uploader.is_empty() {
+        "Unknown Artist".to_string()
+    } else {
+        trimmed_uploader.to_string()
+    };
+
+    let cleaned = strip_noise_brackets(&trimmed_raw);
+    let (mut clean_artist, mut clean_title) = if let Some((left, right)) = split_artist_title(&cleaned)
+    {
+        // Avoid splitting trailing pipe credits like `"Song | Official"` (already stripped)
+        // or keeping noise-only right-hand side.
+        if is_noise_segment(right) {
+            (fallback_artist, left.to_string())
+        } else {
+            (left.to_string(), right.to_string())
+        }
+    } else {
+        (fallback_artist, cleaned)
+    };
+
+    // Strip any dangling trailing separator fragments like `"Song -"` or `"Song |"`
+    clean_title = clean_title
+        .trim_end_matches(['-', '–', '—', '|'])
+        .trim()
+        .to_string();
+    clean_artist = clean_artist
+        .trim_end_matches(['-', '–', '—', '|'])
+        .trim()
+        .to_string();
+
+    if clean_title.is_empty() {
+        clean_title = trimmed_raw.clone();
+    }
+    if clean_artist.is_empty() {
+        clean_artist = if trimmed_uploader.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            trimmed_uploader.to_string()
+        };
+    }
+
+    ParsedTrackTitle {
+        clean_title,
+        clean_artist,
+        raw_title: trimmed_raw,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +932,49 @@ mod tests {
             ..track
         };
         assert!(!non_http.transcoding_summary().has_native_playable);
+    }
+
+    #[test]
+    fn parses_clean_track_metadata_from_noisy_soundcloud_titles() {
+        let p1 = parse_clean_track_metadata("VIOLENT VIRA - I Don't Care (OUT ON SPOTIFY)", "Envy");
+        assert_eq!(p1.clean_artist, "VIOLENT VIRA");
+        assert_eq!(p1.clean_title, "I Don't Care");
+        assert_eq!(p1.raw_title, "VIOLENT VIRA - I Don't Care (OUT ON SPOTIFY)");
+
+        let p2 = parse_clean_track_metadata("Artist — Song [FREE DL] (Official Audio)", "Uploader");
+        assert_eq!(p2.clean_artist, "Artist");
+        assert_eq!(p2.clean_title, "Song");
+
+        let p3 = parse_clean_track_metadata("Night Drive (Prod. XYZ) [OUT NOW]", "DJ Nova");
+        assert_eq!(p3.clean_artist, "DJ Nova");
+        assert_eq!(p3.clean_title, "Night Drive");
+
+        let p4 = parse_clean_track_metadata("Snapez – Rabenvater (DistrictRed RMX) [HQ]", "Snapez");
+        assert_eq!(p4.clean_artist, "Snapez");
+        assert_eq!(p4.clean_title, "Rabenvater (DistrictRed RMX)");
+
+        let p5 = parse_clean_track_metadata("My Track (feat. Alice) (Official Music Video)", "Bob");
+        assert_eq!(p5.clean_artist, "Bob");
+        assert_eq!(p5.clean_title, "My Track (feat. Alice)");
+
+        let p6 = parse_clean_track_metadata("Künstlerin | Sommernacht (Lyric Video)", "Künstlerin");
+        assert_eq!(p6.clean_artist, "Künstlerin");
+        assert_eq!(p6.clean_title, "Sommernacht");
+
+        let p7 = parse_clean_track_metadata("(Official Audio)", "Solo");
+        assert_eq!(p7.clean_artist, "Solo");
+        assert_eq!(p7.clean_title, "(Official Audio)");
+
+        let p8 = parse_clean_track_metadata("No Dash Track", "");
+        assert_eq!(p8.clean_artist, "Unknown Artist");
+        assert_eq!(p8.clean_title, "No Dash Track");
+
+        let p9 = parse_clean_track_metadata("   ", "   ");
+        assert_eq!(p9.clean_artist, "Unknown Artist");
+        assert_eq!(p9.clean_title, "");
+
+        let p10 = parse_clean_track_metadata("米津玄師 - Lemon [4K] (Lyrics)", "Reissue");
+        assert_eq!(p10.clean_artist, "米津玄師");
+        assert_eq!(p10.clean_title, "Lemon");
     }
 }

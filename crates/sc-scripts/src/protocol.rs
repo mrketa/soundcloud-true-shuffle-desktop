@@ -6,7 +6,7 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-pub const SCRIPT_API_VERSION: &str = "2.0";
+pub const SCRIPT_API_VERSION: &str = "2.1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ScriptPermission {
@@ -453,6 +453,134 @@ pub struct ScriptTrackInfo {
     pub created_at: Option<String>,
     #[serde(default)]
     pub waveform_url: Option<String>,
+    #[serde(default)]
+    pub clean_title: String,
+    #[serde(default)]
+    pub clean_artist: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub reposts_count: Option<u64>,
+    #[serde(default)]
+    pub comment_count: Option<u64>,
+    #[serde(default)]
+    pub label_name: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub artist_id: Option<u64>,
+    #[serde(default)]
+    pub artist_url: Option<String>,
+    #[serde(default)]
+    pub artist_avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScriptSyncedLyricLine {
+    pub time_secs: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScriptTrackEnrichment {
+    #[serde(default)]
+    pub track_id: Option<u64>,
+    pub query_artist: String,
+    pub query_title: String,
+    #[serde(default)]
+    pub matched_artist: Option<String>,
+    #[serde(default)]
+    pub matched_title: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub release_year: Option<u32>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default)]
+    pub plain_lyrics: Option<String>,
+    #[serde(default)]
+    pub synced_lyrics: Vec<ScriptSyncedLyricLine>,
+    #[serde(default)]
+    pub instrumental: bool,
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompanionLookupKind {
+    TrackById {
+        track_id: u64,
+    },
+    ResolveUrl {
+        url: String,
+    },
+    EnrichTrack {
+        track_id: Option<u64>,
+        artist: String,
+        title: String,
+        duration_secs: Option<f64>,
+        include_lyrics: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompanionLookupResult {
+    Track {
+        track: ScriptTrackInfo,
+    },
+    Resolved {
+        resource_type: String,
+        title: String,
+        tracks: Vec<ScriptTrackInfo>,
+    },
+    Enrichment {
+        enrichment: ScriptTrackEnrichment,
+    },
+}
+
+pub struct CompanionLookupRequest {
+    pub kind: CompanionLookupKind,
+    pub reply_tx: tokio::sync::oneshot::Sender<Result<CompanionLookupResult, String>>,
+}
+
+impl std::fmt::Debug for CompanionLookupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompanionLookupRequest")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Validates that a URL passed to SoundCloud resolve APIs is strictly an HTTPS
+/// SoundCloud URL with no userinfo/credentials and bounded length (prevents SSRF).
+pub fn is_valid_soundcloud_resolve_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return false;
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" | "on.soundcloud.com"
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -649,6 +777,24 @@ pub enum ScriptEvent {
         tracks: Vec<ScriptTrackInfo>,
         error: Option<String>,
     },
+    TrackInfo {
+        request_id: String,
+        track: Option<ScriptTrackInfo>,
+        error: Option<String>,
+    },
+    UrlResolved {
+        request_id: String,
+        url: String,
+        resource_type: Option<String>,
+        title: Option<String>,
+        tracks: Vec<ScriptTrackInfo>,
+        error: Option<String>,
+    },
+    TrackEnrichment {
+        request_id: String,
+        enrichment: Option<ScriptTrackEnrichment>,
+        error: Option<String>,
+    },
     ThemeChanged {
         theme: String,
     },
@@ -682,6 +828,9 @@ impl ScriptEvent {
             Self::AudioLevels { .. } => "audio_levels",
             Self::DjSpoke { .. } => "dj_spoke",
             Self::SearchResults { .. } => "search_results",
+            Self::TrackInfo { .. } => "track_info",
+            Self::UrlResolved { .. } => "url_resolved",
+            Self::TrackEnrichment { .. } => "track_enrichment",
             Self::ThemeChanged { .. } => "theme_changed",
             Self::ActionTriggered { .. } => "action_triggered",
             Self::HotkeyTriggered { .. } => "hotkey_triggered",
@@ -766,6 +915,22 @@ pub enum ScriptCommand {
     },
     LibraryLoadPlaylist {
         playlist_id: u64,
+    },
+    LibraryGetTrack {
+        request_id: String,
+        track_id: u64,
+    },
+    LibraryResolveUrl {
+        request_id: String,
+        url: String,
+    },
+    LibraryFetchMetadata {
+        request_id: String,
+        track_id: Option<u64>,
+        artist: Option<String>,
+        title: Option<String>,
+        duration_secs: Option<f64>,
+        include_lyrics: bool,
     },
 
     // Audio
@@ -894,9 +1059,12 @@ impl ScriptCommand {
             | Self::QueueSetOrder { .. }
             | Self::QueueOptimizeForDj => ScriptPermission::QueueWrite,
 
-            Self::LibrarySearch { .. } | Self::LibraryLoadPlaylist { .. } => {
-                ScriptPermission::LibraryRead
-            }
+            Self::LibrarySearch { .. }
+            | Self::LibraryLoadPlaylist { .. }
+            | Self::LibraryGetTrack { .. }
+            | Self::LibraryResolveUrl { .. } => ScriptPermission::LibraryRead,
+
+            Self::LibraryFetchMetadata { .. } => ScriptPermission::NetFetch,
 
             Self::SetEqEnabled { .. }
             | Self::SetEqBands { .. }
@@ -1477,6 +1645,6 @@ sc.log("loaded");
         let snap_json = serde_json::to_string(&snap).unwrap();
         let snap_decoded: ScriptStateSnapshot = serde_json::from_str(&snap_json).unwrap();
         assert_eq!(snap_decoded, snap);
-        assert_eq!(SCRIPT_API_VERSION, "2.0");
+        assert_eq!(SCRIPT_API_VERSION, "2.1");
     }
 }
