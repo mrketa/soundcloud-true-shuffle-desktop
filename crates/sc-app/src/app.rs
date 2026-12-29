@@ -694,6 +694,7 @@ pub struct App {
     dj_drm_ducked: bool,
     swap_baseline_xfades: Option<u64>,
     swap_baseline_preempts: Option<u64>,
+    swap_started_at: Option<Instant>,
     stats_summary: ListeningSummary,
     stats_top_tracks: Vec<TopTrackStat>,
     current_auto_level: Option<AutoLevelStats>,
@@ -919,6 +920,7 @@ impl App {
             dj_drm_ducked: false,
             swap_baseline_xfades: None,
             swap_baseline_preempts: None,
+            swap_started_at: None,
             stats_summary: ListeningSummary::default(),
             stats_top_tracks: Vec::new(),
             current_auto_level: None,
@@ -1985,12 +1987,17 @@ impl App {
                 }
                 if self.active_backend == ActiveBackend::Native
                     && self.standby_track_id == Some(next.id)
+                    && self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|e| e.has_standby_decoder())
                     && let Some(engine) = self.engine.as_mut()
                 {
                     let baseline_preempts = engine.telemetry().preempt_swaps;
                     let _ = engine.preempt_to_standby();
                     self.swap_baseline_preempts = Some(baseline_preempts);
                     self.swap_baseline_xfades = None;
+                    self.swap_started_at = Some(Instant::now());
                     self.on_track_became_active(next, 0.0)
                 } else {
                     self.start_playing_track(next)
@@ -2034,6 +2041,10 @@ impl App {
                     if generation != self.playback_generation {
                         return Task::none();
                     }
+                    if self.is_swap_in_flight() {
+                        self.standby_track_id = None;
+                        return Task::none();
+                    }
                     let al_stats = self.load_auto_level_for(track.id);
                     if let Some(engine) = self.engine.as_mut() {
                         if let Err(err) = engine.preload_standby(
@@ -2056,6 +2067,9 @@ impl App {
                 if generation != self.playback_generation {
                     return Task::none();
                 }
+                self.swap_baseline_xfades = None;
+                self.swap_baseline_preempts = None;
+                self.swap_started_at = None;
                 let al_stats = self.load_auto_level_for(track.id);
                 self.current_auto_level = al_stats;
                 if let Some(engine) = self.engine.as_mut() {
@@ -3753,6 +3767,9 @@ impl App {
         self.standby_track_id = None;
         self.standby_loading = false;
         self.crossfade_triggered_for_gen = None;
+        self.swap_baseline_xfades = None;
+        self.swap_baseline_preempts = None;
+        self.swap_started_at = None;
         self.playback_generation = self.alloc_generation();
         self.playback_notice = None;
         self.context_menu = None;
@@ -4780,6 +4797,7 @@ impl App {
                 .is_some_and(|b| tel.crossfades_completed > b)
             {
                 self.swap_baseline_xfades = None;
+                self.swap_started_at = None;
                 self.engine_pos_at_seek = 0.0;
             }
             if self
@@ -4787,6 +4805,7 @@ impl App {
                 .is_some_and(|b| tel.preempt_swaps > b)
             {
                 self.swap_baseline_preempts = None;
+                self.swap_started_at = None;
                 self.engine_pos_at_seek = 0.0;
             }
         }
@@ -5076,6 +5095,32 @@ impl App {
             Task::none()
         };
 
+        let xfade_watchdog_tripped = self.swap_baseline_xfades.is_some()
+            && !tel.crossfade_active
+            && self.swap_started_at.is_some_and(|t| {
+                t.elapsed()
+                    >= Duration::from_secs_f32(self.settings.crossfade_duration_secs + 3.0)
+            });
+        let preempt_watchdog_tripped = self.swap_baseline_preempts.is_some()
+            && self
+                .swap_started_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+        if xfade_watchdog_tripped || preempt_watchdog_tripped {
+            crate::diagnostics::warn(
+                "audio",
+                "swap/crossfade watchdog triggered — reloading current track",
+            );
+            self.swap_baseline_xfades = None;
+            self.swap_baseline_preempts = None;
+            self.swap_started_at = None;
+            self.standby_track_id = None;
+            self.standby_loading = false;
+            if let Some(track) = self.current_track.clone() {
+                return Task::batch([sync_task, self.start_playing_track(track)]);
+            }
+            return sync_task;
+        }
+
         if !tel.playing || tel.crossfade_active {
             return sync_task;
         }
@@ -5101,9 +5146,14 @@ impl App {
 
         let policy = self.effective_shuffle_drm_policy();
         let peeked_next = self.queue.peek_next_playable(policy).cloned();
-        let next_matches_standby = peeked_next
+        let has_standby_decoder = self
+            .engine
             .as_ref()
-            .is_some_and(|n| self.standby_track_id == Some(n.id));
+            .is_some_and(|e| e.has_standby_decoder());
+        let next_matches_standby = has_standby_decoder
+            && peeked_next
+                .as_ref()
+                .is_some_and(|n| self.standby_track_id == Some(n.id));
         let next_is_cued_drm = peeked_next.as_ref().is_some_and(|n| {
             is_drm_only_track(n)
                 && self.drm_standby_cued
@@ -5144,6 +5194,7 @@ impl App {
                 let _ = engine.start_crossfade(dur, curve);
                 self.swap_baseline_xfades = Some(baseline_xfades);
                 self.swap_baseline_preempts = None;
+                self.swap_started_at = Some(Instant::now());
             }
             if let Some(next) = self.queue.advance_next(policy).cloned() {
                 self.persist_queue();
@@ -5172,12 +5223,27 @@ impl App {
                     self.promote_cued_drm_track(next, cue_gen, dur, &curve),
                 ]);
             }
-        } else if remaining <= 0.05
-            && let Some(next) = self.queue.advance_next(policy).cloned()
+        } else if {
+            let decoder_eof_drained = !self.is_swap_in_flight()
+                && pos_secs >= 1.0
+                && tel.active_deck_drained
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.active_decoder_eof());
+            remaining <= 0.05 || decoder_eof_drained
+        } && let Some(next) = self.queue.advance_next(policy).cloned()
         {
+            if remaining > 0.05 {
+                crate::diagnostics::record_breadcrumb(format!(
+                    "eof-advance (track_id={})",
+                    track.id
+                ));
+            }
             self.persist_queue();
             self.maybe_announce_natural_transition(&next);
             if self.standby_track_id == Some(next.id)
+                && has_standby_decoder
                 && !is_drm_only_track(&next)
                 && let Some(engine) = self.engine.as_mut()
             {
@@ -5185,12 +5251,13 @@ impl App {
                 let _ = engine.preempt_to_standby();
                 self.swap_baseline_preempts = Some(baseline_preempts);
                 self.swap_baseline_xfades = None;
+                self.swap_started_at = Some(Instant::now());
                 return Task::batch([sync_task, self.on_track_became_active(next, 0.0)]);
             }
             return Task::batch([sync_task, self.start_playing_track(next)]);
         }
 
-        if self.standby_track_id.is_none() && !self.standby_loading {
+        if self.standby_track_id.is_none() && !self.standby_loading && !self.is_swap_in_flight() {
             return Task::batch([sync_task, self.maybe_preload_standby()]);
         }
         sync_task
@@ -5337,6 +5404,9 @@ impl App {
         self.standby_track_id = None;
         self.standby_loading = false;
         self.crossfade_triggered_for_gen = None;
+        self.swap_baseline_xfades = None;
+        self.swap_baseline_preempts = None;
+        self.swap_started_at = None;
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
@@ -5411,6 +5481,9 @@ impl App {
         self.standby_track_id = None;
         self.standby_loading = false;
         self.crossfade_triggered_for_gen = None;
+        self.swap_baseline_xfades = None;
+        self.swap_baseline_preempts = None;
+        self.swap_started_at = None;
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
@@ -5497,6 +5570,9 @@ impl App {
         self.standby_track_id = None;
         self.standby_loading = false;
         self.crossfade_triggered_for_gen = None;
+        self.swap_baseline_xfades = None;
+        self.swap_baseline_preempts = None;
+        self.swap_started_at = None;
         self.seek_base_secs = 0.0;
         self.engine_pos_at_seek = 0.0;
         self.last_persisted_secs = 0;
@@ -5546,16 +5622,33 @@ impl App {
         self.status_line = format!("Playing: {} — {}", track.artist_name(), track.title);
         self.push_platform_now_playing(true);
 
+        crate::diagnostics::record_breadcrumb(format!(
+            "track active via swap (track_id={})",
+            track.id
+        ));
         let wf_task = fetch_waveform_task(self.http.clone(), track.clone());
         let art_task = self.fetch_artwork_if_needed(track.effective_artwork_url(), true);
         let hero_task = self.fetch_large_artwork_if_needed(track.effective_artwork_url(), true);
-        let preload_task = self.maybe_preload_standby();
+        let preload_task = if !self.is_swap_in_flight() {
+            self.maybe_preload_standby()
+        } else {
+            Task::none()
+        };
         let q_art_task = self.queue_visible_queue_artwork_fetches();
         Task::batch([wf_task, art_task, hero_task, preload_task, q_art_task])
     }
 
+    fn is_swap_in_flight(&self) -> bool {
+        self.swap_baseline_xfades.is_some()
+            || self.swap_baseline_preempts.is_some()
+            || self
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.telemetry().crossfade_active)
+    }
+
     fn maybe_preload_standby(&mut self) -> Task<Message> {
-        if self.standby_loading {
+        if self.standby_loading || self.is_swap_in_flight() {
             return Task::none();
         }
         let Some(next) = self
@@ -11682,6 +11775,11 @@ impl App {
                     sc_model::DeckId::B => 1,
                 })
                 .unwrap_or(0),
+            position_secs: self.active_position_secs(),
+            duration_secs: self.active_duration_secs(),
+            crossfade_active: tel.is_some_and(|t| t.crossfade_active),
+            swap_pending: self.swap_baseline_xfades.is_some()
+                || self.swap_baseline_preempts.is_some(),
             underruns: tel.map(|t| t.underruns).unwrap_or(0),
             stream_errors: tel.map(|t| t.stream_errors).unwrap_or(0),
             crossfades_completed: tel.map(|t| t.crossfades_completed).unwrap_or(0),

@@ -75,6 +75,10 @@ pub struct AppDiagnosticSnapshot {
     pub audio_device_name: Option<String>,
     pub sample_rate: u32,
     pub active_deck: u8,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub crossfade_active: bool,
+    pub swap_pending: bool,
     pub underruns: u64,
     pub stream_errors: u64,
     pub crossfades_completed: u64,
@@ -468,7 +472,7 @@ fn render_report(
              - **Locale / Theme:** `{}` / `{}` | **Autostart:** `{}`\n\
              - **Signed in:** `{}` | **Logs dir:** `{logs_dir_label}`\n\
              - **Playback:** backend=`{}` playing=`{}` track_id=`{track_id}` drm=`{}` drm_helper_running=`{}`\n\
-             - **Audio Engine:** device=`{device}` rate=`{} Hz` deck=`{}` underruns=`{}` stream_errors=`{}` crossfades=`{}`\n\
+             - **Audio Engine:** device=`{device}` rate=`{} Hz` deck=`{}` pos=`{:.1}s/{:.1}s` xfade_active=`{}` swap_pending=`{}` underruns=`{}` stream_errors=`{}` crossfades=`{}`\n\
              - **Audio Settings:** eq=`{}` normalize=`{}` crossfade=`{}` ({:.1}s)\n\
              - **AI DJ Voice:** enabled=`{}` status=`{}`\n\
              - **Library:** queue=`{}` playlists=`{}` likes=`{}`\n\
@@ -484,6 +488,10 @@ fn render_report(
             snap.drm_running,
             snap.sample_rate,
             snap.active_deck,
+            snap.position_secs,
+            snap.duration_secs,
+            snap.crossfade_active,
+            snap.swap_pending,
             snap.underruns,
             snap.stream_errors,
             snap.crossfades_completed,
@@ -506,7 +514,7 @@ fn render_report(
              Locale / Theme: {} / {} | Autostart: {}\n\
              Signed in: {} | Logs dir: {logs_dir_label}\n\
              Playback: backend={} playing={} track_id={track_id} drm={} drm_helper_running={}\n\
-             Audio Engine: device={device} rate={} Hz deck={} underruns={} stream_errors={} crossfades={}\n\
+             Audio Engine: device={device} rate={} Hz deck={} pos={:.1}s/{:.1}s xfade_active={} swap_pending={} underruns={} stream_errors={} crossfades={}\n\
              Audio Settings: eq={} normalize={} crossfade={} ({:.1}s)\n\
              AI DJ Voice: enabled={} status={}\n\
              Library: queue={} playlists={} likes={}\n\
@@ -522,6 +530,10 @@ fn render_report(
             snap.drm_running,
             snap.sample_rate,
             snap.active_deck,
+            snap.position_secs,
+            snap.duration_secs,
+            snap.crossfade_active,
+            snap.swap_pending,
             snap.underruns,
             snap.stream_errors,
             snap.crossfades_completed,

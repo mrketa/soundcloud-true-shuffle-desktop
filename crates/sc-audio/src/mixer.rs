@@ -67,6 +67,7 @@ pub struct MixerSharedTelemetry {
     pub crossfade_active: AtomicBool,
     pub crossfade_progress_bits: AtomicU32,
     pub active_frames_played: AtomicU64,
+    pub active_deck_drained: AtomicBool,
     pub underruns: AtomicU64,
     pub output_frames: AtomicU64,
     pub stream_errors: AtomicU64,
@@ -83,6 +84,7 @@ impl MixerSharedTelemetry {
             crossfade_active: AtomicBool::new(false),
             crossfade_progress_bits: AtomicU32::new(0.0_f32.to_bits()),
             active_frames_played: AtomicU64::new(0),
+            active_deck_drained: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             output_frames: AtomicU64::new(0),
             stream_errors: AtomicU64::new(0),
@@ -110,6 +112,13 @@ impl DeckSlot {
     #[inline]
     fn has_audio(&self) -> bool {
         self.consumer.is_some()
+    }
+
+    #[inline]
+    fn is_drained(&self) -> bool {
+        self.consumer
+            .as_ref()
+            .is_none_or(|c| c.is_abandoned() && c.is_empty())
     }
 
     #[inline]
@@ -142,6 +151,7 @@ struct RenderBatch {
     underruns: u64,
     active_frames_delta: u64,
     active_frames_reset: Option<u64>,
+    active_deck_drained: Option<bool>,
     crossfade_progress_bits: Option<u32>,
 }
 
@@ -304,6 +314,9 @@ impl DualDeckMixer {
                         self.telemetry
                             .active_frames_played
                             .store(0, Ordering::Relaxed);
+                        self.telemetry
+                            .active_deck_drained
+                            .store(false, Ordering::Relaxed);
                     } else {
                         self.slot_mut(deck).env.set_immediate(1.0);
                     }
@@ -314,6 +327,11 @@ impl DualDeckMixer {
                     self.retire_consumer(old);
                     self.slot_mut(deck).env.set_immediate(0.0);
                     self.slot_mut(deck).env.ramp_to(1.0, micro);
+                    if deck == self.active_deck {
+                        self.telemetry
+                            .active_deck_drained
+                            .store(false, Ordering::Relaxed);
+                    }
                     if self.playing {
                         self.master_ramp.ramp_to(1.0, micro);
                     }
@@ -425,6 +443,9 @@ impl DualDeckMixer {
                         self.telemetry
                             .active_frames_played
                             .store(0, Ordering::Relaxed);
+                        self.telemetry
+                            .active_deck_drained
+                            .store(false, Ordering::Relaxed);
                         self.telemetry.preempt_swaps.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -523,11 +544,19 @@ impl DualDeckMixer {
                 .active_frames_played
                 .store(0, Ordering::Relaxed);
         }
+        self.telemetry
+            .active_deck_drained
+            .store(false, Ordering::Relaxed);
         self.telemetry.preempt_swaps.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     fn flush_batch(&self, batch: &RenderBatch) {
+        if let Some(drained) = batch.active_deck_drained {
+            self.telemetry
+                .active_deck_drained
+                .store(drained, Ordering::Relaxed);
+        }
         if let Some(reset_val) = batch.active_frames_reset {
             self.telemetry
                 .active_frames_played
@@ -627,19 +656,23 @@ impl DualDeckMixer {
                     .fetch_add(1, Ordering::Relaxed);
                 batch.active_frames_reset = Some(self.crossfade_cursor);
                 batch.active_frames_delta = 0;
+                batch.active_deck_drained = Some(false);
             }
             (out_l * g_out + in_l * g_in, out_r * g_out + in_r * g_in)
         } else {
-            let (mut al, mut ar, env_g) = match self.active_deck {
+            let (mut al, mut ar, env_g, is_drained) = match self.active_deck {
                 DeckId::A => {
                     let (x, y) = self.deck_a.pop_stereo(&mut batch.underruns);
-                    (x, y, self.deck_a.env.next_value())
+                    (x, y, self.deck_a.env.next_value(), self.deck_a.is_drained())
                 }
                 DeckId::B => {
                     let (x, y) = self.deck_b.pop_stereo(&mut batch.underruns);
-                    (x, y, self.deck_b.env.next_value())
+                    (x, y, self.deck_b.env.next_value(), self.deck_b.is_drained())
                 }
             };
+            if self.playing && matches!(self.solo_fade, SoloFade::None) && !self.preempt_pending {
+                batch.active_deck_drained = Some(is_drained);
+            }
             al *= env_g;
             ar *= env_g;
             let mut finished_fade_out = false;
@@ -807,5 +840,39 @@ fn deck_code(deck: DeckId) -> u8 {
     match deck {
         DeckId::A => 0,
         DeckId::B => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtrb::RingBuffer;
+
+    #[test]
+    fn active_deck_drained_tracks_abandoned_empty_consumer() {
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(16);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(16);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(48_000, 2, 0.8, false, cmd_rx, garbage_tx, Arc::clone(&telemetry));
+
+        let (mut prod, cons) = RingBuffer::<f32>::new(16);
+        prod.push(0.25).unwrap();
+        prod.push(0.25).unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: cons,
+                auto_level_gain: 1.0,
+                make_active: true,
+            })
+            .unwrap();
+
+        let mut out = [0.0_f32; 4];
+        mixer.render_stereo_f32(&mut out);
+        assert!(!telemetry.active_deck_drained.load(Ordering::Relaxed));
+
+        drop(prod);
+        mixer.render_stereo_f32(&mut out);
+        assert!(telemetry.active_deck_drained.load(Ordering::Relaxed));
     }
 }

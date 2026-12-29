@@ -49,6 +49,7 @@ pub struct EngineTelemetry {
     pub crossfade_active: bool,
     pub crossfade_progress: f32,
     pub active_position_secs: f64,
+    pub active_deck_drained: bool,
     pub underruns: u64,
     pub output_frames: u64,
     pub stream_errors: u64,
@@ -151,6 +152,18 @@ impl AudioEngine {
         }
     }
 
+    pub fn has_standby_decoder(&self) -> bool {
+        self.standby_deck.is_some()
+    }
+
+    pub fn active_decoder_eof(&self) -> bool {
+        let active = match self.active_deck() {
+            DeckId::A => self.deck_a.as_ref(),
+            DeckId::B => self.deck_b.as_ref(),
+        };
+        active.is_some_and(|h| h.eof_flag.load(Ordering::Acquire))
+    }
+
     fn send_cmd(&self, cmd: MixerCommand) -> Result<(), AudioError> {
         let mut tx = self
             .cmd_tx
@@ -221,6 +234,7 @@ impl AudioEngine {
         source: AudioSource,
         auto_level_stats: Option<&AutoLevelStats>,
     ) -> Result<(), AudioError> {
+        ensure_not_crossfading(self.telemetry.crossfade_active.load(Ordering::Relaxed))?;
         self.reap_retired_consumers();
         let target_deck = self.standby_deck_id();
         let gain = auto_level_stats
@@ -444,6 +458,7 @@ impl AudioEngine {
                 self.telemetry.crossfade_progress_bits.load(Ordering::Relaxed),
             ),
             active_position_secs: frames as f64 / sr as f64,
+            active_deck_drained: self.telemetry.active_deck_drained.load(Ordering::Relaxed),
             underruns: self.telemetry.underruns.load(Ordering::Relaxed),
             output_frames: self.telemetry.output_frames.load(Ordering::Relaxed),
             stream_errors: self.telemetry.stream_errors.load(Ordering::Relaxed),
@@ -463,5 +478,25 @@ impl Drop for AudioEngine {
             h.signal_stop();
         }
         self.reap_retired_consumers();
+    }
+}
+
+fn ensure_not_crossfading(crossfade_active: bool) -> Result<(), AudioError> {
+    if crossfade_active {
+        return Err(AudioError::Device(
+            "crossfade active; defer standby preload".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn preload_guard_rejects_when_crossfade_active() {
+        assert!(ensure_not_crossfading(false).is_ok());
+        assert!(ensure_not_crossfading(true).is_err());
     }
 }
