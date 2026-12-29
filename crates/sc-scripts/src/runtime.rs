@@ -4461,7 +4461,15 @@ fn install_script_globals(
                     if let Some(opts_obj) = opts_val.as_object() {
                         let method_val = opts_obj.get(js_string!("method"), ctx)?;
                         if !method_val.is_null_or_undefined() {
-                            opts.method = method_val.to_string(ctx)?.to_std_string_escaped();
+                            let method_js = method_val.to_string(ctx)?;
+                            if method_js.len() > 32 {
+                                return Err(JsNativeError::typ()
+                                    .with_message(
+                                        "HTTP method exceeds maximum length of 32 characters",
+                                    )
+                                    .into());
+                            }
+                            opts.method = method_js.to_std_string_escaped();
                         }
                         let headers_val = opts_obj.get(js_string!("headers"), ctx)?;
                         if let Some(headers_obj) = headers_val.as_object() {
@@ -6393,6 +6401,45 @@ sc.log("TOOMANY:" + tooManyRejected + "|GETTER:" + getterRan);
             *second_rx.borrow(),
             "shutdown must trip the active generation cancel token"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn net_fetch_rejects_oversized_method() {
+        let dir = make_temp_dir("oversized-method");
+        fs::write(
+            dir.join("oversized-method.js"),
+            r#"// @name Oversized Method
+// @permissions net:fetch
+// @connect example.com
+let rejected = false;
+try {
+  sc.net.fetch("https://example.com", { method: "A".repeat(33) });
+} catch (e) {
+  rejected = String(e).includes("HTTP method exceeds maximum length");
+}
+sc.log("METHOD_REJECTED:" + rejected);
+"#,
+        )
+        .unwrap();
+
+        let approved = approved_map(&dir);
+        let mut mgr = ScriptManagerHandle::new(dir.clone(), None);
+        mgr.sync_config(true, &approved);
+        let done = wait_until(Duration::from_secs(5), || {
+            mgr.ui_snapshot()
+                .scripts
+                .iter()
+                .find(|s| s.manifest.id == "oversized-method")
+                .is_some_and(|s| s.logs.iter().any(|l| l.contains("METHOD_REJECTED:true")))
+        });
+        assert!(
+            done,
+            "oversized method rejection assertion failed: {:?}",
+            mgr.ui_snapshot().scripts
+        );
+
+        mgr.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

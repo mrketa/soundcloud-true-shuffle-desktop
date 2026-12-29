@@ -1119,7 +1119,9 @@ fn apply_staged_update_platform(staged: &StagedUpdate) -> Result<ApplyOutcome, S
             let script = r#"#!/bin/sh
 set -eu
 cleanup() {
-    rm -f "$SC_UPDATER_TARGET.new"
+    if [ -n "${SC_UPDATER_TARGET:-}" ]; then
+        rm -f "$SC_UPDATER_TARGET.new"
+    fi
     if [ -n "${SC_UPDATER_STAGE_DIR:-}" ]; then
         rm -rf "$SC_UPDATER_STAGE_DIR"
     fi

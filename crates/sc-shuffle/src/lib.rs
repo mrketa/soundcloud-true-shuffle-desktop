@@ -646,7 +646,7 @@ impl TrueShuffleQueue {
         if let Some((_, id)) = self.first_playable_in_order(&self.order, start, drm_policy) {
             return self.tracks.get(&id);
         }
-        let prev_id = if self.current_removed {
+        let prev_id = if self.current_removed || self.current_removed_at_tail {
             None
         } else {
             self.current_index.and_then(|i| self.order.get(i).copied())
@@ -836,6 +836,7 @@ impl TrueShuffleQueue {
 
         let cur = self.current_index.unwrap_or(0).min(self.order.len() - 1);
         if !self.current_removed && self.order[cur] == id {
+            self.current_removed_at_tail = false;
             self.invalidate_and_prepare_next_round();
             self.bump_revision();
             return self.tracks.get(&id);
@@ -1025,10 +1026,19 @@ impl TrueShuffleQueue {
         }
         let prev_cur = self.current_index;
         let cur_id = prev_cur.and_then(|i| self.order.get(i).copied());
-        let prev_pn_start = prev_cur.map(|i| i + 1).unwrap_or(0);
+        let includes_cur_pn = self.current_removed && self.current_removed_is_play_next;
+        let prev_pn_start = prev_cur
+            .map(|i| if includes_cur_pn { i } else { i + 1 })
+            .unwrap_or(0);
+        let prev_pn_len = if includes_cur_pn {
+            self.play_next_count.saturating_add(1)
+        } else {
+            self.play_next_count
+        };
         let prev_pn_end = prev_pn_start
-            .saturating_add(self.play_next_count)
+            .saturating_add(prev_pn_len)
             .min(self.order.len());
+        let prev_pn_len = prev_pn_end.saturating_sub(prev_pn_start);
         let moved_was_pn = prev_cur.is_some() && from >= prev_pn_start && from < prev_pn_end;
 
         let item = self.order.remove(from);
@@ -1037,28 +1047,48 @@ impl TrueShuffleQueue {
             && let Some(cid) = cur_id
         {
             self.current_index = self.order.iter().position(|&id| id == cid);
+        } else if self.current_removed
+            && let Some(old_cur) = prev_cur
+        {
+            if from < old_cur && to >= old_cur {
+                self.current_index = Some(old_cur - 1);
+            } else if from > old_cur && to < old_cur {
+                self.current_index = Some(old_cur + 1);
+            }
         }
         if let (Some(old_cur), Some(new_cur)) = (prev_cur, self.current_index) {
             if !self.current_removed && from == old_cur {
                 self.play_next_count = 0;
             } else {
-                let new_pn_start = new_cur + 1;
+                let new_pn_start = if includes_cur_pn {
+                    new_cur
+                } else {
+                    new_cur + 1
+                };
+                let mut new_pn_len = prev_pn_len;
                 if moved_was_pn {
-                    let stayed_in_pn =
-                        to >= new_pn_start && to < new_pn_start + self.play_next_count;
+                    let stayed_in_pn = to >= new_pn_start && to < new_pn_start + prev_pn_len;
                     if !stayed_in_pn {
-                        self.play_next_count = self.play_next_count.saturating_sub(1);
+                        new_pn_len = new_pn_len.saturating_sub(1);
                     }
                 } else {
-                    let entered_pn =
-                        to >= new_pn_start && to < new_pn_start + self.play_next_count;
+                    let entered_pn = to >= new_pn_start && to < new_pn_start + prev_pn_len;
                     if entered_pn {
-                        self.play_next_count = self.play_next_count.saturating_add(1);
+                        new_pn_len = new_pn_len.saturating_add(1);
                     }
                 }
-                self.play_next_count = self
-                    .play_next_count
-                    .min(self.order.len().saturating_sub(new_pn_start));
+                new_pn_len = new_pn_len.min(self.order.len().saturating_sub(new_pn_start));
+                if includes_cur_pn {
+                    if new_pn_len == 0 {
+                        self.current_removed_is_play_next = false;
+                        self.play_next_count = 0;
+                    } else {
+                        self.current_removed_is_play_next = true;
+                        self.play_next_count = new_pn_len - 1;
+                    }
+                } else {
+                    self.play_next_count = new_pn_len;
+                }
             }
         }
         self.invalidate_and_prepare_next_round();
@@ -2211,5 +2241,102 @@ mod tests {
         assert_eq!(qm.order(), &[1, 4, 5, 3]);
         assert_eq!(qm.current_index(), Some(1));
         assert_eq!(qm.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 4);
+    }
+
+    #[test]
+    fn move_slot_with_current_removed_play_next_and_crossing_cur() {
+        let mut q = TrueShuffleQueue::new(false);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "H", "Artist"),
+                make_track(2, "Cur", "Artist"),
+                make_track(3, "R0", "Artist"),
+                make_track(4, "R1", "Artist"),
+            ],
+            Some(1),
+        );
+        assert_eq!(q.advance_next(DrmPolicy::SkipInShuffle).unwrap().id, 2);
+        assert!(q.play_next(make_track(10, "PN0", "DJ")));
+        assert!(q.play_next(make_track(11, "PN1", "DJ")));
+        // Remove current -> lands on PN0 with current_removed_is_play_next=true, play_next_count=1.
+        assert_eq!(q.remove_at(1).unwrap().id, 2);
+        assert!(q.is_current_removed());
+        assert!(q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 1);
+        assert_eq!(q.order(), &[1, 10, 11, 3, 4]);
+        assert_eq!(q.current_index(), Some(1));
+
+        // Move PN0 (old_cur) out past the window -> only PN1 remains in Play-Next.
+        assert!(q.move_slot(1, 4));
+        assert_eq!(q.order(), &[1, 11, 3, 4, 10]);
+        assert!(q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 0);
+
+        // Move R1 into old_cur -> enters the Play-Next window alongside PN1.
+        assert!(q.move_slot(3, 1));
+        assert_eq!(q.order(), &[1, 4, 11, 3, 10]);
+        assert!(q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 1);
+
+        // Move R0 from after old_cur to before old_cur -> keeps order[current_index] on 4.
+        assert!(q.move_slot(3, 0));
+        assert_eq!(q.order(), &[3, 1, 4, 11, 10]);
+        assert_eq!(q.current_index(), Some(2));
+        assert!(q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 1);
+
+        // Move R0 from before old_cur across old_cur -> keeps order[current_index] on 4.
+        assert!(q.move_slot(0, 4));
+        assert_eq!(q.order(), &[1, 4, 11, 10, 3]);
+        assert_eq!(q.current_index(), Some(1));
+        assert!(q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 1);
+
+        // Drain the Play-Next window out past the end clears current_removed_is_play_next.
+        assert!(q.move_slot(1, 4));
+        assert_eq!(q.order(), &[1, 11, 10, 3, 4]);
+        assert!(q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 0);
+        assert!(q.move_slot(1, 4));
+        assert_eq!(q.order(), &[1, 10, 3, 4, 11]);
+        assert!(!q.current_removed_is_play_next);
+        assert_eq!(q.play_next_count, 0);
+    }
+
+    #[test]
+    fn peek_next_playable_and_play_now_respect_current_removed_at_tail() {
+        let mut q = TrueShuffleQueue::new(true);
+        q.replace_source(
+            SourceId::Likes,
+            "Likes",
+            vec![
+                make_track(1, "A", "Artist"),
+                make_track(2, "B", "Artist"),
+                make_track(3, "C", "Artist"),
+            ],
+            Some(1),
+        );
+        let other_id = q.order()[0];
+        let pred_id = q.order()[1];
+        let tail_id = q.order()[2];
+        assert_eq!(q.jump_to(2).unwrap().id, tail_id);
+        assert_eq!(q.remove_at(2).unwrap().id, tail_id);
+        assert!(!q.is_current_removed());
+        assert!(q.current_removed_at_tail);
+        q.next_round_order = Some(vec![pred_id, other_id]);
+
+        // peek_next_playable must match advance_next (prev_id = None, so pred_id is allowed).
+        assert_eq!(
+            q.peek_next_playable(DrmPolicy::SkipInShuffle).unwrap().id,
+            pred_id
+        );
+
+        // play_now on the current track clears current_removed_at_tail on early return.
+        let cur_track = q.current_track().unwrap().clone();
+        assert_eq!(cur_track.id, pred_id);
+        assert_eq!(q.play_now(cur_track).unwrap().id, pred_id);
+        assert!(!q.current_removed_at_tail);
     }
 }

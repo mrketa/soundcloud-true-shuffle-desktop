@@ -65,7 +65,7 @@ pub(crate) fn configure_child_deathsig(cmd: &mut Command) {
     // Callers (DrmDeck::ensure_warm, DjVoiceClient::ensure_started) run on the main UI thread.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as std::ffi::c_ulong) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::getppid() != parent_pid {

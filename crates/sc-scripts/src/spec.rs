@@ -538,7 +538,7 @@ Authorization: Bearer <token>
 
 WebSocket upgrades (`/api/v1/ws`) also accept `?token=<token>` for browser and OBS clients that cannot send custom headers. Normal HTTP routes do **not** accept `?token=`.
 
-Requests must carry a matching `Host` header (`127.0.0.1:<port>` or `localhost:<port>`). If an `Origin` header is present, only `null`, `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` are allowed.
+Requests must carry a matching `Host` header (`127.0.0.1:<port>` or `localhost:<port>`). If an `Origin` header is present, only `file://`, `http://127.0.0.1[:port]`, and `http://localhost[:port]` are allowed.
 
 ## Endpoints
 

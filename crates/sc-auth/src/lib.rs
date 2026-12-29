@@ -207,6 +207,8 @@ impl KeyringCredentialStore {
                 None => match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => {
                         #[cfg(target_os = "linux")]
+                        if linux_session_fallback_path(&self.service)
+                            .is_some_and(|p| p.exists())
                         {
                             let _ = write_linux_fallback_key(&self.service, key, None);
                         }

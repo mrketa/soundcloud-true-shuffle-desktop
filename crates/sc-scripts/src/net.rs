@@ -235,7 +235,7 @@ async fn race_cancel_and_timeout<T>(
     };
 
     tokio::select! {
-        () = cancel_fut => Err("Network request cancelled on shutdown".to_string()),
+        () = cancel_fut => Err("Network request cancelled".to_string()),
         res = tokio::time::timeout(timeout, work) => {
             res.map_err(|_| "Network request timed out after 10 seconds".to_string())?
         }
