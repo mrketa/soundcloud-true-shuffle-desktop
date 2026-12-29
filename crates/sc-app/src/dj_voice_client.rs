@@ -179,9 +179,9 @@ impl DjVoiceClient {
                             break;
                         };
                         if logged < 200 {
-                            logged += 1;
                             let trimmed = line.trim();
                             if !trimmed.is_empty() {
+                                logged += 1;
                                 let clipped: String = trimmed.chars().take(1024).collect();
                                 crate::diagnostics::warn("dj-voice-stderr", clipped);
                             }
@@ -364,6 +364,7 @@ impl DjVoiceClient {
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.stdin_tx = None;
+                self.exited.store(true, Ordering::Release);
                 self.latest_wanted_id.store(prev_wanted, Ordering::Release);
                 None
             }
@@ -387,13 +388,19 @@ impl DjVoiceClient {
             None
         };
 
-        if let Some(exit_status_opt) = observed_exit {
+        if let Some(mut exit_status_opt) = observed_exit {
             let (pending_status, last_error) = if let Ok(mut g) = self.state.lock() {
                 (g.status.take(), g.last_error.clone())
             } else {
                 (None, None)
             };
             self.wait_briefly_for_reader();
+            if exit_status_opt.is_none()
+                && let Some(child) = self.child.as_mut()
+                && let Ok(Some(exit_status)) = child.try_wait()
+            {
+                exit_status_opt = Some(exit_status);
+            }
             let (post_status, post_last_error) = if let Ok(mut g) = self.state.lock() {
                 (g.status.take(), g.last_error.clone())
             } else {
@@ -670,5 +677,39 @@ mod tests {
         assert_eq!(status, Some(DjVoiceStatus::Off));
         assert!(!client.is_running());
         assert!(client.child.is_none());
+    }
+
+    #[test]
+    fn poll_repoll_try_wait_surfaces_fast_nonzero_exit_after_exited_flag() {
+        let mut child = spawn_exit_child(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+
+        let mut client = DjVoiceClient::new();
+        client.child = Some(child);
+        client.exited.store(true, Ordering::Release);
+        let (status, clip) = client.poll();
+        assert!(clip.is_none());
+        assert!(matches!(status, Some(DjVoiceStatus::Error(ref msg)) if msg.contains("exited unexpectedly")));
+        assert!(!client.is_running());
+    }
+
+    #[test]
+    fn disconnected_stdin_marks_client_not_running() {
+        let child = spawn_hung_child();
+        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        drop(rx);
+        let mut client = DjVoiceClient::new();
+        client.child = Some(child);
+        client.stdin_tx = Some(tx);
+        client.exited.store(false, Ordering::Release);
+
+        assert!(client.is_running());
+        assert!(client.request_synthesis("hello", DjVoiceId::default()).is_none());
+        assert!(!client.is_running());
+        client.shutdown();
     }
 }

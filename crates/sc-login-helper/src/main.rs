@@ -402,7 +402,7 @@ fn build_compact_refresh_cookies(all_cookies: &BTreeMap<String, String>) -> (Str
         if !is_essential_cookie_name(name) || val.is_empty() {
             continue;
         }
-        if name == "oauth_token" || name == "datadome" {
+        if name.eq_ignore_ascii_case("oauth_token") || name.eq_ignore_ascii_case("datadome") {
             continue;
         }
         let pair = format!("{name}={val}");
@@ -945,6 +945,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   }
 
   function checkWidgetEndOfTrack(el) {
+    if (cueMode) return;
     if (!el || el !== activeAudio) return;
     if (!el.paused || manualPause || suppressAutoplay || currentGen <= 0) return;
     const effectiveDur = getEffectiveDuration(el);
@@ -1056,12 +1057,38 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     return activeAudio;
   }
 
+  function blockUnexpectedAudioSwitch(el) {
+    if (
+      !el ||
+      !activeAudio ||
+      el === activeAudio ||
+      currentGen <= 0 ||
+      cueMode ||
+      manualPause ||
+      suppressAutoplay ||
+      lastObservedPos <= 1.0
+    ) {
+      return false;
+    }
+    emitEndedIfNeeded("unexpected_new_audio_element");
+    suppressAutoplay = true;
+    try { el.pause(); } catch (_) {}
+    return true;
+  }
+
   function registerAudio(el, preferActive) {
     if (!el || typeof el.addEventListener !== "function") return;
     const tag = (el.tagName || "").toLowerCase();
     if (tag !== "audio") return;
     audioElements.add(el);
-    if (preferActive || !activeAudio) activeAudio = el;
+    const keepCurrent =
+      activeAudio &&
+      el !== activeAudio &&
+      currentGen > 0 &&
+      !cueMode &&
+      !manualPause &&
+      lastObservedPos > 1.0;
+    if ((preferActive && !keepCurrent) || !activeAudio) activeAudio = el;
     if (hookedElements.has(el)) {
       applyAudioSettings(el);
       return;
@@ -1075,6 +1102,9 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     el.addEventListener("playing", () => {
       if (suppressAutoplay) {
         try { el.pause(); } catch (_) {}
+        return;
+      }
+      if (blockUnexpectedAudioSwitch(el)) {
         return;
       }
       activeAudio = el;
@@ -1104,6 +1134,9 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     el.addEventListener("play", () => {
       if (suppressAutoplay) {
         try { el.pause(); } catch (_) {}
+        return;
+      }
+      if (blockUnexpectedAudioSwitch(el)) {
         return;
       }
       activeAudio = el;
@@ -1161,10 +1194,12 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     });
     function handleSourceSwap() {
       if (el !== activeAudio || currentGen <= 0 || cueMode) return;
-      if (lastObservedPos > 1.0 && !manualPause) {
-        emitEndedIfNeeded("source_swapped_at_eof");
-        suppressAutoplay = true;
+      if (lastObservedPos <= 1.0 || manualPause) return;
+      if (Number.isFinite(el.duration) && el.duration > 3.0 && lastObservedPos < 0.85 * el.duration) {
+        return;
       }
+      emitEndedIfNeeded("source_swapped_at_eof");
+      suppressAutoplay = true;
     }
     el.addEventListener("emptied", handleSourceSwap);
     el.addEventListener("loadstart", handleSourceSwap);
@@ -1229,6 +1264,29 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     return null;
   }
 
+  function isPlayButtonInPauseState(btn) {
+    if (!btn) return false;
+    return (
+      btn.classList.contains("sc-button-pause") ||
+      /pause/i.test(btn.getAttribute("title") || "") ||
+      /pause/i.test(btn.getAttribute("aria-label") || "")
+    );
+  }
+
+  function sanitizePlayError(err) {
+    const name = err && typeof err.name === "string" && err.name.trim() ? err.name.trim() : "";
+    const raw = err && err.message ? String(err.message) : String(err || "play rejected");
+    const redacted = raw
+      .replace(/https?:\/\/\S+/gi, "[redacted-url]")
+      .replace(/\?\S+/g, "?[redacted]")
+      .trim()
+      .slice(0, 160);
+    if (name && redacted && !redacted.toLowerCase().startsWith(name.toLowerCase())) {
+      return name + ": " + redacted;
+    }
+    return name || redacted || "play rejected";
+  }
+
   function startAutoPlayWatchdog(gen) {
     clearWatchdog();
     const startedAt = Date.now();
@@ -1263,11 +1321,7 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       if (Date.now() - lastClickAt >= 1500) {
         const playBtn = findTrackPlayButton();
         if (playBtn) {
-          const isPauseState =
-            playBtn.classList.contains("sc-button-pause") ||
-            /pause/i.test(playBtn.getAttribute("title") || "") ||
-            /pause/i.test(playBtn.getAttribute("aria-label") || "");
-          if (!isPauseState) {
+          if (!isPlayButtonInPauseState(playBtn)) {
             lastClickAt = Date.now();
             postIpc({ type: "debug", msg: "clicking_play: " + (playBtn.className || playBtn.tagName) });
             try { playBtn.click(); } catch (_) {}
@@ -1282,6 +1336,9 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   const origPlay = HTMLMediaElement.prototype.play;
   if (typeof origPlay === "function") {
     HTMLMediaElement.prototype.play = function() {
+      if (blockUnexpectedAudioSwitch(this)) {
+        return Promise.resolve();
+      }
       registerAudio(this, true);
       if (suppressAutoplay) {
         try { this.pause(); } catch (_) {}
@@ -1326,10 +1383,10 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
     if (res && typeof res.catch === "function") {
       res.catch((err) => {
         if (currentGen !== gen || suppressAutoplay || manualPause) return;
-        const errMsg = err && err.message ? String(err.message) : String(err || "play rejected");
+        const errMsg = sanitizePlayError(err);
         postIpc({ type: "debug", msg: "play_rejected: " + errMsg });
         const playBtn = findTrackPlayButton();
-        if (playBtn && Date.now() - lastClickAt >= 1000) {
+        if (playBtn && !isPlayButtonInPauseState(playBtn) && Date.now() - lastClickAt >= 1000) {
           lastClickAt = Date.now();
           try { playBtn.click(); } catch (_) {}
         } else if (!watchdogTimer) {
@@ -1434,24 +1491,21 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
       suppressAutoplay = false;
       manualPause = false;
       cueMode = false;
+      lastEndedGen = 0;
       clearRamp();
       activeVolumeMultiplier = 1.0;
       const el = pickBestAudio();
       if (el) {
-        if (el.ended || !Number.isFinite(el.currentTime) || el.currentTime < 1.0) {
-          lastEndedGen = 0;
-        }
         applyAudioSettings(el);
         ensureStateTimer();
         if (currentGen > 0) startAutoPlayWatchdog(currentGen);
         attemptPlay(el, currentGen);
         emitState();
       } else {
-        lastEndedGen = 0;
         ensureStateTimer();
         if (currentGen > 0) startAutoPlayWatchdog(currentGen);
         const playBtn = findTrackPlayButton();
-        if (playBtn) {
+        if (playBtn && !isPlayButtonInPauseState(playBtn)) {
           try { playBtn.click(); } catch (_) {}
         }
       }
@@ -1537,8 +1591,10 @@ const DRM_BRIDGE_SCRIPT: &str = r##"(function() {
   window.addEventListener("load", notifyPageReady);
 })();"##;
 
+#[cfg(windows)]
 const DRM_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --disable-gpu --disable-gpu-compositing --in-process-gpu --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --js-flags=--max-old-space-size=48 --disable-extensions --disable-sync --disable-translate --disable-background-networking --disable-default-apps --disable-component-extensions-with-background-pages --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AutofillServerCommunication,CalculateNativeWinOcclusion,AudioServiceOutOfProcess";
 
+#[cfg(any(windows, test))]
 const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
     "*google-analytics.com*",
     "*googletagmanager.com*",
@@ -1562,8 +1618,8 @@ const DRM_BLOCKED_TRACKER_PATTERNS: &[&str] = &[
     "*api-v2.soundcloud.com/tracks/*/recommendations*",
     "*api-v2.soundcloud.com/tracks/*/reposters*",
     "*api-v2.soundcloud.com/tracks/*/likers*",
-    "*api-widget.soundcloud.com/*/related*",
-    "*api-widget.soundcloud.com/*/recommendations*",
+    "*api-widget.soundcloud.com/tracks/*/related*",
+    "*api-widget.soundcloud.com/tracks/*/recommendations*",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -2603,12 +2659,31 @@ mod tests {
     }
 
     #[test]
+    fn compact_refresh_cookies_skips_oauth_and_datadome_case_insensitively() {
+        let mut cookies = std::collections::BTreeMap::new();
+        cookies.insert("OAUTH_TOKEN".to_string(), "secret-oauth".to_string());
+        cookies.insert("DataDome".to_string(), "secret-dd".to_string());
+        cookies.insert("SC_Session".to_string(), "sess-123".to_string());
+        cookies.insert("XSRF-TOKEN".to_string(), "csrf-456".to_string());
+        let (header, names) = super::build_compact_refresh_cookies(&cookies);
+        assert!(!header.contains("secret-oauth"));
+        assert!(!header.contains("secret-dd"));
+        assert!(header.contains("SC_Session=sess-123"));
+        assert!(header.contains("XSRF-TOKEN=csrf-456"));
+        assert_eq!(names, vec!["SC_Session", "XSRF-TOKEN"]);
+    }
+
+    #[test]
     fn drm_bridge_script_enforces_safety_invariants() {
         assert!(DRM_BRIDGE_SCRIPT.contains("if (window !== window.top) return;"));
         assert!(DRM_BRIDGE_SCRIPT.contains("let desiredVolume = 0.0;"));
         assert!(DRM_BRIDGE_SCRIPT.contains("let desiredMuted = true;"));
         assert!(DRM_BRIDGE_SCRIPT.contains("let activeVolumeMultiplier = 0.0;"));
         assert!(DRM_BRIDGE_SCRIPT.contains("let suppressAutoplay = true;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("if (cueMode) return;"));
+        assert!(DRM_BRIDGE_SCRIPT.contains("blockUnexpectedAudioSwitch("));
+        assert!(DRM_BRIDGE_SCRIPT.contains("sanitizePlayError("));
+        assert!(DRM_BRIDGE_SCRIPT.contains("isPlayButtonInPauseState("));
         assert!(DRM_BRIDGE_SCRIPT.contains("el.addEventListener(\"emptied\", handleSourceSwap);"));
         assert!(DRM_BRIDGE_SCRIPT.contains("el.addEventListener(\"loadstart\", handleSourceSwap);"));
         assert!(DRM_BRIDGE_SCRIPT.contains("lastEndedGen = 0;"));
@@ -2616,7 +2691,11 @@ mod tests {
         assert!(DRM_BRIDGE_SCRIPT.contains("lastObservedPos >= 0.85 * effectiveDur"));
         assert!(!DRM_BRIDGE_SCRIPT.contains(".catch(() => {})"));
         assert!(
-            DRM_BLOCKED_TRACKER_PATTERNS.contains(&"*api-widget.soundcloud.com/*/related*")
+            DRM_BLOCKED_TRACKER_PATTERNS.contains(&"*api-widget.soundcloud.com/tracks/*/related*")
+        );
+        assert!(
+            DRM_BLOCKED_TRACKER_PATTERNS
+                .contains(&"*api-widget.soundcloud.com/tracks/*/recommendations*")
         );
     }
 

@@ -231,7 +231,12 @@ impl DrmDeck {
         match child.try_wait() {
             Ok(None) => {
                 if self.stdin.is_none() {
+                    let err_gen = self.last_gen;
                     self.shutdown();
+                    if err_gen > 0 {
+                        self.last_gen = err_gen;
+                        self.unexpected_exit = true;
+                    }
                     return false;
                 }
                 true
@@ -698,14 +703,25 @@ impl DrmDeck {
 
     fn send_cmd(&mut self, cmd: &DrmCmd<'_>) -> Result<(), String> {
         let json = serialize_drm_cmd(cmd)?;
+        let is_teardown = matches!(cmd, DrmCmd::Stop | DrmCmd::Quit);
         let Some(stdin) = self.stdin.as_mut() else {
             if self.child.is_some() {
+                let err_gen = self.last_gen;
                 self.shutdown();
+                if !is_teardown && err_gen > 0 {
+                    self.last_gen = err_gen;
+                    self.unexpected_exit = true;
+                }
             }
             return Err("DRM helper stdin is not open".to_string());
         };
         if let Err(err) = writeln!(stdin, "{json}").and_then(|_| stdin.flush()) {
+            let err_gen = self.last_gen;
             self.shutdown();
+            if !is_teardown && err_gen > 0 {
+                self.last_gen = err_gen;
+                self.unexpected_exit = true;
+            }
             return Err(format!("failed to send DRM command: {err}"));
         }
         Ok(())
@@ -1023,17 +1039,50 @@ mod tests {
     }
 
     #[test]
-    fn send_cmd_error_shuts_down_broken_child() {
+    fn send_cmd_error_shuts_down_broken_child_and_preserves_crash_gen() {
         let mut child = spawn_sleeping_child();
         let stdin = child.stdin.take();
         let mut deck = DrmDeck::new();
         deck.child = Some(child);
         deck.stdin = stdin;
-        deck.last_gen = 3;
+        deck.last_gen = 9;
         // Drop stdin without using shutdown to simulate a broken stdin handle.
         deck.stdin = None;
         let err = deck.send_cmd(&DrmCmd::Play).unwrap_err();
         assert!(err.contains("stdin is not open"));
         assert!(!deck.has_child());
+        let res = deck.poll();
+        assert!(!res.telemetry.playing);
+        assert!(matches!(res.error, Some((9, _))));
+        assert_eq!(deck.poll().error, None);
+    }
+
+    #[test]
+    fn is_running_without_stdin_preserves_active_gen_for_poll() {
+        let child = spawn_sleeping_child();
+        let mut deck = DrmDeck::new();
+        deck.child = Some(child);
+        deck.stdin = None;
+        deck.last_gen = 9;
+
+        assert!(!deck.is_running());
+        assert!(!deck.has_child());
+        let res = deck.poll();
+        assert!(!res.telemetry.playing);
+        assert!(matches!(res.error, Some((9, _))));
+        assert_eq!(deck.poll().error, None);
+    }
+
+    #[test]
+    fn send_cmd_stop_failure_does_not_report_unexpected_exit() {
+        let child = spawn_sleeping_child();
+        let mut deck = DrmDeck::new();
+        deck.child = Some(child);
+        deck.stdin = None;
+        deck.last_gen = 9;
+
+        let _ = deck.send_cmd(&DrmCmd::Stop);
+        assert!(!deck.has_child());
+        assert_eq!(deck.poll().error, None);
     }
 }
