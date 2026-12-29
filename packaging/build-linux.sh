@@ -76,6 +76,31 @@ except Exception:
         shutil.copy2(src, out / f"{s}.png")
 PY
 
+stage_shared_libs() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  local seen=""
+  shopt -s nullglob
+  for so in "$src_dir"/*.so "$src_dir"/*.so.*; do
+    local real
+    real="$(readlink -f "$so")"
+    [[ -f "$real" ]] || continue
+    local real_base
+    real_base="$(basename "$real")"
+    if [[ ":$seen:" != *":$real_base:"* ]]; then
+      cp -f "$real" "$dst_dir/$real_base"
+      chmod 755 "$dst_dir/$real_base"
+      seen="${seen}:${real_base}"
+    fi
+    local link_name
+    link_name="$(basename "$so")"
+    if [[ "$link_name" != "$real_base" ]]; then
+      ln -sfn "$real_base" "$dst_dir/$link_name"
+    fi
+  done
+  shopt -u nullglob
+}
+
 # 1) Portable .tar.gz archive
 TAR_STAGE="$DIST_DIR/.tar-stage/${PKG_ID}-v${VERSION}-linux-${ARCH_LABEL}"
 TAR_NAME="SoundCloud-True-Shuffle-Desktop-v${VERSION}-linux-${ARCH_LABEL}.tar.gz"
@@ -83,11 +108,7 @@ rm -rf "$DIST_DIR/.tar-stage" "$DIST_DIR/$TAR_NAME"
 mkdir -p "$TAR_STAGE"
 cp "$BIN_DIR/sc-desktop-player" "$BIN_DIR/sc-login-helper" "$BIN_DIR/sc-dj-voice" "$TAR_STAGE/"
 chmod +x "$TAR_STAGE/sc-desktop-player" "$TAR_STAGE/sc-login-helper" "$TAR_STAGE/sc-dj-voice"
-shopt -s nullglob
-for so in "$BIN_DIR"/*.so "$BIN_DIR"/*.so.*; do
-  cp -P "$so" "$TAR_STAGE/"
-done
-shopt -u nullglob
+stage_shared_libs "$BIN_DIR" "$TAR_STAGE"
 cp "$ROOT_DIR/LICENSE" "$TAR_STAGE/"
 [[ -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" ]] && cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$TAR_STAGE/"
 cp "$ICON_STAGE/256.png" "$TAR_STAGE/icon.png"
@@ -109,11 +130,7 @@ mkdir -p "$DEB_STAGE/DEBIAN" \
 
 cp "$BIN_DIR/sc-desktop-player" "$BIN_DIR/sc-login-helper" "$BIN_DIR/sc-dj-voice" "$DEB_STAGE/$LIB_REL/"
 chmod 755 "$DEB_STAGE/$LIB_REL/sc-desktop-player" "$DEB_STAGE/$LIB_REL/sc-login-helper" "$DEB_STAGE/$LIB_REL/sc-dj-voice"
-shopt -s nullglob
-for so in "$BIN_DIR"/*.so "$BIN_DIR"/*.so.*; do
-  cp -P "$so" "$DEB_STAGE/$LIB_REL/"
-done
-shopt -u nullglob
+stage_shared_libs "$BIN_DIR" "$DEB_STAGE/$LIB_REL"
 
 cat > "$DEB_STAGE/usr/bin/${PKG_ID}" <<EOF
 #!/bin/sh
@@ -170,11 +187,7 @@ if [[ -n "$APPIMAGETOOL_BIN" ]]; then
   mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
   cp "$BIN_DIR/sc-desktop-player" "$BIN_DIR/sc-login-helper" "$BIN_DIR/sc-dj-voice" "$APPDIR/usr/bin/"
   chmod 755 "$APPDIR/usr/bin/sc-desktop-player" "$APPDIR/usr/bin/sc-login-helper" "$APPDIR/usr/bin/sc-dj-voice"
-  shopt -s nullglob
-  for so in "$BIN_DIR"/*.so "$BIN_DIR"/*.so.*; do
-    cp -P "$so" "$APPDIR/usr/bin/"
-  done
-  shopt -u nullglob
+  stage_shared_libs "$BIN_DIR" "$APPDIR/usr/bin"
   cp "$ICON_STAGE/256.png" "$APPDIR/${PKG_ID}.png"
   cp "$ICON_STAGE/256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/${PKG_ID}.png"
   cat > "$APPDIR/${PKG_ID}.desktop" <<EOF

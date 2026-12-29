@@ -76,6 +76,10 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ubuntu:22.04
+    env:
+      ORT_LIB_LOCATION: /opt/onnxruntime/lib
+      ORT_PREFER_DYNAMIC_LINK: "1"
+      LD_LIBRARY_PATH: /opt/onnxruntime/lib
     steps:
       - name: Install Linux build dependencies
         env:
@@ -106,6 +110,12 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Download ONNX Runtime (glibc 2.28 compatible)
+        run: |
+          mkdir -p /opt/onnxruntime
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz" \
+            | tar -xz --strip-components=1 -C /opt/onnxruntime
+          ls -la /opt/onnxruntime/lib
       - name: Download appimagetool
         run: |
           curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
