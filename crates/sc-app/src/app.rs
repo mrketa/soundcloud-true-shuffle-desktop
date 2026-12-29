@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,12 @@ use sc_model::{
     builtin_crossfade_presets, builtin_eq_presets,
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
+use sc_scripts::protocol::{
+    ScriptCommand, ScriptCrossfadeInfo, ScriptEqInfo, ScriptEvent, ScriptManagerUiSnapshot,
+    ScriptPlaylistInfo, ScriptStateSnapshot, ScriptStatsInfo, ScriptTrackInfo,
+};
+use sc_scripts::runtime::ScriptManagerHandle;
+use sc_scripts::server::{CompanionServerHandle, generate_api_token};
 use sc_shuffle::{DjAnnounceReason, DjScriptGenerator, SourceId, TrueShuffleQueue};
 use sc_storage::AppStorage;
 
@@ -58,6 +64,16 @@ const OVERSCAN_ROWS: usize = 6;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 620.0;
 const MAX_CUSTOM_PRESETS: usize = 20;
 const LIVE_SYNC_INTERVAL_SECS: u64 = 300;
+const MAX_SCRIPT_COMMANDS_PER_SOURCE_PER_TICK: usize = 32;
+const MAX_PENDING_SCRIPT_CMDS: usize = 1024;
+const MAX_SCRIPT_SNAPSHOT_QUEUE: usize = 500;
+const MAX_SCRIPT_SNAPSHOT_HISTORY: usize = 100;
+const MAX_SCRIPT_SNAPSHOT_LIKES: usize = 500;
+const MAX_SCRIPT_SNAPSHOT_PLAYLISTS: usize = 200;
+const MAX_SCRIPT_SNAPSHOT_FEED: usize = 200;
+const SCRIPT_PROGRESS_PUSH_INTERVAL: Duration = Duration::from_secs(1);
+const SCRIPT_UI_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const DEFAULT_SCRIPT_API_PORT: u16 = 38471;
 
 enum UpdateStage {
     Idle,
@@ -382,6 +398,8 @@ pub enum Message {
     ClearArtworkCache,
     ToggleMiniPlayer,
     ShowMainFromMini,
+    ScriptPlayTrackResult(Result<Option<Track>, String>),
+    ScriptPlayUrlResult(Result<ResolvedResource, String>),
     QuitApp,
 }
 
@@ -677,6 +695,23 @@ pub struct App {
     playhead_anim: EasedValue,
     volume_anim: EasedValue,
     toast_anim: EasedValue,
+
+    // Scripts & Companion API
+    script_manager: ScriptManagerHandle,
+    script_shared_state: Arc<std::sync::RwLock<ScriptStateSnapshot>>,
+    script_event_tx: tokio::sync::broadcast::Sender<ScriptEvent>,
+    companion_cmd_tx: tokio::sync::mpsc::UnboundedSender<(String, ScriptCommand)>,
+    companion_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<(String, ScriptCommand)>,
+    companion_server: Option<CompanionServerHandle>,
+    pending_script_cmds: VecDeque<(String, ScriptCommand)>,
+    #[allow(dead_code)]
+    script_ui: ScriptManagerUiSnapshot,
+    #[allow(dead_code)]
+    script_status_badge: Option<String>,
+    last_script_track_id: Option<u64>,
+    last_script_playing: bool,
+    last_script_progress_push: Instant,
+    last_script_ui_refresh: Instant,
 }
 
 fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
@@ -754,6 +789,15 @@ impl App {
         );
         #[cfg(not(target_os = "macos"))]
         let platform = crate::take_platform_handle();
+
+        let scripts_dir = storage
+            .as_ref()
+            .and_then(|st| st.lock().ok().map(|g| g.base_dir().join("scripts")))
+            .unwrap_or_else(|| sc_storage::default_data_dir().join("scripts"));
+        let script_manager = ScriptManagerHandle::new(scripts_dir, None);
+        let script_shared_state = Arc::new(std::sync::RwLock::new(ScriptStateSnapshot::default()));
+        let (script_event_tx, _) = tokio::sync::broadcast::channel(128);
+        let (companion_cmd_tx, companion_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let app = Self {
             settings,
@@ -861,6 +905,19 @@ impl App {
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(initial_vol, 140),
             toast_anim: EasedValue::new(0.0, 160),
+            script_manager,
+            script_shared_state,
+            script_event_tx,
+            companion_cmd_tx,
+            companion_cmd_rx,
+            companion_server: None,
+            pending_script_cmds: VecDeque::new(),
+            script_ui: ScriptManagerUiSnapshot::default(),
+            script_status_badge: None,
+            last_script_track_id: None,
+            last_script_playing: false,
+            last_script_progress_push: Instant::now(),
+            last_script_ui_refresh: Instant::now(),
         };
 
         if let Some(platform) = &app.platform {
@@ -926,6 +983,8 @@ impl App {
             || self.drm_standby_track_id.is_some()
             || self.drm_fade_out_deadline.is_some();
         let updating = matches!(self.update_stage, UpdateStage::Downloading);
+        let scripts_active =
+            self.settings.scripts_enabled || self.settings.script_api_server_enabled;
         let has_active_timers = is_playing
             || self.toast.is_some()
             || self.sleep_deadline.is_some()
@@ -933,6 +992,7 @@ impl App {
             || drm_active
             || self.dj_voice_client.is_running()
             || updating
+            || scripts_active
             || self.settings.live_sync_enabled;
         let tick_ms = if is_playing
             || self.toast.is_some()
@@ -941,6 +1001,7 @@ impl App {
             || drm_active
             || self.dj_voice_client.is_running()
             || updating
+            || scripts_active
         {
             250
         } else if self.main_window.is_some() || self.mini_window.is_some() {
@@ -1102,6 +1163,14 @@ impl App {
             Message::Platform(ev) => self.handle_platform_event(ev),
             Message::RuntimeReady(handle) => {
                 self.rt_handle = Some(handle.clone());
+                self.script_manager.set_rt_handle(handle.clone());
+                self.script_manager
+                    .sync_config(self.settings.scripts_enabled, &self.settings.enabled_scripts);
+                self.script_ui = self.script_manager.ui_snapshot();
+                self.push_script_state_and_event(None);
+                if self.settings.script_api_server_enabled {
+                    self.start_companion_server();
+                }
                 match AudioEngine::start(
                     handle,
                     self.http.clone(),
@@ -3268,6 +3337,47 @@ impl App {
                 iced::clipboard::write(report)
             }
             Message::ShowMainFromMini => self.show_or_focus_main(),
+            Message::ScriptPlayTrackResult(res) => match res {
+                Ok(Some(track)) => self.update(Message::StatTrackResolved {
+                    track,
+                    play_next: false,
+                }),
+                Ok(None) => {
+                    self.status_line = "No matching track found".to_string();
+                    Task::none()
+                }
+                Err(err) => {
+                    crate::diagnostics::warn("scripts", format!("search_and_play failed: {err}"));
+                    self.status_line = format!("Search error: {err}");
+                    Task::none()
+                }
+            },
+            Message::ScriptPlayUrlResult(res) => match res {
+                Ok(ResolvedResource::Track(track)) => self.update(Message::StatTrackResolved {
+                    track,
+                    play_next: false,
+                }),
+                Ok(ResolvedResource::Playlist(playlist))
+                | Ok(ResolvedResource::SystemPlaylist(playlist)) => {
+                    let force_shuffle = self.queue.shuffle_enabled();
+                    self.update(Message::PlaylistLoaded {
+                        playlist,
+                        action: PlaylistLoadAction::Play { force_shuffle },
+                    })
+                }
+                Ok(ResolvedResource::User(u)) => {
+                    self.status_line = format!(
+                        "Resolved user '{}' — pass a track or playlist URL",
+                        u.username
+                    );
+                    Task::none()
+                }
+                Err(err) => {
+                    crate::diagnostics::warn("scripts", format!("play_url failed: {err}"));
+                    self.status_line = format!("Resolve error: {err}");
+                    Task::none()
+                }
+            },
             Message::QuitApp => self.shutdown_and_exit(),
         }
     }
@@ -3340,6 +3450,10 @@ impl App {
         crate::diagnostics::info("shutdown", "shutdown requested");
         crate::diagnostics::flush();
         self.flush_dirty_settings();
+        self.stop_companion_server();
+        self.script_manager.shutdown();
+        self.pending_script_cmds.clear();
+        theme::set_palette_override(None);
         self.dj_voice_client.shutdown();
         self.drm_deck.shutdown();
         self.engine = None;
@@ -3618,6 +3732,699 @@ impl App {
     }
 
     fn handle_tick(&mut self) -> Task<Message> {
+        let inner_task = self.handle_tick_inner();
+        let script_task = self.tick_scripts();
+        Task::batch([inner_task, script_task])
+    }
+
+    fn tick_scripts(&mut self) -> Task<Message> {
+        let scripts_active = self.settings.scripts_enabled;
+        let api_active = self.companion_server.is_some();
+        if !scripts_active && !api_active {
+            return Task::none();
+        }
+
+        let mut tasks = Vec::new();
+        let mut executed_any = false;
+
+        if scripts_active {
+            for item in self.script_manager.drain_commands() {
+                if self.pending_script_cmds.len() >= MAX_PENDING_SCRIPT_CMDS {
+                    self.pending_script_cmds.pop_front();
+                }
+                self.pending_script_cmds.push_back(item);
+            }
+            for _ in 0..MAX_SCRIPT_COMMANDS_PER_SOURCE_PER_TICK {
+                let Some((source, cmd)) = self.pending_script_cmds.pop_front() else {
+                    break;
+                };
+                executed_any = true;
+                tasks.push(self.execute_script_command(&source, cmd));
+            }
+            if self.last_script_ui_refresh.elapsed() >= SCRIPT_UI_REFRESH_INTERVAL {
+                self.last_script_ui_refresh = Instant::now();
+                self.script_ui = self.script_manager.ui_snapshot();
+            }
+        }
+
+        for _ in 0..MAX_SCRIPT_COMMANDS_PER_SOURCE_PER_TICK {
+            match self.companion_cmd_rx.try_recv() {
+                Ok((source, cmd)) => {
+                    executed_any = true;
+                    tasks.push(self.execute_script_command(&source, cmd));
+                }
+                Err(_) => break,
+            }
+        }
+
+        let cur_track_id = self.current_track.as_ref().map(|t| t.id);
+        let cur_playing = self.is_playing();
+        let mut events = Vec::new();
+
+        if cur_track_id != self.last_script_track_id {
+            self.last_script_track_id = cur_track_id;
+            events.push(ScriptEvent::TrackChanged {
+                track: self.current_track.as_ref().map(track_to_script_info),
+            });
+        }
+        if cur_playing != self.last_script_playing {
+            self.last_script_playing = cur_playing;
+            events.push(ScriptEvent::PlaybackStateChanged {
+                playing: cur_playing,
+            });
+        }
+
+        let periodic_due = self.last_script_progress_push.elapsed() >= SCRIPT_PROGRESS_PUSH_INTERVAL;
+        if periodic_due {
+            self.last_script_progress_push = Instant::now();
+            if cur_playing {
+                events.push(ScriptEvent::TrackProgress {
+                    position_secs: sanitize_f64(self.active_position_secs().max(0.0)),
+                    duration_secs: sanitize_f64(self.active_duration_secs().max(0.0)),
+                });
+            }
+        }
+
+        if !events.is_empty() || executed_any || periodic_due {
+            let mut ev_iter = events.into_iter();
+            self.push_script_state_and_event(ev_iter.next());
+            for ev in ev_iter {
+                self.emit_script_event_only(ev);
+            }
+        }
+
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
+    fn build_script_state_snapshot(&self) -> ScriptStateSnapshot {
+        let active_preset = builtin_eq_presets()
+            .into_iter()
+            .chain(self.settings.custom_eq_presets.iter().cloned())
+            .find(|p| {
+                p.name.eq_ignore_ascii_case(&self.settings.eq.preset_name)
+                    || p.bands_db
+                        .iter()
+                        .zip(self.settings.eq.bands_db.iter())
+                        .all(|(a, b)| (sanitize_f32(*a) - sanitize_f32(*b)).abs() < 1e-3)
+            })
+            .map(|p| p.name);
+
+        let sleep_timer_minutes_left = match self.sleep_timer_choice {
+            SleepTimerChoice::Off | SleepTimerChoice::EndOfTrack => None,
+            SleepTimerChoice::Minutes(_) => self.sleep_deadline.map(|d| {
+                let secs = d.saturating_duration_since(Instant::now()).as_secs();
+                secs.div_ceil(60).min(u32::MAX as u64) as u32
+            }),
+        };
+
+        let queue = self
+            .queue
+            .order()
+            .iter()
+            .take(MAX_SCRIPT_SNAPSHOT_QUEUE)
+            .filter_map(|id| self.queue.track_by_id(*id))
+            .map(track_to_script_info)
+            .collect();
+
+        let history = self
+            .queue
+            .history()
+            .iter()
+            .rev()
+            .take(MAX_SCRIPT_SNAPSHOT_HISTORY)
+            .filter_map(|id| self.queue.track_by_id(*id))
+            .map(track_to_script_info)
+            .collect();
+
+        let likes = self
+            .likes
+            .iter()
+            .take(MAX_SCRIPT_SNAPSHOT_LIKES)
+            .map(track_to_script_info)
+            .collect();
+
+        let playlists = self
+            .playlists
+            .iter()
+            .take(MAX_SCRIPT_SNAPSHOT_PLAYLISTS)
+            .map(|pl| playlist_to_script_info(pl, self.loaded_playlists.get(&pl.id)))
+            .collect();
+
+        let feed = self
+            .feed
+            .iter()
+            .take(MAX_SCRIPT_SNAPSHOT_FEED)
+            .map(track_to_script_info)
+            .collect();
+
+        ScriptStateSnapshot {
+            playing: self.is_playing(),
+            position_secs: sanitize_f64(self.active_position_secs().max(0.0)),
+            duration_secs: sanitize_f64(self.active_duration_secs().max(0.0)),
+            volume: sanitize_f32(self.settings.volume).clamp(0.0, 1.0),
+            muted: self.muted,
+            shuffle_enabled: self.queue.shuffle_enabled(),
+            theme: format!("{:?}", self.settings.theme),
+            current_track: self.current_track.as_ref().map(track_to_script_info),
+            queue,
+            current_index: self.queue.current_index(),
+            history,
+            likes,
+            playlists,
+            feed,
+            stats: ScriptStatsInfo {
+                total_plays: self.stats_summary.total_plays,
+                total_played_ms: self.stats_summary.total_played_ms,
+                unique_tracks: self.stats_summary.unique_tracks,
+            },
+            eq: ScriptEqInfo {
+                enabled: self.settings.eq.enabled,
+                bands_db: self.settings.eq.bands_db.map(sanitize_f32),
+                active_preset,
+            },
+            crossfade: ScriptCrossfadeInfo {
+                enabled: self.settings.crossfade_enabled,
+                duration_secs: sanitize_f32(self.settings.crossfade_duration_secs),
+            },
+            auto_level_enabled: self.settings.auto_level_enabled,
+            output_devices: self.output_devices.clone(),
+            active_output_device: self
+                .engine
+                .as_ref()
+                .map(|e| e.device_name())
+                .or_else(|| self.settings.preferred_output_device.clone()),
+            dj_enabled: self.settings.true_dj_enabled,
+            dj_voice_enabled: self.settings.dj_voice_enabled,
+            dj_archetype: self.settings.dj_archetype.label().to_string(),
+            sleep_timer_minutes_left,
+        }
+    }
+
+    fn push_script_state_and_event(&mut self, event: Option<ScriptEvent>) {
+        let snap = self.build_script_state_snapshot();
+        {
+            let mut guard = self
+                .script_shared_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = snap.clone();
+        }
+        if self.settings.scripts_enabled {
+            self.script_manager.push_snapshot(snap);
+        }
+        if let Some(ev) = event {
+            self.emit_script_event_only(ev);
+        }
+    }
+
+    fn emit_script_event_only(&self, event: ScriptEvent) {
+        let _ = self.script_event_tx.send(event.clone());
+        if self.settings.scripts_enabled {
+            self.script_manager.emit_event(event);
+        }
+    }
+
+    fn start_companion_server(&mut self) {
+        self.stop_companion_server();
+        let token_invalid = self.settings.script_api_token.trim().len() < 16
+            || self
+                .settings
+                .script_api_token
+                .bytes()
+                .any(|b| b <= b' ' || b == 0x7f);
+        if token_invalid {
+            self.settings.script_api_token = generate_api_token();
+            self.persist_settings();
+        }
+        let port = if self.settings.script_api_port < 1024 {
+            DEFAULT_SCRIPT_API_PORT
+        } else {
+            self.settings.script_api_port
+        };
+        let Some(rt) = self.rt_handle.clone() else {
+            crate::diagnostics::warn(
+                "scripts",
+                "companion API server start deferred: runtime not ready",
+            );
+            return;
+        };
+        let token = self.settings.script_api_token.clone();
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match CompanionServerHandle::start(
+                &rt,
+                port,
+                token.clone(),
+                Arc::clone(&self.script_shared_state),
+                self.companion_cmd_tx.clone(),
+                self.script_event_tx.clone(),
+            ) {
+                Ok(handle) => {
+                    crate::diagnostics::info(
+                        "scripts",
+                        format!("companion API server listening on {}", handle.bound_addr()),
+                    );
+                    self.companion_server = Some(handle);
+                    return;
+                }
+                Err(err) => {
+                    let is_addr_in_use = err.contains("AddrInUse")
+                        || err.to_ascii_lowercase().contains("already in use")
+                        || err.contains("10048");
+                    last_err = Some(err);
+                    if !is_addr_in_use || attempt == 4 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1) as u64));
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            crate::diagnostics::error(
+                "scripts",
+                format!("companion API server start failed: {err}"),
+            );
+            self.status_line = format!("Companion API error: {err}");
+        }
+    }
+
+    fn stop_companion_server(&mut self) {
+        if let Some(mut srv) = self.companion_server.take() {
+            let addr = srv.bound_addr();
+            srv.shutdown();
+            crate::diagnostics::info("scripts", format!("companion API server stopped ({addr})"));
+        }
+    }
+
+    fn execute_script_command(&mut self, source: &str, cmd: ScriptCommand) -> Task<Message> {
+        match cmd {
+            ScriptCommand::Play => {
+                if !self.is_playing() {
+                    self.update(Message::TogglePlayPause)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::Pause => {
+                if self.is_playing() {
+                    self.update(Message::TogglePlayPause)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::TogglePlayPause => self.update(Message::TogglePlayPause),
+            ScriptCommand::Next => self.update(Message::NextPressed),
+            ScriptCommand::Prev => self.update(Message::PrevPressed),
+            ScriptCommand::Seek { position_secs } => {
+                if !position_secs.is_finite() {
+                    return Task::none();
+                }
+                let dur = self.active_duration_secs();
+                if dur > 0.0 {
+                    self.update(Message::SeekFraction(
+                        (position_secs / dur).clamp(0.0, 1.0) as f32,
+                    ))
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetVolume { volume } => {
+                if !volume.is_finite() {
+                    return Task::none();
+                }
+                self.update(Message::VolumeChanged(volume.clamp(0.0, 1.0)))
+            }
+            ScriptCommand::SetMuted { muted } => {
+                if self.muted != muted {
+                    self.update(Message::ToggleMute)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetShuffle { enabled } => {
+                if self.queue.shuffle_enabled() != enabled {
+                    self.update(Message::ToggleShuffle)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::Reshuffle => self.update(Message::ReshuffleQueue),
+            ScriptCommand::PlayTrack { track_id } => {
+                if let Some(track) = self.find_known_track(track_id) {
+                    crate::diagnostics::record_breadcrumb(format!(
+                        "[{source}] play_track id={track_id}"
+                    ));
+                    self.update(Message::StatTrackResolved {
+                        track,
+                        play_next: false,
+                    })
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] play_track: track_id={track_id} not found in memory"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::PlayPlaylist {
+                playlist_id,
+                shuffle,
+            } => {
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] play_playlist id={playlist_id} shuffle={shuffle}"
+                ));
+                self.update(Message::PlayPlaylistById(playlist_id, shuffle))
+            }
+            ScriptCommand::PlayLikes { shuffle } => {
+                if self.likes.is_empty() {
+                    self.status_line = "No liked tracks loaded".to_string();
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] play_likes shuffle={shuffle}"
+                ));
+                self.cancel_dj_voice_overlay();
+                if shuffle {
+                    self.queue.set_shuffle_enabled(true);
+                }
+                self.queue
+                    .replace_source(SourceId::Likes, "Likes".to_string(), self.likes.clone(), None);
+                if self.settings.true_dj_enabled {
+                    let _ = self
+                        .queue
+                        .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                }
+                self.persist_queue();
+                let play_task = self
+                    .queue
+                    .current_track()
+                    .cloned()
+                    .map(|t| {
+                        self.maybe_cold_open_on_start(&t);
+                        self.start_playing_track(t)
+                    })
+                    .unwrap_or_else(Task::none);
+                Task::batch([play_task, self.queue_visible_queue_artwork_fetches()])
+            }
+            ScriptCommand::PlayFeed { shuffle } => {
+                if self.feed.is_empty() {
+                    self.status_line = "No feed tracks loaded".to_string();
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!(
+                    "[{source}] play_feed shuffle={shuffle}"
+                ));
+                self.cancel_dj_voice_overlay();
+                if shuffle {
+                    self.queue.set_shuffle_enabled(true);
+                }
+                self.queue
+                    .replace_source(SourceId::Feed, "Feed".to_string(), self.feed.clone(), None);
+                if self.settings.true_dj_enabled {
+                    let _ = self
+                        .queue
+                        .optimize_upcoming_for_dj(self.settings.dj_archetype);
+                }
+                self.persist_queue();
+                let play_task = self
+                    .queue
+                    .current_track()
+                    .cloned()
+                    .map(|t| {
+                        self.maybe_cold_open_on_start(&t);
+                        self.start_playing_track(t)
+                    })
+                    .unwrap_or_else(Task::none);
+                Task::batch([play_task, self.queue_visible_queue_artwork_fetches()])
+            }
+            ScriptCommand::SearchAndPlay { query } => {
+                let q = clip_chars(query.trim(), 200);
+                if q.is_empty() {
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!("[{source}] search_and_play"));
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        let page = client
+                            .search_tracks(&q, 25)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(page.items.into_iter().next())
+                    },
+                    Message::ScriptPlayTrackResult,
+                )
+            }
+            ScriptCommand::PlayUrl { url } => {
+                let trimmed = url.trim().to_string();
+                if !is_valid_soundcloud_https_url(&trimmed) {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] play_url rejected non-SoundCloud HTTPS URL"),
+                    );
+                    return Task::none();
+                }
+                crate::diagnostics::record_breadcrumb(format!("[{source}] play_url"));
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .resolve_url(&trimmed)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ScriptPlayUrlResult,
+                )
+            }
+            ScriptCommand::QueuePlayNext { track_id } => {
+                if let Some(track) = self.find_known_track(track_id) {
+                    self.update(Message::PlayNextTrack(track))
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] queue_play_next: track_id={track_id} not found"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::QueueMove { from, to } => self.update(Message::MoveQueueItem(from, to)),
+            ScriptCommand::QueueRemove { index } => self.update(Message::RemoveQueueItem(index)),
+            ScriptCommand::QueueClear => {
+                crate::diagnostics::record_breadcrumb(format!("[{source}] queue_clear"));
+                self.queue.clear();
+                self.invalidate_standby();
+                self.persist_queue();
+                self.status_line = "Queue cleared".to_string();
+                Task::none()
+            }
+            ScriptCommand::QueueSetOrder { track_ids } => {
+                self.queue.reorder_by_ids(&track_ids);
+                self.invalidate_standby();
+                self.persist_queue();
+                Task::batch([
+                    self.maybe_preload_standby(),
+                    self.queue_visible_queue_artwork_fetches(),
+                ])
+            }
+            ScriptCommand::QueueOptimizeForDj => self.update(Message::OptimizeQueueDjNow),
+            ScriptCommand::SetEqEnabled { enabled } => {
+                if self.settings.eq.enabled != enabled {
+                    self.update(Message::ToggleEqEnabled)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetEqBands { bands_db } => {
+                let sanitized = bands_db.map(|b| sanitize_f32(b).clamp(-12.0, 12.0));
+                self.settings.eq.bands_db = sanitized;
+                self.settings.eq.enabled = true;
+                self.settings.eq.preset_name = "Custom".to_string();
+                if let Some(engine) = &self.engine {
+                    let _ = engine.set_eq(&self.settings.eq);
+                }
+                self.mark_settings_dirty();
+                Task::none()
+            }
+            ScriptCommand::SetEqPreset { name } => {
+                let needle = name.trim();
+                let found = builtin_eq_presets()
+                    .into_iter()
+                    .chain(self.settings.custom_eq_presets.iter().cloned())
+                    .find(|p| p.name.eq_ignore_ascii_case(needle));
+                if let Some(preset) = found {
+                    self.update(Message::ApplyEqPreset(preset))
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] set_eq_preset: unknown preset '{needle}'"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetCrossfade {
+                enabled,
+                duration_secs,
+            } => {
+                self.settings.crossfade_enabled = enabled;
+                if let Some(dur) = duration_secs
+                    && dur.is_finite()
+                {
+                    self.settings.crossfade_duration_secs = dur.clamp(1.0, 15.0);
+                }
+                self.persist_settings();
+                Task::none()
+            }
+            ScriptCommand::SetAutoLevel { enabled } => {
+                if self.settings.auto_level_enabled != enabled {
+                    self.update(Message::ToggleAutoLevel)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetSleepTimer { minutes } => {
+                let choice = match minutes {
+                    None | Some(0) => SleepTimerChoice::Off,
+                    Some(m) => SleepTimerChoice::Minutes((m as u64).min(24 * 60)),
+                };
+                self.update(Message::SetSleepTimer(choice))
+            }
+            ScriptCommand::SelectOutputDevice { name } => match name {
+                None => self.update(Message::SelectOutputDevice(None)),
+                Some(raw) => {
+                    let needle = raw.trim();
+                    let found = self
+                        .output_devices
+                        .iter()
+                        .find(|d| d.eq_ignore_ascii_case(needle))
+                        .cloned();
+                    if let Some(canonical) = found {
+                        self.update(Message::SelectOutputDevice(Some(canonical)))
+                    } else {
+                        crate::diagnostics::warn(
+                            "scripts",
+                            format!("[{source}] select_output_device: unknown device '{needle}'"),
+                        );
+                        Task::none()
+                    }
+                }
+            },
+            ScriptCommand::SetDjEnabled { enabled } => {
+                if self.settings.true_dj_enabled != enabled {
+                    self.update(Message::ToggleTrueDj)
+                } else {
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetDjArchetype { archetype } => {
+                if let Some(arch) = parse_dj_archetype(&archetype) {
+                    self.update(Message::SelectDjArchetype(arch))
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] set_dj_archetype: unknown '{archetype}'"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::DjSpeak { text, voice } => {
+                let clipped = clip_chars(text.trim(), 320);
+                if clipped.is_empty() {
+                    return Task::none();
+                }
+                if !matches!(self.dj_voice_status, DjVoiceStatus::Ready { .. }) {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] dj_speak ignored: voice sidecar not ready"),
+                    );
+                    return Task::none();
+                }
+                let voice_id = voice
+                    .as_deref()
+                    .and_then(parse_dj_voice_id)
+                    .unwrap_or(self.settings.dj_voice_id);
+                if let Some(id) = self.dj_voice_client.request_synthesis(&clipped, voice_id) {
+                    self.dj_pending_subtitle = Some((id, clipped));
+                }
+                Task::none()
+            }
+            ScriptCommand::SetTheme { theme } => {
+                if let Some(mode) = parse_theme_mode(&theme) {
+                    self.update(Message::SelectTheme(mode))
+                } else {
+                    crate::diagnostics::warn(
+                        "scripts",
+                        format!("[{source}] set_theme: unknown theme '{theme}'"),
+                    );
+                    Task::none()
+                }
+            }
+            ScriptCommand::SetCustomPalette {
+                bg_base,
+                bg_island,
+                bg_surface,
+                bg_elevated,
+                text_primary,
+                text_muted,
+                accent,
+            } => {
+                let parse_opt = |field: &str, raw: Option<String>| -> Option<iced::Color> {
+                    let s = raw?;
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let parsed = theme::parse_hex_color(trimmed);
+                    if parsed.is_none() {
+                        crate::diagnostics::warn(
+                            "scripts",
+                            format!("[{source}] invalid hex color for {field}: '{trimmed}'"),
+                        );
+                    }
+                    parsed
+                };
+                let ov = theme::PaletteOverride {
+                    bg_base: parse_opt("bg_base", bg_base),
+                    bg_island: parse_opt("bg_island", bg_island),
+                    bg_surface: parse_opt("bg_surface", bg_surface),
+                    bg_elevated: parse_opt("bg_elevated", bg_elevated),
+                    text_primary: parse_opt("text_primary", text_primary),
+                    text_muted: parse_opt("text_muted", text_muted),
+                    accent: parse_opt("accent", accent),
+                };
+                if ov == theme::PaletteOverride::default() {
+                    theme::set_palette_override(None);
+                } else {
+                    theme::set_palette_override(Some(ov));
+                }
+                Task::none()
+            }
+            ScriptCommand::ResetPalette => {
+                theme::set_palette_override(None);
+                Task::none()
+            }
+            ScriptCommand::ShowToast { message } => {
+                let clipped = clip_chars(message.trim(), 120);
+                if !clipped.is_empty() {
+                    self.show_toast(clipped);
+                }
+                Task::none()
+            }
+            ScriptCommand::SetStatusBadge { text } => {
+                self.script_status_badge = text
+                    .map(|t| clip_chars(t.trim(), 40))
+                    .filter(|t| !t.is_empty());
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_tick_inner(&mut self) -> Task<Message> {
         if self.is_playing() && self.main_window.is_some() {
             self.eq_anim_tick = self.eq_anim_tick.wrapping_add(1);
         }
@@ -10409,6 +11216,137 @@ fn fetch_artwork_task(
     )
 }
 
+fn sanitize_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn sanitize_f64(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn sanitize_public_url(raw: &str) -> String {
+    let clean = raw
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if clean.starts_with("https://soundcloud.com")
+        || clean.starts_with("https://www.soundcloud.com")
+    {
+        clean.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn is_valid_soundcloud_https_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 512 || s.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return false;
+    }
+    let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("HTTPS://"))
+        .or_else(|| {
+            (s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://")).then(|| &s[8..])
+        })
+    else {
+        return false;
+    };
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() || host_part.contains(['@', ':', '\\']) {
+        return false;
+    }
+    matches!(
+        host_part.to_ascii_lowercase().as_str(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" | "on.soundcloud.com"
+    )
+}
+
+fn track_to_script_info(track: &Track) -> ScriptTrackInfo {
+    let artwork_url = track
+        .effective_artwork_url()
+        .map(|u| u.trim().split(['?', '#']).next().unwrap_or("").trim())
+        .filter(|u| u.starts_with("https://"))
+        .map(str::to_string);
+    ScriptTrackInfo {
+        id: track.id,
+        title: track.title.clone(),
+        artist: track.artist_name().to_string(),
+        duration_ms: track.duration,
+        permalink_url: sanitize_public_url(&track.permalink_url),
+        artwork_url,
+        genre: track.genre.clone(),
+        bpm: None,
+        playback_count: None,
+        likes_count: None,
+        is_drm_only: is_drm_only_track(track),
+    }
+}
+
+fn playlist_to_script_info(pl: &Playlist, loaded: Option<&Playlist>) -> ScriptPlaylistInfo {
+    ScriptPlaylistInfo {
+        id: pl.id,
+        title: pl.title.clone(),
+        creator: pl
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_default(),
+        track_count: loaded.map(|p| p.tracks.len()).unwrap_or(pl.track_count),
+        permalink_url: sanitize_public_url(&pl.permalink_url),
+    }
+}
+
+fn normalize_lookup_key(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| if c == 'é' { 'e' } else { c })
+        .collect()
+}
+
+fn parse_theme_mode(raw: &str) -> Option<ThemeMode> {
+    let key = normalize_lookup_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    ThemeMode::all().iter().copied().find(|&mode| {
+        normalize_lookup_key(mode.display_name()) == key
+            || normalize_lookup_key(&format!("{mode:?}")) == key
+    })
+}
+
+fn parse_dj_archetype(raw: &str) -> Option<DjArchetype> {
+    let key = normalize_lookup_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    DjArchetype::all().iter().copied().find(|&arch| {
+        normalize_lookup_key(arch.label()) == key
+            || normalize_lookup_key(&format!("{arch:?}")) == key
+    })
+}
+
+fn parse_dj_voice_id(raw: &str) -> Option<DjVoiceId> {
+    let key = normalize_lookup_key(raw);
+    if key.is_empty() {
+        return None;
+    }
+    DjVoiceId::all().iter().copied().find(|&voice| {
+        normalize_lookup_key(voice.id()) == key
+            || normalize_lookup_key(voice.host_name()) == key
+            || normalize_lookup_key(voice.label()) == key
+            || normalize_lookup_key(&format!("{voice:?}")) == key
+    })
+}
+
 fn safe_track_url(track: &Track) -> String {
     if track.permalink_url.starts_with("https://soundcloud.com")
         || track.permalink_url.starts_with("https://www.soundcloud.com")
@@ -10577,5 +11515,71 @@ mod tests {
             drm_widget_url(&t),
             "https://soundcloud.com/djtorke-music/weck-die-nachbarn-auf"
         );
+    }
+
+    #[test]
+    fn script_helpers_sanitize_urls_floats_and_exclude_secrets() {
+        assert_eq!(sanitize_f32(f32::NAN), 0.0);
+        assert_eq!(sanitize_f32(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_f32(0.75), 0.75);
+        assert_eq!(sanitize_f64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_f64(12.5), 12.5);
+
+        assert!(is_valid_soundcloud_https_url("https://soundcloud.com/artist/track"));
+        assert!(is_valid_soundcloud_https_url("https://on.soundcloud.com/abc123"));
+        assert!(is_valid_soundcloud_https_url("HTTPS://www.soundcloud.com/a/sets/b"));
+        assert!(!is_valid_soundcloud_https_url("http://soundcloud.com/artist/track"));
+        assert!(!is_valid_soundcloud_https_url("https://evil.example/artist/track"));
+        assert!(!is_valid_soundcloud_https_url("https://soundcloud.com@evil.example/a"));
+        assert!(!is_valid_soundcloud_https_url("https://soundcloud.com:443/a"));
+        assert!(!is_valid_soundcloud_https_url("https://soundcloud.com/a\nb"));
+
+        let track = Track {
+            id: 42,
+            title: "Night".to_string(),
+            duration: 180_000,
+            permalink_url: "https://soundcloud.com/u/night?secret_token=s-hidden".to_string(),
+            artwork_url: Some("https://i1.sndcdn.com/artworks-1-large.jpg?Policy=sig".to_string()),
+            track_authorization: "ta_secret_value".to_string(),
+            hls_aac_160_url: Some("https://cf-hls-media.sndcdn.com/signed?Signature=sig".to_string()),
+            ..Default::default()
+        };
+        let info = track_to_script_info(&track);
+        assert_eq!(info.permalink_url, "https://soundcloud.com/u/night");
+        assert_eq!(
+            info.artwork_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-1-large.jpg")
+        );
+        let serialized = serde_json::to_string(&info).unwrap();
+        assert!(!serialized.contains("s-hidden"));
+        assert!(!serialized.contains("ta_secret_value"));
+        assert!(!serialized.contains("Signature=sig"));
+        assert!(!serialized.contains("Policy=sig"));
+
+        let pl = Playlist {
+            id: 7,
+            title: "Mix".to_string(),
+            permalink_url: "https://soundcloud.com/u/sets/mix?secret_token=s-plsecret".to_string(),
+            secret_token: Some("s-plsecret".to_string()),
+            track_count: 10,
+            ..Default::default()
+        };
+        let pl_info = playlist_to_script_info(&pl, None);
+        assert_eq!(pl_info.permalink_url, "https://soundcloud.com/u/sets/mix");
+        assert!(!serde_json::to_string(&pl_info).unwrap().contains("s-plsecret"));
+
+        assert_eq!(parse_theme_mode("obsidian"), Some(ThemeMode::TrueShuffleDark));
+        assert_eq!(parse_theme_mode("TrueShuffleDark"), Some(ThemeMode::TrueShuffleDark));
+        assert_eq!(parse_theme_mode("rose pine"), Some(ThemeMode::RosePine));
+        assert_eq!(parse_theme_mode("Rosé Pine"), Some(ThemeMode::RosePine));
+        assert_eq!(parse_theme_mode("nonexistent"), None);
+
+        assert_eq!(parse_dj_archetype("peak energy"), Some(DjArchetype::PeakEnergy));
+        assert_eq!(parse_dj_archetype("DeepFlow"), Some(DjArchetype::DeepFlow));
+        assert_eq!(parse_dj_archetype("bad"), None);
+
+        assert_eq!(parse_dj_voice_id("af_heart"), Some(DjVoiceId::Maya));
+        assert_eq!(parse_dj_voice_id("xavier"), Some(DjVoiceId::Xavier));
+        assert_eq!(parse_dj_voice_id("unknown"), None);
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::{OnceLock, RwLock};
+
 use iced::font::{Family, Stretch, Style, Weight};
 use iced::gradient::Linear;
 use iced::overlay::menu;
@@ -77,7 +79,105 @@ impl ThemePalette {
     }
 }
 
-pub const fn palette(mode: ThemeMode) -> ThemePalette {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaletteOverride {
+    pub bg_base: Option<Color>,
+    pub bg_island: Option<Color>,
+    pub bg_surface: Option<Color>,
+    pub bg_elevated: Option<Color>,
+    pub text_primary: Option<Color>,
+    pub text_muted: Option<Color>,
+    pub accent: Option<Color>,
+}
+
+static PALETTE_OVERRIDE: OnceLock<RwLock<Option<PaletteOverride>>> = OnceLock::new();
+
+fn palette_override_cell() -> &'static RwLock<Option<PaletteOverride>> {
+    PALETTE_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_palette_override(ov: Option<PaletteOverride>) {
+    let mut guard = palette_override_cell()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = ov;
+}
+
+pub fn active_palette_override() -> Option<PaletteOverride> {
+    palette_override_cell()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn parse_hex_color(raw: &str) -> Option<Color> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color::from_rgb8(r, g, b))
+}
+
+fn relative_luminance(c: Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+pub fn palette(mode: ThemeMode) -> ThemePalette {
+    let mut p = base_palette(mode);
+    if let Some(ov) = active_palette_override() {
+        if let Some(c) = ov.bg_base {
+            p.bg_base = c;
+            p.is_light = relative_luminance(c) > 0.55;
+            if p.is_light {
+                p.bg_dock = lighten(c, 0.04);
+                p.bg_top_tint = darken(c, 0.04);
+                p.play_cta_bg = rgb(0x18181b);
+                p.play_cta_fg = rgb(0xffffff);
+                p.hover_rgb = (0.0, 0.0, 0.0);
+                p.border_subtle = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.12 };
+                p.border_strong = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.22 };
+            } else {
+                p.bg_dock = darken(c, 0.12);
+                p.bg_top_tint = lighten(c, 0.08);
+                p.play_cta_bg = rgb(0xffffff);
+                p.play_cta_fg = c;
+                p.hover_rgb = (1.0, 1.0, 1.0);
+                p.border_subtle = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 };
+                p.border_strong = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 };
+            }
+        }
+        if let Some(c) = ov.bg_island {
+            p.bg_island = c;
+        }
+        if let Some(c) = ov.bg_surface {
+            p.bg_surface = c;
+        }
+        if let Some(c) = ov.bg_elevated {
+            p.bg_elevated = c;
+        }
+        if let Some(c) = ov.text_primary {
+            p.text_primary = c;
+        }
+        if let Some(c) = ov.text_muted {
+            p.text_muted = c;
+        }
+        if let Some(c) = ov.accent {
+            p.accent = c;
+            p.on_accent = if relative_luminance(c) > 0.55 {
+                rgb(0x111111)
+            } else {
+                rgb(0xffffff)
+            };
+        }
+    }
+    p
+}
+
+const fn base_palette(mode: ThemeMode) -> ThemePalette {
     match mode {
         ThemeMode::TrueShuffleDark => ThemePalette {
             is_light: false,
@@ -1331,9 +1431,22 @@ pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_PALETTE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct OverrideGuard;
+    impl Drop for OverrideGuard {
+        fn drop(&mut self) {
+            set_palette_override(None);
+        }
+    }
 
     #[test]
     fn palette_of_roundtrips_all_themes() {
+        let _lock = TEST_PALETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = OverrideGuard;
+        set_palette_override(None);
         for &mode in ThemeMode::all() {
             let expected = palette(mode);
             let actual = palette_of(&build_theme(mode));
@@ -1350,5 +1463,75 @@ mod tests {
                 "play_cta_bg mismatch for {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_hex_color_validates_strict_six_hex_digits() {
+        let c = parse_hex_color("#ff5500").unwrap();
+        assert!(color_approx_eq(c, rgb(0xff5500)));
+        let c2 = parse_hex_color("1a2B3c").unwrap();
+        assert!(color_approx_eq(c2, rgb(0x1a2b3c)));
+        let c3 = parse_hex_color(" #000000 ").unwrap();
+        assert!(color_approx_eq(c3, rgb(0x000000)));
+
+        for bad in ["", "#", "#fff", "12345", "#1234567", "##112233", "#gggggg", "rgb(1,2,3)", "12 34 56"] {
+            assert_eq!(parse_hex_color(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn set_palette_override_applies_and_resets_cleanly() {
+        let _lock = TEST_PALETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = OverrideGuard;
+        let base = base_palette(ThemeMode::TrueShuffleDark);
+
+        set_palette_override(Some(PaletteOverride {
+            bg_base: parse_hex_color("#f0f0f0"),
+            bg_island: parse_hex_color("#e5e5e5"),
+            bg_surface: None,
+            bg_elevated: parse_hex_color("#ffffff"),
+            text_primary: parse_hex_color("#111111"),
+            text_muted: None,
+            accent: parse_hex_color("#00ffcc"),
+        }));
+        assert!(active_palette_override().is_some());
+
+        let overridden = palette(ThemeMode::TrueShuffleDark);
+        assert!(overridden.is_light);
+        assert!(color_approx_eq(overridden.bg_base, rgb(0xf0f0f0)));
+        assert!(color_approx_eq(overridden.bg_island, rgb(0xe5e5e5)));
+        assert!(color_approx_eq(overridden.bg_surface, base.bg_surface));
+        assert!(color_approx_eq(overridden.bg_elevated, rgb(0xffffff)));
+        assert!(color_approx_eq(overridden.text_primary, rgb(0x111111)));
+        assert!(color_approx_eq(overridden.text_muted, base.text_muted));
+        assert!(color_approx_eq(overridden.accent, rgb(0x00ffcc)));
+        assert!(color_approx_eq(overridden.on_accent, rgb(0x111111)));
+        assert!(color_approx_eq(overridden.play_cta_bg, rgb(0x18181b)));
+        assert!(color_approx_eq(overridden.play_cta_fg, rgb(0xffffff)));
+
+        let roundtripped = palette_of(&build_theme(ThemeMode::TrueShuffleDark));
+        assert!(color_approx_eq(roundtripped.bg_base, rgb(0xf0f0f0)));
+        assert!(color_approx_eq(roundtripped.accent, rgb(0x00ffcc)));
+
+        // Dark bg_base + dark accent -> dark mode with white on_accent and darkened dock.
+        set_palette_override(Some(PaletteOverride {
+            bg_base: parse_hex_color("#202020"),
+            accent: parse_hex_color("#220044"),
+            ..Default::default()
+        }));
+        let dark_ov = palette(ThemeMode::CatppuccinLatte);
+        assert!(!dark_ov.is_light);
+        assert!(color_approx_eq(dark_ov.on_accent, rgb(0xffffff)));
+        assert!(dark_ov.bg_dock.r < dark_ov.bg_base.r);
+        assert!(dark_ov.bg_top_tint.r > dark_ov.bg_base.r);
+        assert!(color_approx_eq(dark_ov.play_cta_bg, rgb(0xffffff)));
+        assert!(color_approx_eq(dark_ov.play_cta_fg, rgb(0x202020)));
+
+        set_palette_override(None);
+        assert!(active_palette_override().is_none());
+        let reset = palette(ThemeMode::TrueShuffleDark);
+        assert!(color_approx_eq(reset.bg_base, base.bg_base));
+        assert!(color_approx_eq(reset.accent, base.accent));
+        assert_eq!(reset.is_light, base.is_light);
     }
 }

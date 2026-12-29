@@ -5859,6 +5859,7 @@ dependencies = [
  "sc-auth",
  "sc-model",
  "sc-platform",
+ "sc-scripts",
  "sc-shuffle",
  "sc-storage",
  "serde",

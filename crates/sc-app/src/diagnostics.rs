@@ -22,6 +22,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "track_authorization",
     "x-datadome-clientid",
     "sc_session_id",
+    "script_api_token",
     "refresh_token",
     "secret_token",
     "access_token",
@@ -974,6 +975,7 @@ mod tests {
             "Cookie: oauth_token=secret123; datadome=dd_abc; sc_session=sess_xyz\n",
             "https://cf-hls-media.sndcdn.com/playlist.m3u8?Policy=abc&Signature=def&Key-Pair-Id=K123&track_authorization=ta_999\n",
             "{\"oauth_refresh_token\":\"rt_secret\",\"access_token\":\"at_secret\"}\n",
+            "script_api_token=abc123def\n",
             r"opened C:\Users\MaxMustermann\AppData\Local\sc-desktop-player\logs and /home/alice/.config and /Users/Bob/Library",
         );
         let red = redact_secrets(sample);
@@ -987,6 +989,8 @@ mod tests {
         assert!(!red.contains("ta_999"));
         assert!(!red.contains("rt_secret"));
         assert!(!red.contains("at_secret"));
+        assert!(!red.contains("abc123def"));
+        assert!(red.contains("script_api_token=[REDACTED]"));
         assert!(!red.contains("MaxMustermann"));
         assert!(!red.contains("alice"));
         assert!(!red.contains("Bob"));

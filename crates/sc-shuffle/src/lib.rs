@@ -619,6 +619,46 @@ impl TrueShuffleQueue {
         self.tracks.remove(&id)
     }
 
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+        self.source_membership.clear();
+        self.active_sources.clear();
+        self.order.clear();
+        self.history.clear();
+        self.current_index = None;
+        self.play_next_count = 0;
+        self.round = 1;
+    }
+
+    pub fn reorder_by_ids(&mut self, ids: &[u64]) {
+        let prev_cur_id = self.current_index.and_then(|i| self.order.get(i).copied());
+        let mut seen = HashSet::with_capacity(self.order.len());
+        let mut new_order = Vec::with_capacity(self.order.len());
+
+        for &id in ids {
+            if self.tracks.contains_key(&id) && seen.insert(id) {
+                new_order.push(id);
+            }
+        }
+        for &id in &self.order {
+            if self.tracks.contains_key(&id) && seen.insert(id) {
+                new_order.push(id);
+            }
+        }
+
+        self.order = new_order;
+        self.play_next_count = 0;
+        self.current_index = if self.order.is_empty() {
+            None
+        } else if let Some(cid) = prev_cur_id
+            && let Some(pos) = self.order.iter().position(|&id| id == cid)
+        {
+            Some(pos)
+        } else {
+            Some(0)
+        };
+    }
+
     pub fn filtered_indices(&self, query: &str) -> Vec<usize> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -924,5 +964,61 @@ mod tests {
         );
         assert_eq!(qu.filtered_indices("süd"), vec![0]);
         assert_eq!(qu.filtered_indices("björk"), vec![0]);
+    }
+
+    #[test]
+    fn clear_resets_queue_state() {
+        let mut q = TrueShuffleQueue::new(false);
+        let tracks: Vec<_> = (1..=3).map(|i| make_track(i, &format!("T{i}"), "A")).collect();
+        q.replace_source(SourceId::Likes, "Likes", tracks, Some(1));
+        assert!(q.play_next(make_track(99, "Next", "A")));
+        assert!(q.advance_next(DrmPolicy::SkipInShuffle).is_some());
+        q.round = 4;
+
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.current_index(), None);
+        assert!(q.current_track().is_none());
+        assert!(q.active_sources().is_empty());
+        assert!(q.history().is_empty());
+        assert_eq!(q.round(), 1);
+        assert_eq!(q.play_next_count, 0);
+        assert!(q.track_by_id(1).is_none());
+    }
+
+    #[test]
+    fn reorder_by_ids_handles_full_partial_unknown_and_duplicate_ids() {
+        let mut q = TrueShuffleQueue::new(false);
+        let tracks: Vec<_> = (1..=4).map(|i| make_track(i, &format!("T{i}"), "A")).collect();
+        q.replace_source(SourceId::Likes, "Likes", tracks, Some(2));
+        assert!(q.play_next(make_track(5, "PN", "A")));
+        assert_eq!(q.order(), &[2, 5, 1, 3, 4]);
+        assert_eq!(q.current_track().unwrap().id, 2);
+        assert_eq!(q.play_next_count, 1);
+
+        // Full reorder with duplicate and unknown IDs ignored.
+        q.reorder_by_ids(&[4, 999, 2, 4, 1, 5, 3, 0]);
+        assert_eq!(q.order(), &[4, 2, 1, 5, 3]);
+        assert_eq!(q.current_track().unwrap().id, 2);
+        assert_eq!(q.current_index(), Some(1));
+        assert_eq!(q.play_next_count, 0);
+
+        // Partial reorder preserves remaining existing tracks in prior relative order.
+        q.reorder_by_ids(&[3, 999, 3, 5]);
+        assert_eq!(q.order(), &[3, 5, 4, 2, 1]);
+        assert_eq!(q.current_track().unwrap().id, 2);
+        assert_eq!(q.current_index(), Some(3));
+
+        // Empty order leaves existing order untouched and keeps current track pointer valid.
+        q.reorder_by_ids(&[]);
+        assert_eq!(q.order(), &[3, 5, 4, 2, 1]);
+        assert_eq!(q.current_index(), Some(3));
+
+        // Empty queue stays None.
+        let mut empty = TrueShuffleQueue::new(false);
+        empty.reorder_by_ids(&[1, 2]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.current_index(), None);
     }
 }
