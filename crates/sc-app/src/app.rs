@@ -835,9 +835,6 @@ fn handle_app_event(
         }
         return None;
     }
-    if status != event::Status::Ignored {
-        return None;
-    }
     let iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key,
         physical_key,
@@ -858,6 +855,68 @@ fn handle_app_event(
     };
     let alt = modifiers.alt();
     let no_extra_ctrl = !cfg!(target_os = "macos") || !modifiers.control();
+
+    // Intercept critical window/fullscreen/escape shortcuts before checking `status`,
+    // so focused text_inputs (especially on macOS) cannot swallow them.
+    match key {
+        keyboard::Key::Named(keyboard::key::Named::Escape) => {
+            return Some(Message::ClearQueueSearchOrNotice);
+        }
+        keyboard::Key::Named(keyboard::key::Named::F11)
+            if !primary && !modifiers.control() && !alt && !modifiers.shift() && !repeat =>
+        {
+            return Some(Message::ToggleFullscreenWindow);
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && modifiers.control()
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("f") =>
+        {
+            return Some(Message::ToggleFullscreenWindow);
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("q") =>
+        {
+            return Some(Message::QuitApp);
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("w") =>
+        {
+            return Some(Message::WindowCloseRequested(window_id));
+        }
+        keyboard::Key::Character(ref c)
+            if cfg!(target_os = "macos")
+                && primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && c.eq_ignore_ascii_case("m") =>
+        {
+            return Some(Message::MinimizeWindow);
+        }
+        _ => {}
+    }
+
+    if status != event::Status::Ignored {
+        return None;
+    }
     match key {
         keyboard::Key::Named(keyboard::key::Named::Space) if !primary && !alt && !repeat => {
             Some(Message::TogglePlayPause)
@@ -879,58 +938,6 @@ fn handle_app_event(
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowDown) if primary && !alt => {
             Some(Message::VolumeStep(-0.05))
-        }
-        keyboard::Key::Named(keyboard::key::Named::Escape) => {
-            Some(Message::ClearQueueSearchOrNotice)
-        }
-        keyboard::Key::Named(keyboard::key::Named::F11)
-            if !primary && !modifiers.control() && !alt && !modifiers.shift() && !repeat =>
-        {
-            Some(Message::ToggleFullscreenWindow)
-        }
-        keyboard::Key::Character(ref c)
-            if cfg!(target_os = "macos")
-                && primary
-                && modifiers.control()
-                && !alt
-                && !modifiers.shift()
-                && !repeat
-                && c.eq_ignore_ascii_case("f") =>
-        {
-            Some(Message::ToggleFullscreenWindow)
-        }
-        keyboard::Key::Character(ref c)
-            if cfg!(target_os = "macos")
-                && primary
-                && no_extra_ctrl
-                && !alt
-                && !modifiers.shift()
-                && !repeat
-                && c.eq_ignore_ascii_case("q") =>
-        {
-            Some(Message::QuitApp)
-        }
-        keyboard::Key::Character(ref c)
-            if cfg!(target_os = "macos")
-                && primary
-                && no_extra_ctrl
-                && !alt
-                && !modifiers.shift()
-                && !repeat
-                && c.eq_ignore_ascii_case("w") =>
-        {
-            Some(Message::WindowCloseRequested(window_id))
-        }
-        keyboard::Key::Character(ref c)
-            if cfg!(target_os = "macos")
-                && primary
-                && no_extra_ctrl
-                && !alt
-                && !modifiers.shift()
-                && !repeat
-                && c.eq_ignore_ascii_case("m") =>
-        {
-            Some(Message::MinimizeWindow)
         }
         keyboard::Key::Character(ref c)
             if primary
@@ -2356,10 +2363,12 @@ impl App {
             }
             Message::FocusOmnibar => {
                 self.context_menu = None;
+                self.fullscreen_now_playing = false;
                 iced::widget::operation::focus(omnibar_id())
             }
             Message::ToggleListFilter => {
                 self.context_menu = None;
+                self.fullscreen_now_playing = false;
                 if matches!(
                     self.active_nav,
                     ActiveNav::Studio | ActiveNav::Stats | ActiveNav::Settings
@@ -2555,8 +2564,9 @@ impl App {
                         .find(|t| t.id == id)
                         .is_some_and(|t| self.queue.is_blocked(t))
                 {
-                    self.status_line = "Track is blocked".to_string();
-                    self.show_toast("Track is blocked");
+                    let msg = self.tr().toast_track_blocked;
+                    self.status_line = msg.to_string();
+                    self.show_toast(msg);
                     return Task::none();
                 }
                 self.consecutive_playback_errors = 0;
@@ -2628,8 +2638,9 @@ impl App {
             Message::PlayNextTrack(track) => {
                 self.context_menu = None;
                 if self.queue.is_blocked(&track) {
-                    self.status_line = "Track is blocked".to_string();
-                    self.show_toast("Track is blocked");
+                    let msg = self.tr().toast_track_blocked;
+                    self.status_line = msg.to_string();
+                    self.show_toast(msg);
                     return Task::none();
                 }
                 let title = track.title.clone();
@@ -2643,8 +2654,9 @@ impl App {
                         self.queue_visible_queue_artwork_fetches(),
                     ]);
                 }
-                self.status_line = "Track is blocked".to_string();
-                self.show_toast("Track is blocked");
+                let msg = self.tr().toast_track_blocked;
+                self.status_line = msg.to_string();
+                self.show_toast(msg);
                 Task::none()
             }
             Message::TogglePlayPause => {
@@ -3336,7 +3348,11 @@ impl App {
                 self.apply_blocklist_to_queue();
                 self.invalidate_standby();
                 self.persist_queue();
-                self.show_toast(format!("Blocked: {}", truncate_chars(&track.title, 28)));
+                self.show_toast(format!(
+                    "{}: {}",
+                    self.tr().toast_blocked_prefix,
+                    truncate_chars(&track.title, 28)
+                ));
                 if blocked_current {
                     return self.advance_after_block();
                 }
@@ -3386,7 +3402,8 @@ impl App {
                 self.invalidate_standby();
                 self.persist_queue();
                 self.show_toast(format!(
-                    "Blocked artist: {}",
+                    "{}: {}",
+                    self.tr().toast_blocked_artist_prefix,
                     truncate_chars(&artist_name, 26)
                 ));
                 if blocked_current {
@@ -3408,7 +3425,8 @@ impl App {
                         .retain(|e| !(e.kind == kind && e.target_id == target_id));
                 }
                 self.apply_blocklist_to_queue();
-                self.show_toast("Removed from blocklist");
+                let msg = self.tr().toast_unblocked;
+                self.show_toast(msg);
                 Task::none()
             }
             Message::ToggleSaveMixRow => {
@@ -3602,7 +3620,11 @@ impl App {
                         .optimize_upcoming_for_dj(self.settings.dj_archetype);
                 }
                 self.persist_queue();
-                self.show_toast(format!("Loaded mix: {}", mix.name));
+                self.show_toast(format!(
+                    "{}: {}",
+                    self.tr().toast_loaded_mix_prefix,
+                    mix.name
+                ));
                 if let Some(first) = self
                     .pick_initial_playable_track()
                     .filter(|t| !self.queue.is_blocked(t))
@@ -4274,8 +4296,9 @@ impl App {
                         return self.update(Message::PlayNextTrack(track));
                     }
                     if self.queue.is_blocked(&track) {
-                        self.status_line = "Track is blocked".to_string();
-                        self.show_toast("Track is blocked");
+                        let msg = self.tr().toast_track_blocked;
+                        self.status_line = msg.to_string();
+                        self.show_toast(msg);
                         return Task::none();
                     }
                     self.cancel_dj_voice_overlay();
@@ -4284,8 +4307,9 @@ impl App {
                         return self.start_playing_track(track);
                     }
                     let Some(next) = self.queue.play_now(track).cloned() else {
-                        self.status_line = "Track is blocked".to_string();
-                        self.show_toast("Track is blocked");
+                        let msg = self.tr().toast_track_blocked;
+                        self.status_line = msg.to_string();
+                        self.show_toast(msg);
                         return Task::none();
                     };
                     self.persist_queue();
@@ -4315,8 +4339,9 @@ impl App {
                     self.update(Message::PlayNextTrack(track))
                 } else {
                     if self.queue.is_blocked(&track) {
-                        self.status_line = "Track is blocked".to_string();
-                        self.show_toast("Track is blocked");
+                        let msg = self.tr().toast_track_blocked;
+                        self.status_line = msg.to_string();
+                        self.show_toast(msg);
                         return Task::none();
                     }
                     self.cancel_dj_voice_overlay();
@@ -4325,8 +4350,9 @@ impl App {
                         return self.start_playing_track(track);
                     }
                     let Some(next) = self.queue.play_now(track).cloned() else {
-                        self.status_line = "Track is blocked".to_string();
-                        self.show_toast("Track is blocked");
+                        let msg = self.tr().toast_track_blocked;
+                        self.status_line = msg.to_string();
+                        self.show_toast(msg);
                         return Task::none();
                     };
                     self.persist_queue();
@@ -4415,8 +4441,9 @@ impl App {
             Message::PlayHistoryTrack(track) => {
                 self.context_menu = None;
                 if self.queue.is_blocked(&track) {
-                    self.status_line = "Track is blocked".to_string();
-                    self.show_toast("Track is blocked");
+                    let msg = self.tr().toast_track_blocked;
+                    self.status_line = msg.to_string();
+                    self.show_toast(msg);
                     return Task::none();
                 }
                 self.cancel_dj_voice_overlay();
@@ -4428,8 +4455,9 @@ impl App {
                     ]);
                 }
                 let Some(next) = self.queue.play_now(track).cloned() else {
-                    self.status_line = "Track is blocked".to_string();
-                    self.show_toast("Track is blocked");
+                    let msg = self.tr().toast_track_blocked;
+                    self.status_line = msg.to_string();
+                    self.show_toast(msg);
                     return Task::none();
                 };
                 self.persist_queue();
@@ -5487,7 +5515,7 @@ impl App {
 
     fn show_or_focus_main(&mut self) -> Task<Message> {
         if let Some(id) = self.main_window {
-            window::gain_focus(id)
+            Task::batch([window::minimize(id, false), window::gain_focus(id)])
         } else {
             let (id, task) = window::open(main_window_settings());
             self.main_window = Some(id);
@@ -8669,13 +8697,13 @@ impl App {
     fn sleep_badge_text(&self) -> Option<String> {
         match self.sleep_timer_choice {
             SleepTimerChoice::Off => None,
-            SleepTimerChoice::EndOfTrack => Some("Sleep EoT".to_string()),
+            SleepTimerChoice::EndOfTrack => Some("EoT".to_string()),
             SleepTimerChoice::Minutes(_) => {
                 let rem = self
                     .sleep_deadline
                     .map(|d| d.saturating_duration_since(Instant::now()).as_secs())
                     .unwrap_or(0);
-                Some(format!("Sleep {}:{:02}", rem / 60, rem % 60))
+                Some(format!("{}:{:02}", rem / 60, rem % 60))
             }
         }
     }
@@ -9679,11 +9707,11 @@ impl App {
         };
         let sidebar_w = COLLAPSED_SIDEBAR_W + (expanded_sidebar_w - COLLAPSED_SIDEBAR_W) * sidebar_t;
         let right_panel_w: f32 = if w < 1080.0 {
-            238.0
+            276.0
         } else if w < 1440.0 {
-            252.0
+            292.0
         } else {
-            280.0
+            316.0
         };
         let main_stage_w = (w - sidebar_w - right_panel_w * right_t - 2.0).max(360.0);
         let main_pad_x = if main_stage_w < 680.0 {
@@ -9909,10 +9937,11 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let mut s = stack![shell, resize_overlay];
+        let mut s = stack![shell];
         if let Some(fs) = fullscreen_overlay {
             s = s.push(fs);
         }
+        s = s.push(resize_overlay);
         if let Some(ep) = error_popover {
             s = s.push(ep);
         }
@@ -9963,7 +9992,7 @@ impl App {
     fn view_context_menu(&self) -> Option<Element<'_, Message>> {
         let cm = self.context_menu.as_ref()?;
         let p = theme::palette(self.settings.theme);
-        let menu_w = 216.0_f32;
+        let menu_w = 252.0_f32;
         let item_h = 32.0_f32;
         let div_h = 9.0_f32;
         let pad = 6.0_f32;
@@ -10008,11 +10037,15 @@ impl App {
                     container(icon)
                         .width(Length::Fixed(16.0))
                         .align_x(Alignment::Center),
-                    text(label.into())
-                        .size(12)
-                        .font(FONT_MEDIUM)
-                        .color(text_col)
-                        .wrapping(text::Wrapping::None),
+                    container(
+                        text(label.into())
+                            .size(12)
+                            .font(FONT_MEDIUM)
+                            .color(text_col)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
                 ]
                 .spacing(10)
                 .height(Length::Fill)
@@ -10724,6 +10757,7 @@ impl App {
             .on_press(Message::DragWindow)
             .on_double_click(Message::ToggleMaximizeWindow);
 
+        let search_ph = i18n::format_shortcut_hint(t.search_placeholder);
         let omnibar = container(
             row![
                 canvas(NavIcon {
@@ -10732,7 +10766,7 @@ impl App {
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0)),
-                text_input(t.search_placeholder, &self.omnibar_input)
+                text_input(&search_ph, &self.omnibar_input)
                     .id(omnibar_id())
                     .on_input(Message::OmnibarChanged)
                     .on_submit(Message::OmnibarSubmitted)
@@ -11249,22 +11283,10 @@ impl App {
             ]
             .spacing(3)
             .width(Length::Fill),
-            button(
-                row![
-                    canvas(UiIcon {
-                        kind: UiIconKind::SignOut,
-                        color: p.danger,
-                    })
-                    .width(Length::Fixed(13.0))
-                    .height(Length::Fixed(13.0)),
-                    text(t.btn_quit).size(12).font(FONT_MEDIUM),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::QuitApp)
-            .style(theme::btn_danger)
-            .padding([7, 14]),
+            button(text(t.btn_quit).size(12).font(FONT_MEDIUM))
+                .on_press(Message::QuitApp)
+                .style(theme::btn_danger)
+                .padding([7, 14]),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -12411,17 +12433,19 @@ impl App {
                         .width(Length::Fill),
                 );
         } else {
-            for entry in &self.blocklist {
+            let mut entries_col = column![].spacing(0).width(Length::Fill);
+            for (idx, entry) in self.blocklist.iter().enumerate() {
                 let kind_lbl = match entry.kind {
                     BlocklistKind::Track => t.blocklist_kind_track,
                     BlocklistKind::Artist => t.blocklist_kind_artist,
                 };
-                blocklist_col = blocklist_col
-                    .push(
+                if idx > 0 {
+                    entries_col = entries_col.push(
                         container(Space::new().height(1).width(Length::Fill))
                             .style(theme::hairline_divider),
-                    )
-                    .push(
+                    );
+                }
+                entries_col = entries_col.push(
                     container(
                         row![
                             container(
@@ -12432,12 +12456,15 @@ impl App {
                             )
                             .padding([3, 7])
                             .style(theme::segmented_track),
-                            text(truncate_chars(&entry.label, 52))
-                                .size(12)
-                                .font(FONT_MEDIUM)
-                                .color(p.text_primary)
-                                .width(Length::Fill)
-                                .wrapping(text::Wrapping::None),
+                            container(
+                                text(truncate_chars(&entry.label, 52))
+                                    .size(12)
+                                    .font(FONT_MEDIUM)
+                                    .color(p.text_primary)
+                                    .wrapping(text::Wrapping::None),
+                            )
+                            .width(Length::Fill)
+                            .clip(true),
                             button(text(t.btn_unblock).size(11).font(FONT_MEDIUM))
                                 .on_press(Message::UnblockEntry {
                                     kind: entry.kind,
@@ -12453,6 +12480,16 @@ impl App {
                     .width(Length::Fill),
                 );
             }
+            blocklist_col = blocklist_col
+                .push(
+                    container(Space::new().height(1).width(Length::Fill))
+                        .style(theme::hairline_divider),
+                )
+                .push(
+                    container(scrollable(entries_col).style(theme::scrollable_style))
+                        .max_height(260.0)
+                        .width(Length::Fill),
+                );
         }
         let blocklist_group = container(blocklist_col)
             .width(Length::Fill)
@@ -12623,7 +12660,7 @@ impl App {
                 .width(Length::Fixed(44.0))
                 .height(Length::Fixed(36.0))
                 .padding(0),
-                t.tip_sidebar_expand,
+                i18n::format_shortcut_hint(t.tip_sidebar_expand),
                 tooltip::Position::Right,
             );
 
@@ -12911,7 +12948,7 @@ impl App {
                 .on_press(Message::ToggleSidebar)
                 .style(theme::btn_icon_muted)
                 .padding([4, 5]),
-                t.tip_sidebar_collapse,
+                i18n::format_shortcut_hint(t.tip_sidebar_collapse),
                 tooltip::Position::Right,
             ),
         ]
@@ -12974,7 +13011,7 @@ impl App {
             });
             for mix in &self.saved_mixes {
                 let mix_id = mix.id;
-                let mix_meta = format!("{} src", mix.sources.len());
+                let mix_meta = format!("{} {}", mix.sources.len(), t.mix_sources_word);
                 mixes_col = mixes_col.push(
                     row![
                         button(
@@ -13020,9 +13057,12 @@ impl App {
             content = content
                 .push(mixes_header)
                 .push(
-                    scrollable(mixes_col)
-                        .height(Length::Shrink)
-                        .style(theme::scrollable_style),
+                    container(
+                        scrollable(mixes_col)
+                            .height(Length::Shrink)
+                            .style(theme::scrollable_style),
+                    )
+                    .max_height((self.window_size.height * 0.24).clamp(96.0, 180.0)),
                 )
                 .push(
                     container(Space::new().height(1).width(Length::Fill))
@@ -13837,7 +13877,8 @@ impl App {
             format!("{:.2}×", self.settings.playback_speed)
         } else if self.settings.reverb_mix > 0.005 {
             format!(
-                "Reverb {}%",
+                "{} {}%",
+                t.fx_reverb_label,
                 (self.settings.reverb_mix * 100.0).round() as u32
             )
         } else {
@@ -14426,7 +14467,7 @@ impl App {
                 .on_press(Message::ToggleListFilter)
                 .style(theme::btn_icon_toggle)
                 .padding([8, 9]),
-                t.tip_filter_list,
+                i18n::format_shortcut_hint(t.tip_filter_list),
                 tooltip::Position::Bottom,
             ),
             icon_tooltip(
@@ -14803,6 +14844,7 @@ impl App {
             return container(Space::new().width(panel_width).height(Length::Fill))
                 .width(Length::Fixed(panel_width))
                 .height(Length::Fill)
+                .clip(true)
                 .style(theme::queue_rail_surface)
                 .into();
         }
@@ -14847,7 +14889,7 @@ impl App {
                 )
                 .on_press(Message::SetQueueTab(tab))
                 .style(move |t, s| theme::btn_segment(t, active, s))
-                .padding([5, 7]),
+                .padding([5, 5]),
                 tip,
                 tooltip::Position::Bottom,
             )
@@ -14883,7 +14925,7 @@ impl App {
                 tooltip::Position::Bottom,
             ),
         ]
-        .spacing(8)
+        .spacing(4)
         .align_y(Alignment::Center);
 
         let body: Element<'_, Message> = match self.queue_tab {
@@ -15212,9 +15254,8 @@ impl App {
                             .is_some_and(|from| q_idx > from);
                         let dur_str = format_duration_ms(track.duration);
 
-                        let mut inner_row = row![].spacing(8).height(Length::Fill).align_y(Alignment::Center);
-                        if can_drag {
-                            inner_row = inner_row.push(icon_tooltip(
+                        let handle: Option<Element<'_, Message>> = can_drag.then(|| {
+                            icon_tooltip(
                                 mouse_area(
                                     container(
                                         text("⋮⋮")
@@ -15225,15 +15266,20 @@ impl App {
                                                 p.text_muted
                                             }),
                                     )
-                                    .padding([6, 2]),
+                                    .height(Length::Fill)
+                                    .align_y(Alignment::Center)
+                                    .padding([0, 3]),
                                 )
                                 .on_press(Message::QueueDragStart(q_idx))
                                 .interaction(mouse::Interaction::Grab),
                                 t.tip_drag_reorder,
                                 tooltip::Position::Left,
-                            ));
-                        }
-                        inner_row = inner_row
+                            )
+                        });
+                        let inner_row = row![]
+                            .spacing(8)
+                            .height(Length::Fill)
+                            .align_y(Alignment::Center)
                             .push(make_thumb(track, 34.0, 3.0))
                             .push(
                                 container(
@@ -15288,7 +15334,18 @@ impl App {
                             .height(Length::Fixed(QUEUE_ROW_HEIGHT - 4.0))
                             .width(Length::Fill);
 
-                        let mut row_area = mouse_area(item_btn).on_right_press(
+                        let row_content: Element<'_, Message> = if let Some(h) = handle {
+                            row![h, item_btn]
+                                .spacing(2)
+                                .height(Length::Fixed(QUEUE_ROW_HEIGHT - 4.0))
+                                .width(Length::Fill)
+                                .align_y(Alignment::Center)
+                                .into()
+                        } else {
+                            item_btn.into()
+                        };
+
+                        let mut row_area = mouse_area(row_content).on_right_press(
                             Message::OpenContextMenu(ContextMenuTarget::QueueItem {
                                 index: q_idx,
                                 track: track.clone(),
@@ -15296,29 +15353,36 @@ impl App {
                                 max_index,
                             }),
                         );
-                        if can_drag {
+                        if can_drag && self.queue_drag_from.is_some() {
                             row_area = row_area.on_enter(Message::QueueDragHover(q_idx));
                         }
 
-                        if is_drop_target && !drop_below {
-                            col = col.push(
-                                container(Space::new().height(2).width(Length::Fill))
-                                    .style(theme::queue_drop_indicator),
-                            );
-                        }
-                        col = col.push(
-                            container(row_area)
-                                .padding([2, 0])
-                                .height(Length::Fixed(QUEUE_ROW_HEIGHT))
-                                .width(Length::Fill)
-                                .align_y(Alignment::Center),
+                        let show_top_ind = is_drop_target && !drop_below;
+                        let show_bot_ind = is_drop_target && drop_below;
+                        let top_slot = container(Space::new().height(2).width(Length::Fill)).style(
+                            move |th| {
+                                if show_top_ind {
+                                    theme::queue_drop_indicator(th)
+                                } else {
+                                    container::Style::default()
+                                }
+                            },
                         );
-                        if is_drop_target && drop_below {
-                            col = col.push(
-                                container(Space::new().height(2).width(Length::Fill))
-                                    .style(theme::queue_drop_indicator),
-                            );
-                        }
+                        let bot_slot = container(Space::new().height(2).width(Length::Fill)).style(
+                            move |th| {
+                                if show_bot_ind {
+                                    theme::queue_drop_indicator(th)
+                                } else {
+                                    container::Style::default()
+                                }
+                            },
+                        );
+                        col = col.push(
+                            column![top_slot, row_area, bot_slot]
+                                .spacing(0)
+                                .height(Length::Fixed(QUEUE_ROW_HEIGHT))
+                                .width(Length::Fill),
+                        );
                     }
                     col = col.push(Space::new().height(win.bottom_spacer));
                     scrollable(col)
@@ -15605,6 +15669,7 @@ impl App {
         container(content)
             .width(Length::Fixed(panel_width))
             .height(Length::Fill)
+            .clip(true)
             .style(theme::queue_rail_surface)
             .into()
     }
@@ -16039,13 +16104,15 @@ impl App {
         let fx_pill: Element<'_, Message> = if speed_active || reverb_active {
             let label = match (speed_active, reverb_active) {
                 (true, true) => format!(
-                    "{:.2}× · Reverb {}%",
+                    "{:.2}× · {} {}%",
                     self.settings.playback_speed,
+                    t.fx_reverb_label,
                     (self.settings.reverb_mix * 100.0).round() as u32
                 ),
                 (true, false) => format!("{:.2}×", self.settings.playback_speed),
                 (false, true) => format!(
-                    "Reverb {}%",
+                    "{} {}%",
+                    t.fx_reverb_label,
                     (self.settings.reverb_mix * 100.0).round() as u32
                 ),
                 (false, false) => String::new(),
@@ -16067,13 +16134,95 @@ impl App {
             Space::new().width(0).into()
         };
 
+        let drag_spacer = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::DragWindow)
+            .on_double_click(Message::ToggleMaximizeWindow);
+
+        let win_min = icon_tooltip(
+            button(
+                container(
+                    canvas(UiIcon {
+                        kind: UiIconKind::WinMinimize,
+                        color: p.text_primary,
+                    })
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::MinimizeWindow)
+            .style(theme::btn_window_control)
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(30.0))
+            .padding(0),
+            t.tip_minimize,
+            tooltip::Position::Bottom,
+        );
+        let win_max = icon_tooltip(
+            button(
+                container(
+                    canvas(UiIcon {
+                        kind: if self.is_maximized {
+                            UiIconKind::WinRestore
+                        } else {
+                            UiIconKind::WinMaximize
+                        },
+                        color: p.text_primary,
+                    })
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::ToggleMaximizeWindow)
+            .style(theme::btn_window_control)
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(30.0))
+            .padding(0),
+            if self.is_maximized {
+                t.tip_restore
+            } else {
+                t.tip_maximize
+            },
+            tooltip::Position::Bottom,
+        );
+        let win_close = icon_tooltip(
+            button(
+                container(
+                    canvas(UiIcon {
+                        kind: UiIconKind::WinClose,
+                        color: p.text_primary,
+                    })
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::CloseMainWindow)
+            .style(theme::btn_window_close)
+            .width(Length::Fixed(38.0))
+            .height(Length::Fixed(30.0))
+            .padding(0),
+            t.tip_close,
+            tooltip::Position::Bottom,
+        );
+
         let top_bar = row![
             text(t.hdr_now_playing)
                 .size(11)
                 .font(FONT_SEMIBOLD)
                 .color(p.text_muted),
             fx_pill,
-            Space::new().width(Length::Fill),
+            drag_spacer,
             button(text(t.btn_toggle_lyrics).size(11).font(FONT_MEDIUM))
                 .on_press(Message::ToggleFullscreenLyrics)
                 .style(move |th, s| theme::btn_segment(th, self.fullscreen_show_lyrics, s))
@@ -16082,12 +16231,21 @@ impl App {
                 .on_press(Message::CloseFullscreenNowPlaying)
                 .style(theme::btn_subtle)
                 .padding([6, 12]),
+            container(Space::new().width(1).height(16)).style(theme::hairline_divider),
+            row![win_min, win_max, win_close].spacing(2).align_y(Alignment::Center),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(Alignment::Center)
+        .height(Length::Fixed(36.0))
+        .padding(iced::Padding {
+            top: 6.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 32.0,
+        })
         .width(Length::Fill);
 
-        let art_sz = (self.window_size.height - 320.0).clamp(220.0, 340.0);
+        let art_sz = (self.window_size.height - 360.0).clamp(160.0, 340.0);
         let big_art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
             && let Some(handle) = self
                 .artwork_cache
@@ -16164,12 +16322,12 @@ impl App {
         .spacing(16)
         .width(Length::FillPortion(5));
 
-        if let Some(sub) = meta_sub {
+        if let Some(sub) = meta_sub.clone() {
             left_col = left_col.push(text(sub).size(12).color(p.text_muted));
         }
 
-        let show_side_lyrics = self.fullscreen_show_lyrics && self.window_size.width >= 860.0;
-        let center_stage: Element<'_, Message> = if show_side_lyrics {
+        let is_narrow = self.window_size.width < 860.0;
+        let center_stage: Element<'_, Message> = if self.fullscreen_show_lyrics && !is_narrow {
             row![
                 container(left_col)
                     .max_width(420.0)
@@ -16182,6 +16340,89 @@ impl App {
             ]
             .spacing(36)
             .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else if self.fullscreen_show_lyrics {
+            let mini_art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
+                && let Some(handle) = self
+                    .artwork_cache
+                    .get(&large_artwork_url(raw))
+                    .or_else(|| self.artwork_cache.get(&thumbnail_url(raw)))
+            {
+                image(handle.clone())
+                    .width(48)
+                    .height(48)
+                    .border_radius(8.0)
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            } else {
+                container(
+                    text(artwork_monogram(&track.title))
+                        .size(16)
+                        .font(FONT_BOLD)
+                        .color(p.text_muted),
+                )
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(48.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(theme::artwork_placeholder)
+                .into()
+            };
+            let mut compact_meta = column![
+                text(truncate_chars(&track.title, 44))
+                    .size(16)
+                    .font(FONT_BOLD)
+                    .color(p.text_primary)
+                    .wrapping(text::Wrapping::None),
+                text(track.artist_name())
+                    .size(12)
+                    .color(p.text_muted)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(2);
+            if let Some(sub) = meta_sub {
+                compact_meta = compact_meta.push(
+                    text(sub)
+                        .size(11)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                );
+            }
+            let compact_hdr = row![
+                mini_art,
+                container(compact_meta).width(Length::Fill).clip(true),
+                icon_tooltip(
+                    button(
+                        canvas(TransportIcon {
+                            kind: IconKind::Heart,
+                            color: p.text_muted,
+                        })
+                        .width(Length::Fixed(16.0))
+                        .height(Length::Fixed(16.0)),
+                    )
+                    .on_press(Message::OpenActionWindow(
+                        safe_track_url(track),
+                        format!("SoundCloud — {}", track.title),
+                    ))
+                    .style(theme::btn_icon_muted)
+                    .padding([6, 6]),
+                    t.tip_like_sc,
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+            column![
+                compact_hdr,
+                container(self.view_lyrics_content(true, fullscreen_lyrics_scroll_id()))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ]
+            .spacing(16)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -16349,22 +16590,33 @@ impl App {
         .spacing(14)
         .width(Length::Fill);
 
-        container(
-            column![top_bar, center_stage, bottom_stage]
-                .spacing(22)
+        let body_pad_x = if is_narrow { 24.0 } else { 40.0 };
+        let fs_surface = container(
+            column![
+                top_bar,
+                container(
+                    column![center_stage, bottom_stage]
+                        .spacing(18)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
                 .padding(iced::Padding {
-                    top: 24.0,
-                    right: 40.0,
-                    bottom: 28.0,
-                    left: 40.0,
+                    top: 12.0,
+                    right: body_pad_x,
+                    bottom: 24.0,
+                    left: body_pad_x,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill),
+            ]
+            .spacing(0)
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |th| theme::fullscreen_ambient_surface(th, dominant))
-        .into()
+        .style(move |th| theme::fullscreen_ambient_surface(th, dominant));
+        iced::widget::opaque(fs_surface).into()
     }
 
     fn view_player_bar(&self, dock_height: f32) -> Element<'_, Message> {
@@ -16481,6 +16733,8 @@ impl App {
         .align_y(Alignment::Center)
         .width(Length::Fixed(m.dock_left_w));
 
+        let compact_bar = self.window_size.width < 960.0;
+        let bar_btn_pad = if compact_bar { [4, 4] } else { [5, 6] };
         let shuffle_on = self.queue.shuffle_enabled();
 
         let transport = row![
@@ -16499,7 +16753,7 @@ impl App {
                 )
                 .on_press(Message::ToggleShuffle)
                 .style(theme::btn_icon_toggle)
-                .padding([6, 7]),
+                .padding(if compact_bar { [5, 5] } else { [6, 7] }),
                 t.tip_shuffle,
                 tooltip::Position::Top,
             ),
@@ -16514,7 +16768,7 @@ impl App {
                 )
                 .on_press(Message::PrevPressed)
                 .style(theme::btn_icon_toggle)
-                .padding([6, 8]),
+                .padding(if compact_bar { [5, 6] } else { [6, 8] }),
                 t.tip_previous,
                 tooltip::Position::Top,
             ),
@@ -16556,7 +16810,7 @@ impl App {
                 )
                 .on_press(Message::NextPressed)
                 .style(theme::btn_icon_toggle)
-                .padding([6, 8]),
+                .padding(if compact_bar { [5, 6] } else { [6, 8] }),
                 t.tip_next,
                 tooltip::Position::Top,
             ),
@@ -16565,7 +16819,7 @@ impl App {
                 .color(p.text_muted)
                 .width(Length::Fixed(34.0)),
         ]
-        .spacing(12)
+        .spacing(if compact_bar { 6 } else { 12 })
         .align_y(Alignment::Center);
 
         let top_scrubber = canvas(WaveformScrubber {
@@ -16585,13 +16839,20 @@ impl App {
         let mini_open = self.mini_window.is_some();
         let studio_active = self.active_nav == ActiveNav::Studio;
         let displayed_vol = if self.muted { 0.0 } else { self.volume_anim.value() };
-        let mut right = row![].spacing(8).align_y(Alignment::Center);
+        let mut right = row![]
+            .spacing(if compact_bar { 3 } else { 8 })
+            .align_y(Alignment::Center);
         if let Some(sleep_txt) = self.sleep_badge_text() {
             right = right.push(
-                button(text(sleep_txt).size(10).color(p.text_muted))
-                    .on_press(Message::SelectNav(ActiveNav::Studio))
-                    .style(move |t, s| theme::btn_ghost(t, false, s))
-                    .padding([4, 6]),
+                button(
+                    text(sleep_txt)
+                        .size(10)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::SelectNav(ActiveNav::Studio))
+                .style(move |t, s| theme::btn_ghost(t, false, s))
+                .padding(if compact_bar { [3, 4] } else { [4, 6] }),
             );
         }
         let vol_icon = if self.muted || displayed_vol <= 0.001 {
@@ -16618,7 +16879,7 @@ impl App {
                     )
                     .on_press(Message::DockDjPressed)
                     .style(theme::btn_icon_toggle)
-                    .padding([5, 6]),
+                    .padding(bar_btn_pad),
                 )
                 .on_right_press(Message::DockDjRightPressed),
                 if self.settings.true_dj_enabled {
@@ -16642,7 +16903,7 @@ impl App {
                 )
                 .on_press(Message::SelectNav(ActiveNav::Studio))
                 .style(theme::btn_icon_toggle)
-                .padding([5, 6]),
+                .padding(bar_btn_pad),
                 t.nav_studio,
                 tooltip::Position::Top,
             ))
@@ -16657,7 +16918,7 @@ impl App {
                 )
                 .on_press(Message::ToggleMute)
                 .style(theme::btn_icon_toggle)
-                .padding([5, 6]),
+                .padding(bar_btn_pad),
                 if self.muted {
                     t.tip_unmute.to_string()
                 } else {
@@ -16686,7 +16947,7 @@ impl App {
                 )
                 .on_press(Message::ToggleFullscreenNowPlaying)
                 .style(theme::btn_icon_toggle)
-                .padding([5, 6]),
+                .padding(bar_btn_pad),
                 t.tip_fullscreen_now_playing,
                 tooltip::Position::Top,
             ))
@@ -16701,7 +16962,7 @@ impl App {
                 )
                 .on_press(Message::ToggleMiniPlayer)
                 .style(theme::btn_icon_toggle)
-                .padding([5, 6]),
+                .padding(bar_btn_pad),
                 t.tip_mini_player,
                 tooltip::Position::Top,
             ))
@@ -16716,20 +16977,21 @@ impl App {
                 )
                 .on_press(Message::ToggleQueuePanel)
                 .style(theme::btn_icon_toggle)
-                .padding([5, 6]),
+                .padding(bar_btn_pad),
                 t.tip_queue_panel,
                 tooltip::Position::Top,
             ));
 
+        let bar_pad_x = if compact_bar { 10.0 } else { 18.0 };
         let bar = row![left, center, right.width(Length::Shrink)]
-            .spacing(18)
+            .spacing(if compact_bar { 8 } else { 18 })
             .align_y(Alignment::Center)
             .height(Length::Fill)
             .padding(iced::Padding {
                 top: 0.0,
-                right: 18.0,
+                right: bar_pad_x,
                 bottom: 2.0,
-                left: 18.0,
+                left: bar_pad_x,
             });
 
         container(column![top_scrubber, bar].width(Length::Fill).height(Length::Fill))
@@ -18475,6 +18737,31 @@ mod tests {
         let win_id = window::Id::unique();
         let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
 
+        // Built-in F11 and Escape are intercepted even when a widget captured the event.
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::Escape),
+                    keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                    keyboard::Modifiers::empty(),
+                ),
+                event::Status::Captured,
+                win_id,
+            ),
+            Some(Message::ClearQueueSearchOrNotice)
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::F11),
+                    keyboard::key::Physical::Code(keyboard::key::Code::F11),
+                    keyboard::Modifiers::empty(),
+                ),
+                event::Status::Captured,
+                win_id,
+            ),
+            Some(Message::ToggleFullscreenWindow)
+        ));
         // Built-in F11 and Ctrl+B/K/F still trigger built-in app actions.
         assert!(matches!(
             handle_app_event(

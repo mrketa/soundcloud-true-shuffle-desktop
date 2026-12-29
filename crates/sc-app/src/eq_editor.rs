@@ -5,9 +5,17 @@ use iced::widget::canvas::{
     gradient,
 };
 use iced::widget::text::Alignment as TextAlignment;
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Point, Rectangle, Renderer, Size, Theme, window};
 
 use crate::theme::{FONT_MEDIUM, FONT_SEMIBOLD, palette_of};
+
+fn finite_clamp(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
+    }
+}
 
 pub const BAND_SHORT_LABELS: [&str; 5] = ["80", "250", "1k", "4k", "12k"];
 pub const LEFT_PAD: f32 = 52.0;
@@ -23,17 +31,20 @@ pub fn band_point(bounds: Size, idx: usize, db: f32) -> Point {
     let plot_w = (bounds.width - LEFT_PAD - RIGHT_PAD).max(1.0);
     let plot_h = (bounds.height - TOP_PAD - BOTTOM_PAD).max(1.0);
     let x = LEFT_PAD + (i as f32 / 4.0) * plot_w;
-    let clamped = db.clamp(-12.0, 12.0);
+    let clamped = finite_clamp(db, -12.0, 12.0, 0.0);
     let norm = (12.0 - clamped) / 24.0;
     let y = TOP_PAD + norm * plot_h;
     Point::new(x, y)
 }
 
 pub fn y_to_db_snapped(bounds: Size, y: f32) -> f32 {
+    if !y.is_finite() {
+        return 0.0;
+    }
     let plot_h = (bounds.height - TOP_PAD - BOTTOM_PAD).max(1.0);
-    let norm = ((y - TOP_PAD) / plot_h).clamp(0.0, 1.0);
+    let norm = finite_clamp((y - TOP_PAD) / plot_h, 0.0, 1.0, 0.5);
     let raw = 12.0 - norm * 24.0;
-    ((raw * 2.0).round() * 0.5).clamp(-12.0, 12.0)
+    finite_clamp((raw * 2.0).round() * 0.5, -12.0, 12.0, 0.0)
 }
 
 pub fn hit_test_band(bounds: Size, bands_db: [f32; 5], pos: Point) -> Option<usize> {
@@ -65,7 +76,8 @@ pub fn hit_test_band(bounds: Size, bands_db: [f32; 5], pos: Point) -> Option<usi
 }
 
 pub fn format_db_compact(db: f32) -> String {
-    let rounded = (db * 2.0).round() * 0.5;
+    let safe = finite_clamp(db, -12.0, 12.0, 0.0);
+    let rounded = (safe * 2.0).round() * 0.5;
     if rounded.abs() < 0.01 {
         "0".to_string()
     } else if (rounded.fract()).abs() < 0.01 {
@@ -104,6 +116,9 @@ impl<M> Program<M> for EqCurveEditor<M> {
         cursor: mouse::Cursor,
     ) -> Option<Action<M>> {
         match event {
+            Event::Window(window::Event::Unfocused) => {
+                state.dragging_band = None;
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds)
                     && let Some(idx) = hit_test_band(bounds.size(), self.bands_db, pos)
@@ -379,5 +394,15 @@ mod tests {
         assert_eq!(hit_test_band(size, bands, Point::new(p3.x + 8.0, TOP_PAD + 4.0)), Some(3));
         // Far away outside lane returns None.
         assert_eq!(hit_test_band(size, bands, Point::new(2.0, 2.0)), None);
+    }
+
+    #[test]
+    fn eq_guards_non_finite_inputs() {
+        let size = Size::new(560.0, 230.0);
+        let p = band_point(size, 2, f32::NAN);
+        assert!(p.x.is_finite() && p.y.is_finite());
+        assert_eq!(y_to_db_snapped(size, f32::NAN), 0.0);
+        assert_eq!(y_to_db_snapped(size, f32::INFINITY), 0.0);
+        assert_eq!(format_db_compact(f32::NAN), "0");
     }
 }

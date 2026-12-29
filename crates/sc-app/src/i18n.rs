@@ -289,6 +289,13 @@ pub struct Strings {
     pub mix_saved_toast: &'static str,
     pub tip_delete_mix: &'static str,
     pub tip_drag_reorder: &'static str,
+    pub fx_reverb_label: &'static str,
+    pub toast_blocked_prefix: &'static str,
+    pub toast_blocked_artist_prefix: &'static str,
+    pub toast_unblocked: &'static str,
+    pub toast_track_blocked: &'static str,
+    pub toast_loaded_mix_prefix: &'static str,
+    pub mix_sources_word: &'static str,
 }
 
 static EN: Strings = Strings {
@@ -542,8 +549,8 @@ static EN: Strings = Strings {
     tip_fullscreen_now_playing: "Fullscreen Now Playing",
     btn_exit_fullscreen: "Exit Fullscreen",
     btn_toggle_lyrics: "Lyrics",
-    ctx_block_track: "Never play this track",
-    ctx_block_artist: "Never play this artist",
+    ctx_block_track: "Block track",
+    ctx_block_artist: "Block artist",
     sec_blocklist: "BLOCKLIST",
     desc_blocklist: "Tracks and artists permanently skipped by True Shuffle and True DJ.",
     blocklist_empty: "Nothing blocked yet.",
@@ -556,6 +563,13 @@ static EN: Strings = Strings {
     mix_saved_toast: "Saved mix",
     tip_delete_mix: "Delete mix",
     tip_drag_reorder: "Drag to reorder",
+    fx_reverb_label: "Reverb",
+    toast_blocked_prefix: "Blocked",
+    toast_blocked_artist_prefix: "Blocked artist",
+    toast_unblocked: "Removed from blocklist",
+    toast_track_blocked: "Track is blocked",
+    toast_loaded_mix_prefix: "Loaded mix",
+    mix_sources_word: "src",
 };
 
 static DE: Strings = Strings {
@@ -809,8 +823,8 @@ static DE: Strings = Strings {
     tip_fullscreen_now_playing: "Vollbild-Wiedergabe",
     btn_exit_fullscreen: "Vollbild schließen",
     btn_toggle_lyrics: "Lyrics",
-    ctx_block_track: "Track nie wieder spielen",
-    ctx_block_artist: "Artist nie wieder spielen",
+    ctx_block_track: "Track blockieren",
+    ctx_block_artist: "Artist blockieren",
     sec_blocklist: "BLOCKLISTE",
     desc_blocklist: "Tracks und Artists, die True Shuffle und True DJ dauerhaft überspringen.",
     blocklist_empty: "Noch nichts blockiert.",
@@ -823,6 +837,13 @@ static DE: Strings = Strings {
     mix_saved_toast: "Mix gespeichert",
     tip_delete_mix: "Mix löschen",
     tip_drag_reorder: "Ziehen zum Sortieren",
+    fx_reverb_label: "Hall",
+    toast_blocked_prefix: "Blockiert",
+    toast_blocked_artist_prefix: "Artist blockiert",
+    toast_unblocked: "Aus Sperrliste entfernt",
+    toast_track_blocked: "Track ist blockiert",
+    toast_loaded_mix_prefix: "Mix geladen",
+    mix_sources_word: "Qu.",
 };
 
 static ES: Strings = Strings {
@@ -879,7 +900,7 @@ static ES: Strings = Strings {
     open_main_window: "Abrir ventana principal",
     close_mini_player: "Cerrar mini reproductor",
     tab_queue: "Cola",
-    tab_history: "Historial",
+    tab_history: "Hist.",
     tab_now: "Ahora",
     hdr_now_playing: "SONANDO",
     hdr_next_up: "A CONTINUACIÓN",
@@ -1076,8 +1097,8 @@ static ES: Strings = Strings {
     tip_fullscreen_now_playing: "Reproducción en pantalla completa",
     btn_exit_fullscreen: "Salir",
     btn_toggle_lyrics: "Letra",
-    ctx_block_track: "No reproducir esta pista",
-    ctx_block_artist: "No reproducir este artista",
+    ctx_block_track: "Bloquear pista",
+    ctx_block_artist: "Bloquear artista",
     sec_blocklist: "LISTA NEGRA",
     desc_blocklist: "Pistas y artistas omitidos permanentemente por True Shuffle y True DJ.",
     blocklist_empty: "Nada bloqueado aún.",
@@ -1090,6 +1111,13 @@ static ES: Strings = Strings {
     mix_saved_toast: "Mezcla guardada",
     tip_delete_mix: "Eliminar mezcla",
     tip_drag_reorder: "Arrastrar para reordenar",
+    fx_reverb_label: "Reverb",
+    toast_blocked_prefix: "Bloqueado",
+    toast_blocked_artist_prefix: "Artista bloqueado",
+    toast_unblocked: "Eliminado de bloqueados",
+    toast_track_blocked: "Pista bloqueada",
+    toast_loaded_mix_prefix: "Mezcla cargada",
+    mix_sources_word: "fte",
 };
 
 static FR: Strings = Strings {
@@ -1146,7 +1174,7 @@ static FR: Strings = Strings {
     open_main_window: "Ouvrir la fenêtre principale",
     close_mini_player: "Fermer le mini lecteur",
     tab_queue: "File",
-    tab_history: "Histo",
+    tab_history: "Hist.",
     tab_now: "Lire",
     hdr_now_playing: "EN COURS",
     hdr_next_up: "À SUIVRE",
@@ -1343,8 +1371,8 @@ static FR: Strings = Strings {
     tip_fullscreen_now_playing: "Lecture plein écran",
     btn_exit_fullscreen: "Quitter plein écran",
     btn_toggle_lyrics: "Paroles",
-    ctx_block_track: "Ne plus jouer ce titre",
-    ctx_block_artist: "Ne plus jouer cet artiste",
+    ctx_block_track: "Bloquer ce titre",
+    ctx_block_artist: "Bloquer cet artiste",
     sec_blocklist: "LISTE BLOQUÉE",
     desc_blocklist: "Titres et artistes ignorés définitivement par True Shuffle et True DJ.",
     blocklist_empty: "Aucun élément bloqué.",
@@ -1357,6 +1385,13 @@ static FR: Strings = Strings {
     mix_saved_toast: "Mix enregistré",
     tip_delete_mix: "Supprimer le mix",
     tip_drag_reorder: "Glisser pour réordonner",
+    fx_reverb_label: "Réverb",
+    toast_blocked_prefix: "Bloqué",
+    toast_blocked_artist_prefix: "Artiste bloqué",
+    toast_unblocked: "Retiré des blocages",
+    toast_track_blocked: "Titre bloqué",
+    toast_loaded_mix_prefix: "Mix chargé",
+    mix_sources_word: "src",
 };
 
 static PT: Strings = Strings {
@@ -1610,8 +1645,8 @@ static PT: Strings = Strings {
     tip_fullscreen_now_playing: "Reprodução em tela cheia",
     btn_exit_fullscreen: "Sair",
     btn_toggle_lyrics: "Letra",
-    ctx_block_track: "Nunca tocar esta faixa",
-    ctx_block_artist: "Nunca tocar este artista",
+    ctx_block_track: "Bloquear faixa",
+    ctx_block_artist: "Bloquear artista",
     sec_blocklist: "BLOQUEADOS",
     desc_blocklist: "Faixas e artistas pulados permanentemente pelo True Shuffle e True DJ.",
     blocklist_empty: "Nada bloqueado ainda.",
@@ -1624,6 +1659,13 @@ static PT: Strings = Strings {
     mix_saved_toast: "Mix salvo",
     tip_delete_mix: "Excluir mix",
     tip_drag_reorder: "Arrastar para reordenar",
+    fx_reverb_label: "Reverb",
+    toast_blocked_prefix: "Bloqueado",
+    toast_blocked_artist_prefix: "Artista bloqueado",
+    toast_unblocked: "Removido dos bloqueados",
+    toast_track_blocked: "Faixa bloqueada",
+    toast_loaded_mix_prefix: "Mix carregado",
+    mix_sources_word: "fte",
 };
 
 static IT: Strings = Strings {
@@ -1877,8 +1919,8 @@ static IT: Strings = Strings {
     tip_fullscreen_now_playing: "Riproduzione a schermo intero",
     btn_exit_fullscreen: "Esci",
     btn_toggle_lyrics: "Testo",
-    ctx_block_track: "Non riprodurre questo brano",
-    ctx_block_artist: "Non riprodurre questo artista",
+    ctx_block_track: "Blocca brano",
+    ctx_block_artist: "Blocca artista",
     sec_blocklist: "BLOCCATI",
     desc_blocklist: "Brani e artisti saltati sempre da True Shuffle e True DJ.",
     blocklist_empty: "Nessun elemento bloccato.",
@@ -1891,6 +1933,13 @@ static IT: Strings = Strings {
     mix_saved_toast: "Mix salvato",
     tip_delete_mix: "Elimina mix",
     tip_drag_reorder: "Trascina per riordinare",
+    fx_reverb_label: "Riverbero",
+    toast_blocked_prefix: "Bloccato",
+    toast_blocked_artist_prefix: "Artista bloccato",
+    toast_unblocked: "Rimosso dai bloccati",
+    toast_track_blocked: "Brano bloccato",
+    toast_loaded_mix_prefix: "Mix caricato",
+    mix_sources_word: "fnt",
 };
 
 static PL: Strings = Strings {
@@ -2144,8 +2193,8 @@ static PL: Strings = Strings {
     tip_fullscreen_now_playing: "Pełny ekran",
     btn_exit_fullscreen: "Zamknij",
     btn_toggle_lyrics: "Tekst",
-    ctx_block_track: "Nigdy nie odtwarzaj utworu",
-    ctx_block_artist: "Nigdy nie odtwarzaj artysty",
+    ctx_block_track: "Zablokuj utwór",
+    ctx_block_artist: "Zablokuj artystę",
     sec_blocklist: "BLOKADY",
     desc_blocklist: "Utwory i artyści trwale pomijani przez True Shuffle i True DJ.",
     blocklist_empty: "Brak zablokowanych pozycji.",
@@ -2158,6 +2207,13 @@ static PL: Strings = Strings {
     mix_saved_toast: "Zapisano miks",
     tip_delete_mix: "Usuń miks",
     tip_drag_reorder: "Przeciągnij, aby zmienić kolejność",
+    fx_reverb_label: "Pogłos",
+    toast_blocked_prefix: "Zablokowano",
+    toast_blocked_artist_prefix: "Zablokowano artystę",
+    toast_unblocked: "Usunięto z blokady",
+    toast_track_blocked: "Utwór zablokowany",
+    toast_loaded_mix_prefix: "Załadowano miks",
+    mix_sources_word: "źr.",
 };
 
 static RU: Strings = Strings {
@@ -2411,8 +2467,8 @@ static RU: Strings = Strings {
     tip_fullscreen_now_playing: "Полный экран",
     btn_exit_fullscreen: "Выйти",
     btn_toggle_lyrics: "Текст",
-    ctx_block_track: "Не включать этот трек",
-    ctx_block_artist: "Не включать этого артиста",
+    ctx_block_track: "Заблокировать трек",
+    ctx_block_artist: "Заблокировать артиста",
     sec_blocklist: "ЧЁРНЫЙ СПИСОК",
     desc_blocklist: "Треки и артисты, всегда пропускаемые True Shuffle и True DJ.",
     blocklist_empty: "Список пуст.",
@@ -2425,6 +2481,13 @@ static RU: Strings = Strings {
     mix_saved_toast: "Микс сохранён",
     tip_delete_mix: "Удалить микс",
     tip_drag_reorder: "Перетащите для сортировки",
+    fx_reverb_label: "Реверб",
+    toast_blocked_prefix: "Заблокирован",
+    toast_blocked_artist_prefix: "Артист заблокирован",
+    toast_unblocked: "Удалено из блока",
+    toast_track_blocked: "Трек заблокирован",
+    toast_loaded_mix_prefix: "Микс загружен",
+    mix_sources_word: "ист.",
 };
 
 static TR: Strings = Strings {
@@ -2678,8 +2741,8 @@ static TR: Strings = Strings {
     tip_fullscreen_now_playing: "Tam ekran oynatıcı",
     btn_exit_fullscreen: "Çık",
     btn_toggle_lyrics: "Sözler",
-    ctx_block_track: "Bu parçayı bir daha çalma",
-    ctx_block_artist: "Bu sanatçıyı bir daha çalma",
+    ctx_block_track: "Parçayı engelle",
+    ctx_block_artist: "Sanatçıyı engelle",
     sec_blocklist: "ENGEL LİSTESİ",
     desc_blocklist: "True Shuffle ve True DJ tarafından kalıcı olarak atlanan parça ve sanatçılar.",
     blocklist_empty: "Henüz engellenen yok.",
@@ -2692,6 +2755,13 @@ static TR: Strings = Strings {
     mix_saved_toast: "Miks kaydedildi",
     tip_delete_mix: "Miksi sil",
     tip_drag_reorder: "Sıralamak için sürükle",
+    fx_reverb_label: "Reverb",
+    toast_blocked_prefix: "Engellendi",
+    toast_blocked_artist_prefix: "Sanatçı engellendi",
+    toast_unblocked: "Engelden kaldırıldı",
+    toast_track_blocked: "Parça engelli",
+    toast_loaded_mix_prefix: "Miks yüklendi",
+    mix_sources_word: "kyn",
 };
 
 static JA: Strings = Strings {
@@ -2945,8 +3015,8 @@ static JA: Strings = Strings {
     tip_fullscreen_now_playing: "フルスクリーン再生",
     btn_exit_fullscreen: "閉じる",
     btn_toggle_lyrics: "歌詞",
-    ctx_block_track: "この曲を今後再生しない",
-    ctx_block_artist: "このアーティストを今後再生しない",
+    ctx_block_track: "この曲をブロック",
+    ctx_block_artist: "このアーティストをブロック",
     sec_blocklist: "ブロックリスト",
     desc_blocklist: "True Shuffle と True DJ で常にスキップされる曲・アーティスト。",
     blocklist_empty: "ブロック中の項目はありません。",
@@ -2959,6 +3029,13 @@ static JA: Strings = Strings {
     mix_saved_toast: "ミックスを保存しました",
     tip_delete_mix: "ミックスを削除",
     tip_drag_reorder: "ドラッグして並べ替え",
+    fx_reverb_label: "リバーブ",
+    toast_blocked_prefix: "ブロック",
+    toast_blocked_artist_prefix: "アーティストをブロック",
+    toast_unblocked: "ブロック解除しました",
+    toast_track_blocked: "この曲はブロック済みです",
+    toast_loaded_mix_prefix: "ミックス読込",
+    mix_sources_word: "件",
 };
 
 pub fn resolve_language(pref: AppLanguage) -> AppLanguage {
@@ -3024,6 +3101,18 @@ pub fn tray_labels(s: &Strings) -> TrayMenuLabels {
     }
 }
 
+pub fn format_shortcut_hint(template: &str) -> String {
+    format_shortcut_hint_for_os(template, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn format_shortcut_hint_for_os(template: &str, is_macos: bool) -> String {
+    if is_macos {
+        template.replace("Ctrl+", "⌘").replace("Strg+", "⌘")
+    } else {
+        template.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3086,13 +3175,54 @@ mod tests {
                 s.lbl_script_perm_changed,
                 s.lbl_no_scripts_found,
                 s.btn_copy_logs,
+                s.tab_lyrics,
+                s.ctx_block_track,
+                s.ctx_block_artist,
+                s.sec_blocklist,
+                s.fx_reverb_label,
+                s.toast_blocked_prefix,
+                s.toast_blocked_artist_prefix,
+                s.toast_unblocked,
+                s.toast_track_blocked,
+                s.toast_loaded_mix_prefix,
+                s.mix_sources_word,
             ];
             for field in checks {
                 assert!(!field.trim().is_empty(), "empty i18n field for {lang:?}");
             }
+            let tabs = [s.tab_queue, s.tab_history, s.tab_now, s.tab_lyrics];
+            let total_chars: usize = tabs.iter().map(|t| t.chars().count()).sum();
+            for tab in tabs {
+                assert!(
+                    tab.chars().count() <= 7,
+                    "tab label too long ({tab:?}) for {lang:?}"
+                );
+            }
+            assert!(
+                total_chars <= 24,
+                "combined tab labels too long ({total_chars} chars: {tabs:?}) for {lang:?}"
+            );
+            assert!(
+                s.ctx_block_track.chars().count() <= 24
+                    && s.ctx_block_artist.chars().count() <= 24,
+                "ctx_block labels too long for {lang:?}"
+            );
             let tl = tray_labels(s);
             assert!(!tl.show_player.is_empty());
             assert!(!tl.quit.is_empty());
         }
+
+        assert_eq!(
+            format_shortcut_hint_for_os("Search (Ctrl+K)", true),
+            "Search (⌘K)"
+        );
+        assert_eq!(
+            format_shortcut_hint_for_os("Suchen (Strg+K)", true),
+            "Suchen (⌘K)"
+        );
+        assert_eq!(
+            format_shortcut_hint_for_os("Search (Ctrl+K)", false),
+            "Search (Ctrl+K)"
+        );
     }
 }

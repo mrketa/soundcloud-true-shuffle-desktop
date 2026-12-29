@@ -126,6 +126,66 @@ fn relative_luminance(c: Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
 }
 
+fn srgb_to_linear(ch: f32) -> f32 {
+    let c = ch.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn wcag_luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = wcag_luminance(a);
+    let lb = wcag_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn on_color_for(bg: Color) -> Color {
+    let dark = rgb(0x000000);
+    let light = rgb(0xffffff);
+    if contrast_ratio(bg, dark) >= contrast_ratio(bg, light) {
+        dark
+    } else {
+        light
+    }
+}
+
+fn mix_color(base: Color, tint: Color, t: f32, alpha: f32) -> Color {
+    let f = t.clamp(0.0, 1.0);
+    Color {
+        r: (base.r * (1.0 - f) + tint.r * f).clamp(0.0, 1.0),
+        g: (base.g * (1.0 - f) + tint.g * f).clamp(0.0, 1.0),
+        b: (base.b * (1.0 - f) + tint.b * f).clamp(0.0, 1.0),
+        a: alpha.clamp(0.0, 1.0),
+    }
+}
+
+fn clamped_ambient_dom(dominant: [u8; 3], is_light: bool) -> Color {
+    let mut dom = Color::from_rgb8(dominant[0], dominant[1], dominant[2]);
+    let lum = relative_luminance(dom);
+    if is_light {
+        if lum < 0.40 {
+            let amt = ((0.40 - lum) / 0.60).clamp(0.0, 1.0);
+            dom = lighten(dom, amt);
+        }
+    } else if lum > 0.35 {
+        let scale = 0.35 / lum;
+        dom = Color {
+            r: (dom.r * scale).clamp(0.0, 1.0),
+            g: (dom.g * scale).clamp(0.0, 1.0),
+            b: (dom.b * scale).clamp(0.0, 1.0),
+            a: 1.0,
+        };
+    }
+    dom
+}
+
 pub fn palette(mode: ThemeMode) -> ThemePalette {
     let mut p = base_palette(mode);
     if let Some(ov) = active_palette_override() {
@@ -1028,9 +1088,10 @@ pub fn btn_track_row(theme: &Theme, is_playing: bool, status: button::Status) ->
 
 pub fn btn_danger(theme: &Theme, status: button::Status) -> button::Style {
     let p = palette_of(theme);
+    let pressed_bg = darken(p.danger, 0.15);
     let (bg, border_color, text_color) = match status {
-        button::Status::Hovered => (p.danger, p.danger, p.on_accent),
-        button::Status::Pressed => (darken(p.danger, 0.15), darken(p.danger, 0.15), p.on_accent),
+        button::Status::Hovered => (p.danger, p.danger, on_color_for(p.danger)),
+        button::Status::Pressed => (pressed_bg, pressed_bg, on_color_for(pressed_bg)),
         _ => (
             Color { a: 0.11, ..p.danger },
             Color { a: 0.28, ..p.danger },
@@ -1442,29 +1503,16 @@ pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> 
 
 pub fn fullscreen_ambient_surface(theme: &Theme, dominant: Option<[u8; 3]>) -> container::Style {
     let p = palette_of(theme);
-    let bg = if let Some([r, g, b]) = dominant {
-        let dom = Color::from_rgb8(r, g, b);
-        let t = if p.is_light { 0.11 } else { 0.16 };
-        Color {
-            r: (p.bg_base.r * (1.0 - t) + dom.r * t).clamp(0.0, 1.0),
-            g: (p.bg_base.g * (1.0 - t) + dom.g * t).clamp(0.0, 1.0),
-            b: (p.bg_base.b * (1.0 - t) + dom.b * t).clamp(0.0, 1.0),
-            a: 1.0,
-        }
+    let (bg, top_tint) = if let Some(rgb_dom) = dominant {
+        let dom = clamped_ambient_dom(rgb_dom, p.is_light);
+        let bg_t = if p.is_light { 0.11 } else { 0.16 };
+        let top_t = if p.is_light { 0.22 } else { 0.30 };
+        (
+            mix_color(p.bg_base, dom, bg_t, 1.0),
+            mix_color(p.bg_base, dom, top_t, 1.0),
+        )
     } else {
-        p.bg_base
-    };
-    let top_tint = if let Some([r, g, b]) = dominant {
-        let dom = Color::from_rgb8(r, g, b);
-        let t = if p.is_light { 0.22 } else { 0.30 };
-        Color {
-            r: (p.bg_base.r * (1.0 - t) + dom.r * t).clamp(0.0, 1.0),
-            g: (p.bg_base.g * (1.0 - t) + dom.g * t).clamp(0.0, 1.0),
-            b: (p.bg_base.b * (1.0 - t) + dom.b * t).clamp(0.0, 1.0),
-            a: 1.0,
-        }
-    } else {
-        p.bg_island
+        (p.bg_base, p.bg_island)
     };
     let grad = Linear::new(Radians(std::f32::consts::PI))
         .add_stop(0.0, top_tint)
@@ -1489,16 +1537,14 @@ pub fn btn_lyric_line(theme: &Theme, active: bool, status: button::Status) -> bu
     };
     button::Style {
         background: bg,
-        text_color: if active {
-            p.text_primary
-        } else if hover {
+        text_color: if active || hover {
             p.text_primary
         } else {
             p.text_muted
         },
         border: Border {
             color: if active { p.accent } else { Color::TRANSPARENT },
-            width: 0.0,
+            width: if active { 1.0 } else { 0.0 },
             radius: 6.0.into(),
         },
         ..Default::default()
@@ -1519,11 +1565,17 @@ pub fn queue_drop_indicator(theme: &Theme) -> container::Style {
 
 pub fn fx_badge_pill(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
+    let bg = mix_color(p.bg_base, p.accent, if p.is_light { 0.14 } else { 0.24 }, 0.92);
+    let text_color = if contrast_ratio(bg, p.accent) >= 3.0 {
+        p.accent
+    } else {
+        p.text_primary
+    };
     container::Style {
-        background: Some(Color { a: 0.16, ..p.accent }.into()),
-        text_color: Some(p.accent),
+        background: Some(bg.into()),
+        text_color: Some(text_color),
         border: Border {
-            color: Color { a: 0.35, ..p.accent },
+            color: Color { a: 0.55, ..p.accent },
             width: 1.0,
             radius: 999.0.into(),
         },
@@ -1657,5 +1709,69 @@ mod tests {
         assert!(color_approx_eq(resolved.text_primary, nord_base.text_primary));
 
         set_palette_override(None);
+    }
+
+    #[test]
+    fn btn_danger_contrast_is_readable_across_all_themes() {
+        let _lock = TEST_PALETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = OverrideGuard;
+        set_palette_override(None);
+        for &mode in ThemeMode::all() {
+            let th = build_theme(mode);
+            for status in [button::Status::Hovered, button::Status::Pressed] {
+                let st = btn_danger(&th, status);
+                let Some(Background::Color(bg)) = st.background else {
+                    panic!("expected solid background for {mode:?} {status:?}");
+                };
+                let ratio = contrast_ratio(bg, st.text_color);
+                assert!(
+                    ratio >= 4.5,
+                    "btn_danger contrast {ratio:.2} < 4.5 for {mode:?} {status:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_ambient_surface_clamps_bright_cover_rgb() {
+        let _lock = TEST_PALETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = OverrideGuard;
+        set_palette_override(None);
+
+        let dark_clamped = clamped_ambient_dom([255, 255, 255], false);
+        assert!(
+            relative_luminance(dark_clamped) <= 0.36,
+            "dark ambient cover should clamp white luminance, got {}",
+            relative_luminance(dark_clamped)
+        );
+        let dark_theme = build_theme(ThemeMode::TrueShuffleDark);
+        let fs_dark = fullscreen_ambient_surface(&dark_theme, Some([255, 255, 255]));
+        if let Some(Background::Gradient(Gradient::Linear(g))) = fs_dark.background {
+            let first = g.stops[0].expect("top tint stop").color;
+            assert!(
+                relative_luminance(first) < 0.20,
+                "dark fullscreen top tint too bright: {}",
+                relative_luminance(first)
+            );
+        } else {
+            panic!("expected linear gradient background");
+        }
+
+        let light_clamped = clamped_ambient_dom([0, 0, 0], true);
+        assert!(
+            relative_luminance(light_clamped) >= 0.38,
+            "light ambient cover should lift black luminance, got {}",
+            relative_luminance(light_clamped)
+        );
+
+        let active_lyric = btn_lyric_line(&dark_theme, true, button::Status::Active);
+        assert_eq!(active_lyric.border.width, 1.0);
+
+        let pill = fx_badge_pill(&dark_theme);
+        if let Some(Background::Color(bg)) = pill.background {
+            assert!(bg.a >= 0.9);
+        } else {
+            panic!("expected solid color backing on fx_badge_pill");
+        }
     }
 }

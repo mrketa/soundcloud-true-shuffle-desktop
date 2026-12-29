@@ -118,11 +118,32 @@ pub(crate) fn format_tray_tooltip(artist: &str, title: &str) -> String {
     truncate_utf16_units(&raw, MAX_TRAY_TOOLTIP_UTF16_UNITS)
 }
 
-use crate::discord::DiscordPresenceClient;
+use crate::discord::DiscordWorker;
 use crate::icon::generate_tray_rgba_icon;
 use crate::{
     MediaNowPlaying, PlatformError, PlatformEvent, SingleInstanceOutcome, TrayMenuLabels,
 };
+
+#[derive(PartialEq, Eq)]
+struct CachedMediaMetadata {
+    title: String,
+    artist: String,
+    album: String,
+    cover_url: Option<String>,
+    duration_ms: u64,
+}
+
+impl CachedMediaMetadata {
+    fn from_now_playing(now: &MediaNowPlaying) -> Self {
+        Self {
+            title: now.title.clone(),
+            artist: now.artist.clone(),
+            album: now.album.clone(),
+            cover_url: now.cover_url.clone().filter(|s| !s.is_empty()),
+            duration_ms: now.duration_ms,
+        }
+    }
+}
 
 pub fn detect_system_language_code() -> &'static str {
     let lang_id = unsafe { GetUserDefaultUILanguage() };
@@ -474,6 +495,7 @@ pub fn start_platform(
             let tray_icon = Icon::from_rgba(icon_rgba, 32, 32).ok().and_then(|ic| {
                 TrayIconBuilder::new()
                     .with_menu(Box::new(tray_menu))
+                    .with_menu_on_left_click(false)
                     .with_tooltip("SoundCloud True Shuffle Desktop")
                     .with_icon(ic)
                     .build()
@@ -481,7 +503,8 @@ pub fn start_platform(
             });
 
             let mut hotkeys = RegisteredHotkeys::new(hotkeys_enabled);
-            let mut discord = DiscordPresenceClient::new(discord_enabled);
+            let mut discord = DiscordWorker::new(discord_enabled);
+            let mut last_meta: Option<CachedMediaMetadata> = None;
 
             let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(2);
             if wake_event != 0 {
@@ -529,32 +552,34 @@ pub fn start_platform(
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         PlatformCommand::UpdateNowPlaying(now) => {
+                            let meta = CachedMediaMetadata::from_now_playing(&now);
+                            let meta_changed = last_meta.as_ref() != Some(&meta);
                             if let Some(controls) = smtc.as_mut() {
-                                let cover = now.cover_url.as_deref();
-                                let duration = if now.duration_ms > 0 {
-                                    Some(Duration::from_millis(now.duration_ms))
-                                } else {
-                                    None
-                                };
-                                let _ = controls.set_metadata(MediaMetadata {
-                                    title: if now.title.is_empty() {
-                                        None
+                                if meta_changed {
+                                    if now.title.is_empty() {
+                                        let _ = controls.set_metadata(MediaMetadata {
+                                            title: Some(""),
+                                            artist: Some(""),
+                                            album: Some(""),
+                                            cover_url: None,
+                                            duration: None,
+                                        });
                                     } else {
-                                        Some(now.title.as_str())
-                                    },
-                                    artist: if now.artist.is_empty() {
-                                        None
-                                    } else {
-                                        Some(now.artist.as_str())
-                                    },
-                                    album: if now.album.is_empty() {
-                                        None
-                                    } else {
-                                        Some(now.album.as_str())
-                                    },
-                                    cover_url: cover,
-                                    duration,
-                                });
+                                        let cover = meta.cover_url.as_deref();
+                                        let duration = if now.duration_ms > 0 {
+                                            Some(Duration::from_millis(now.duration_ms))
+                                        } else {
+                                            None
+                                        };
+                                        let _ = controls.set_metadata(MediaMetadata {
+                                            title: Some(now.title.as_str()),
+                                            artist: Some(now.artist.as_str()),
+                                            album: Some(now.album.as_str()),
+                                            cover_url: cover,
+                                            duration,
+                                        });
+                                    }
+                                }
                                 let progress = Some(MediaPosition(Duration::from_millis(
                                     now.position_ms,
                                 )));
@@ -567,11 +592,14 @@ pub fn start_platform(
                                 };
                                 let _ = controls.set_playback(playback);
                             }
-                            if let Some(ti) = tray_icon.as_ref() {
-                                let tip = format_tray_tooltip(&now.artist, &now.title);
-                                let _ = ti.set_tooltip(Some(tip));
+                            if meta_changed {
+                                if let Some(ti) = tray_icon.as_ref() {
+                                    let tip = format_tray_tooltip(&now.artist, &now.title);
+                                    let _ = ti.set_tooltip(Some(tip));
+                                }
+                                last_meta = Some(meta);
                             }
-                            discord.update(&now);
+                            discord.update(now);
                         }
                         PlatformCommand::SetHotkeysEnabled(en) => {
                             if let Some(hk) = hotkeys.as_mut() {
@@ -648,7 +676,7 @@ pub fn start_platform(
             if let Some(hk) = hotkeys.as_mut() {
                 hk.unregister_all();
             }
-            discord.clear_and_close();
+            discord.shutdown();
             drop(tray_icon);
             if let Some(mut controls) = smtc.take() {
                 let _ = controls.detach();

@@ -11,10 +11,31 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use crate::discord::DiscordPresenceClient;
+use crate::discord::DiscordWorker;
 use crate::icon::generate_tray_rgba_icon;
 use crate::unix_common::{SingleInstanceGuard, format_tray_tooltip, is_wake_message};
 use crate::{MediaNowPlaying, PlatformError, PlatformEvent, TrayMenuLabels};
+
+#[derive(PartialEq, Eq)]
+struct CachedMediaMetadata {
+    title: String,
+    artist: String,
+    album: String,
+    cover_url: Option<String>,
+    duration_ms: u64,
+}
+
+impl CachedMediaMetadata {
+    fn from_now_playing(now: &MediaNowPlaying) -> Self {
+        Self {
+            title: now.title.clone(),
+            artist: now.artist.clone(),
+            album: now.album.clone(),
+            cover_url: now.cover_url.clone().filter(|s| !s.is_empty()),
+            duration_ms: now.duration_ms,
+        }
+    }
+}
 
 enum PlatformCommand {
     UpdateNowPlaying(MediaNowPlaying),
@@ -206,7 +227,8 @@ pub fn start_platform(
             });
 
             let mut hotkeys = RegisteredHotkeys::new(hotkeys_enabled);
-            let mut discord = DiscordPresenceClient::new(discord_enabled);
+            let mut discord = DiscordWorker::new(discord_enabled);
+            let mut last_meta: Option<CachedMediaMetadata> = None;
 
             let mut running = true;
             while running {
@@ -221,16 +243,21 @@ pub fn start_platform(
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         PlatformCommand::UpdateNowPlaying(now) => {
+                            let meta = CachedMediaMetadata::from_now_playing(&now);
+                            let meta_changed = last_meta.as_ref() != Some(&meta);
                             if let Some(controls) = mpris.as_mut() {
-                                let duration = (now.duration_ms > 0)
-                                    .then(|| Duration::from_millis(now.duration_ms));
-                                let _ = controls.set_metadata(MediaMetadata {
-                                    title: (!now.title.is_empty()).then_some(now.title.as_str()),
-                                    artist: (!now.artist.is_empty()).then_some(now.artist.as_str()),
-                                    album: (!now.album.is_empty()).then_some(now.album.as_str()),
-                                    cover_url: now.cover_url.as_deref(),
-                                    duration,
-                                });
+                                if meta_changed {
+                                    let duration = (now.duration_ms > 0)
+                                        .then(|| Duration::from_millis(now.duration_ms));
+                                    let _ = controls.set_metadata(MediaMetadata {
+                                        title: (!now.title.is_empty()).then_some(now.title.as_str()),
+                                        artist: (!now.artist.is_empty())
+                                            .then_some(now.artist.as_str()),
+                                        album: (!now.album.is_empty()).then_some(now.album.as_str()),
+                                        cover_url: meta.cover_url.as_deref(),
+                                        duration,
+                                    });
+                                }
                                 let progress =
                                     Some(MediaPosition(Duration::from_millis(now.position_ms)));
                                 let playback = if now.title.is_empty() {
@@ -242,13 +269,16 @@ pub fn start_platform(
                                 };
                                 let _ = controls.set_playback(playback);
                             }
-                            if let Some(ti) = tray_icon.as_ref() {
-                                let _ = ti.set_tooltip(Some(format_tray_tooltip(
-                                    &now.artist,
-                                    &now.title,
-                                )));
+                            if meta_changed {
+                                if let Some(ti) = tray_icon.as_ref() {
+                                    let _ = ti.set_tooltip(Some(format_tray_tooltip(
+                                        &now.artist,
+                                        &now.title,
+                                    )));
+                                }
+                                last_meta = Some(meta);
                             }
-                            discord.update(&now);
+                            discord.update(now);
                         }
                         PlatformCommand::SetHotkeysEnabled(en) => {
                             if let Some(hk) = hotkeys.as_mut() {
@@ -328,7 +358,7 @@ pub fn start_platform(
                 }
             }
 
-            drop(discord);
+            discord.shutdown();
             drop(hotkeys);
             drop(tray_icon);
             drop(mpris);

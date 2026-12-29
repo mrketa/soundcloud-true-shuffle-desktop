@@ -123,6 +123,7 @@ pub(crate) fn acquire_single_instance_at(socket_path: PathBuf) -> SingleInstance
 }
 
 pub(crate) fn is_wake_message(stream: &mut UnixStream) -> bool {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut buf = [0u8; 32];
     match stream.read(&mut buf) {
@@ -277,15 +278,35 @@ pub(crate) fn format_macos_launch_agent_plist(exe_path: &str) -> String {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
+fn escape_xdg_exec_arg(exe_path: &str) -> String {
+    // Pass 1: escape XDG field codes (`%` -> `%%`) and double-quoted Exec reserved characters.
+    let mut quoted = String::with_capacity(exe_path.len() + 8);
+    quoted.push('"');
+    for ch in exe_path.chars() {
+        match ch {
+            '%' => quoted.push_str("%%"),
+            '\\' | '"' | '`' | '$' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    // Pass 2: desktop-entry `string` value escaping (`\` -> `\\`).
+    quoted.replace('\\', "\\\\")
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn format_linux_desktop_entry(exe_path: &str) -> String {
-    let escaped = exe_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let exec_arg = escape_xdg_exec_arg(exe_path);
     format!(
         "[Desktop Entry]\n\
 Type=Application\n\
 Version=1.0\n\
 Name=SoundCloud True Shuffle Desktop\n\
 Comment=Native Low-RAM SoundCloud Desktop Player\n\
-Exec=\"{escaped}\"\n\
+Exec={exec_arg}\n\
 Icon=soundcloud-true-shuffle-desktop\n\
 Terminal=false\n\
 Categories=AudioVideo;Audio;Player;\n\
@@ -466,6 +487,20 @@ mod tests {
         assert!(desktop.contains("Exec=\"/usr/lib/sc/sc-desktop-player\""));
         assert!(desktop.contains("StartupWMClass=soundcloud-true-shuffle-desktop"));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+    }
+
+    #[test]
+    fn linux_desktop_entry_escapes_xdg_exec_special_chars() {
+        let path = r#"/opt/my app/$100/`cmd`/"q"/\b/%U"#;
+        let desktop = format_linux_desktop_entry(path);
+        let exec_line = desktop
+            .lines()
+            .find(|l| l.starts_with("Exec="))
+            .expect("Exec line missing");
+        assert_eq!(
+            exec_line,
+            r#"Exec="/opt/my app/\\$100/\\`cmd\\`/\\"q\\"/\\\\b/%%U""#
+        );
     }
 
     #[test]

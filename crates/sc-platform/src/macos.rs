@@ -12,16 +12,35 @@ use souvlaki::{
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::discord::DiscordPresenceClient;
+use crate::discord::DiscordWorker;
 use crate::icon::generate_tray_rgba_icon;
 use crate::unix_common::{SingleInstanceGuard, format_tray_tooltip, is_wake_message};
 use crate::{MediaNowPlaying, PlatformError, PlatformEvent, TrayMenuLabels};
 
+#[derive(PartialEq, Eq)]
+struct CachedMediaMetadata {
+    title: String,
+    artist: String,
+    album: String,
+    cover_url: Option<String>,
+    duration_ms: u64,
+}
+
+impl CachedMediaMetadata {
+    fn from_now_playing(now: &MediaNowPlaying) -> Self {
+        Self {
+            title: now.title.clone(),
+            artist: now.artist.clone(),
+            album: now.album.clone(),
+            cover_url: now.cover_url.clone().filter(|s| !s.is_empty()),
+            duration_ms: now.duration_ms,
+        }
+    }
+}
+
 enum WorkerCommand {
-    UpdateDiscord(MediaNowPlaying),
-    SetDiscordEnabled(bool),
     Shutdown,
 }
 
@@ -97,6 +116,8 @@ struct MacMainState {
     hotkeys: Option<RegisteredHotkeys>,
     hotkey_map: Arc<Mutex<HashMap<u32, PlatformEvent>>>,
     media_controls: Option<MediaControls>,
+    last_meta: Option<CachedMediaMetadata>,
+    discord: DiscordWorker,
     worker_tx: mpsc::Sender<WorkerCommand>,
     worker_thread: Option<JoinHandle<()>>,
     shut_down: bool,
@@ -113,15 +134,19 @@ pub struct PlatformHandle {
 impl PlatformHandle {
     pub fn update_now_playing(&self, now: MediaNowPlaying) {
         let mut st = self.state.borrow_mut();
+        let meta = CachedMediaMetadata::from_now_playing(&now);
+        let meta_changed = st.last_meta.as_ref() != Some(&meta);
         if let Some(controls) = st.media_controls.as_mut() {
-            let duration = (now.duration_ms > 0).then(|| Duration::from_millis(now.duration_ms));
-            let _ = controls.set_metadata(MediaMetadata {
-                title: (!now.title.is_empty()).then_some(now.title.as_str()),
-                artist: (!now.artist.is_empty()).then_some(now.artist.as_str()),
-                album: (!now.album.is_empty()).then_some(now.album.as_str()),
-                cover_url: now.cover_url.as_deref(),
-                duration,
-            });
+            if meta_changed {
+                let duration = (now.duration_ms > 0).then(|| Duration::from_millis(now.duration_ms));
+                let _ = controls.set_metadata(MediaMetadata {
+                    title: (!now.title.is_empty()).then_some(now.title.as_str()),
+                    artist: (!now.artist.is_empty()).then_some(now.artist.as_str()),
+                    album: (!now.album.is_empty()).then_some(now.album.as_str()),
+                    cover_url: meta.cover_url.as_deref(),
+                    duration,
+                });
+            }
             let progress = Some(MediaPosition(Duration::from_millis(now.position_ms)));
             let playback = if now.title.is_empty() {
                 MediaPlayback::Stopped
@@ -132,10 +157,13 @@ impl PlatformHandle {
             };
             let _ = controls.set_playback(playback);
         }
-        if let Some(ti) = st.tray_icon.as_ref() {
-            let _ = ti.set_tooltip(Some(format_tray_tooltip(&now.artist, &now.title)));
+        if meta_changed {
+            if let Some(ti) = st.tray_icon.as_ref() {
+                let _ = ti.set_tooltip(Some(format_tray_tooltip(&now.artist, &now.title)));
+            }
+            st.last_meta = Some(meta);
         }
-        let _ = st.worker_tx.send(WorkerCommand::UpdateDiscord(now));
+        st.discord.update(now);
     }
 
     pub fn set_hotkeys_enabled(&self, enabled: bool) {
@@ -155,7 +183,7 @@ impl PlatformHandle {
 
     pub fn set_discord_enabled(&self, enabled: bool) {
         let st = self.state.borrow();
-        let _ = st.worker_tx.send(WorkerCommand::SetDiscordEnabled(enabled));
+        st.discord.set_enabled(enabled);
     }
 
     pub fn set_tray_tooltip(&self, tooltip: &str) {
@@ -185,6 +213,7 @@ impl PlatformHandle {
         if let Some(handle) = st.worker_thread.take() {
             let _ = handle.join();
         }
+        st.discord.shutdown();
         st.hotkeys.take();
         st.tray_icon.take();
         st.media_controls.take();
@@ -280,10 +309,10 @@ pub fn start_platform(
     ));
     let hotkey_map_worker = Arc::clone(&hotkey_map);
 
+    let discord = DiscordWorker::new(discord_enabled);
     let worker_thread = std::thread::Builder::new()
         .name("sc-platform-macos-worker".to_string())
         .spawn(move || {
-            let mut discord = DiscordPresenceClient::new(discord_enabled);
             let mut running = true;
             while running {
                 if let Some(listener) = wake_listener.as_ref() {
@@ -296,8 +325,6 @@ pub fn start_platform(
 
                 while let Ok(cmd) = worker_rx.try_recv() {
                     match cmd {
-                        WorkerCommand::UpdateDiscord(now) => discord.update(&now),
-                        WorkerCommand::SetDiscordEnabled(en) => discord.set_enabled(en),
                         WorkerCommand::Shutdown => {
                             running = false;
                             break;
@@ -308,11 +335,7 @@ pub fn start_platform(
                 while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                     if matches!(
                         ev,
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } | TrayIconEvent::DoubleClick {
+                        TrayIconEvent::DoubleClick {
                             button: MouseButton::Left,
                             ..
                         }
@@ -340,7 +363,6 @@ pub fn start_platform(
                     std::thread::sleep(Duration::from_millis(80));
                 }
             }
-            drop(discord);
         })
         .ok();
 
@@ -357,6 +379,8 @@ pub fn start_platform(
                 hotkeys,
                 hotkey_map,
                 media_controls,
+                last_meta: None,
+                discord,
                 worker_tx,
                 worker_thread,
                 shut_down: false,
