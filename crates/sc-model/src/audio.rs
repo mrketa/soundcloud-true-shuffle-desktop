@@ -299,6 +299,7 @@ impl DjArchetype {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DjVoiceId {
+    Ben,
     #[default]
     Xavier,
     Maya,
@@ -312,6 +313,7 @@ pub enum DjVoiceId {
 impl DjVoiceId {
     pub const fn all() -> &'static [DjVoiceId] {
         &[
+            DjVoiceId::Ben,
             DjVoiceId::Xavier,
             DjVoiceId::Maya,
             DjVoiceId::Bella,
@@ -324,6 +326,7 @@ impl DjVoiceId {
 
     pub const fn id(self) -> &'static str {
         match self {
+            DjVoiceId::Ben => "am_ben",
             DjVoiceId::Xavier => "am_michael",
             DjVoiceId::Maya => "af_heart",
             DjVoiceId::Bella => "af_bella",
@@ -336,6 +339,7 @@ impl DjVoiceId {
 
     pub const fn host_name(self) -> &'static str {
         match self {
+            DjVoiceId::Ben => "Ben",
             DjVoiceId::Xavier => "Xavier",
             DjVoiceId::Maya => "Maya",
             DjVoiceId::Bella => "Bella",
@@ -348,6 +352,7 @@ impl DjVoiceId {
 
     pub const fn label(self) -> &'static str {
         match self {
+            DjVoiceId::Ben => "Ben · US Studio Radio",
             DjVoiceId::Xavier => "Xavier · US Laid-back Host",
             DjVoiceId::Maya => "Maya · US Warm & Smooth",
             DjVoiceId::Bella => "Bella · US Expressive",
@@ -362,16 +367,35 @@ impl DjVoiceId {
         matches!(self, DjVoiceId::Emma | DjVoiceId::George)
     }
 
+    pub const fn uses_warm_radio_dsp(self) -> bool {
+        matches!(self, DjVoiceId::Ben)
+    }
+
     pub const fn kokoro_speed_prior(self) -> f32 {
         match self {
+            DjVoiceId::Ben => 1.09,
             DjVoiceId::Xavier | DjVoiceId::Cole | DjVoiceId::George => 1.08,
             DjVoiceId::Maya => 1.06,
             DjVoiceId::Bella | DjVoiceId::Puck | DjVoiceId::Emma => 1.05,
         }
     }
 
+    pub const fn kokoro_voice_blend(self) -> &'static [(&'static str, f32)] {
+        match self {
+            DjVoiceId::Ben => &[("am_puck", 0.55), ("am_michael", 0.38), ("am_fenrir", 0.07)],
+            DjVoiceId::Xavier => &[("am_michael", 1.0)],
+            DjVoiceId::Maya => &[("af_heart", 1.0)],
+            DjVoiceId::Bella => &[("af_bella", 1.0)],
+            DjVoiceId::Cole => &[("am_fenrir", 1.0)],
+            DjVoiceId::Puck => &[("am_puck", 1.0)],
+            DjVoiceId::Emma => &[("bf_emma", 1.0)],
+            DjVoiceId::George => &[("bm_george", 1.0)],
+        }
+    }
+
     pub const fn lite_voice_key(self) -> &'static str {
         match self {
+            DjVoiceId::Ben => "expr-voice-4-m",
             DjVoiceId::Xavier => "expr-voice-2-m",
             DjVoiceId::Maya => "expr-voice-3-f",
             DjVoiceId::Bella => "expr-voice-2-f",
@@ -382,16 +406,66 @@ impl DjVoiceId {
         }
     }
 
+    pub const fn lite_voice_blend(self) -> &'static [(&'static str, f32)] {
+        match self {
+            DjVoiceId::Ben => &[("expr-voice-4-m", 0.65), ("expr-voice-2-m", 0.35)],
+            DjVoiceId::Xavier => &[("expr-voice-2-m", 1.0)],
+            DjVoiceId::Maya => &[("expr-voice-3-f", 1.0)],
+            DjVoiceId::Bella => &[("expr-voice-2-f", 1.0)],
+            DjVoiceId::Cole => &[("expr-voice-3-m", 1.0)],
+            DjVoiceId::Puck => &[("expr-voice-4-m", 1.0)],
+            DjVoiceId::Emma => &[("expr-voice-4-f", 1.0)],
+            DjVoiceId::George => &[("expr-voice-5-m", 1.0)],
+        }
+    }
+
     pub const fn lite_speed_prior(self) -> f32 {
         match self {
+            DjVoiceId::Ben => 1.16,
             DjVoiceId::Xavier | DjVoiceId::George => 1.14,
             DjVoiceId::Cole => 1.13,
             DjVoiceId::Maya | DjVoiceId::Bella | DjVoiceId::Puck | DjVoiceId::Emma => 1.12,
         }
     }
 
+    pub const fn supertonic_voice_key(self) -> &'static str {
+        match self {
+            DjVoiceId::Ben => "M1",
+            DjVoiceId::Xavier => "M1",
+            DjVoiceId::Maya => "F1",
+            DjVoiceId::Bella => "F2",
+            DjVoiceId::Cole => "M2",
+            DjVoiceId::Puck => "M3",
+            DjVoiceId::Emma => "F3",
+            DjVoiceId::George => "M4",
+        }
+    }
+
+    pub const fn supertonic_voice_blend(self) -> &'static [(&'static str, f32)] {
+        match self {
+            DjVoiceId::Ben => &[("M1", 0.58), ("M3", 0.24), ("M5", 0.18)],
+            DjVoiceId::Xavier => &[("M1", 1.0)],
+            DjVoiceId::Maya => &[("F1", 1.0)],
+            DjVoiceId::Bella => &[("F2", 1.0)],
+            DjVoiceId::Cole => &[("M2", 1.0)],
+            DjVoiceId::Puck => &[("M3", 1.0)],
+            DjVoiceId::Emma => &[("F3", 1.0)],
+            DjVoiceId::George => &[("M4", 1.0)],
+        }
+    }
+
+    pub const fn supertonic_speed_prior(self) -> f32 {
+        match self {
+            DjVoiceId::Ben => 1.08,
+            DjVoiceId::Xavier | DjVoiceId::Maya | DjVoiceId::Cole => 1.05,
+            DjVoiceId::Bella | DjVoiceId::Emma | DjVoiceId::George => 1.04,
+            DjVoiceId::Puck => 1.07,
+        }
+    }
+
     pub fn from_id(raw: &str) -> Self {
         match raw.trim() {
+            "am_ben" | "ben" => DjVoiceId::Ben,
             "af_heart" => DjVoiceId::Maya,
             "af_bella" => DjVoiceId::Bella,
             "am_fenrir" => DjVoiceId::Cole,
@@ -411,18 +485,27 @@ impl std::fmt::Display for DjVoiceId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DjVoiceModel {
+    /// High-spec PCs: Supertonic 3 (44.1 kHz studio flow-matching, ~380 MB)
+    UltraStudio,
+    /// Mid-spec PCs (default): Kokoro 82M INT8 (24 kHz, ~88 MB)
     #[default]
     StudioHd,
+    /// Low-spec PCs: KittenTTS Nano INT8 (24 kHz, ~26 MB)
     FastLite,
 }
 
 impl DjVoiceModel {
     pub const fn all() -> &'static [DjVoiceModel] {
-        &[DjVoiceModel::StudioHd, DjVoiceModel::FastLite]
+        &[
+            DjVoiceModel::UltraStudio,
+            DjVoiceModel::StudioHd,
+            DjVoiceModel::FastLite,
+        ]
     }
 
     pub const fn cli_arg(self) -> &'static str {
         match self {
+            DjVoiceModel::UltraStudio => "ultra-studio",
             DjVoiceModel::StudioHd => "studio-hd",
             DjVoiceModel::FastLite => "fast-lite",
         }
@@ -430,15 +513,17 @@ impl DjVoiceModel {
 
     pub const fn label(self) -> &'static str {
         match self {
-            DjVoiceModel::StudioHd => "Studio HD (~88 MB)",
-            DjVoiceModel::FastLite => "Fast Lite (~26 MB)",
+            DjVoiceModel::UltraStudio => "Ultra · 44kHz (~380 MB)",
+            DjVoiceModel::StudioHd => "Balanced · HD (~88 MB)",
+            DjVoiceModel::FastLite => "Lite · Fast (~26 MB)",
         }
     }
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            DjVoiceModel::StudioHd => "Kokoro 82M · Local CPU",
-            DjVoiceModel::FastLite => "KittenTTS Nano · Low-Spec CPU",
+            DjVoiceModel::UltraStudio => "Supertonic 3 · High-Spec PC (44.1 kHz)",
+            DjVoiceModel::StudioHd => "Kokoro 82M · Mid-Spec PC",
+            DjVoiceModel::FastLite => "KittenTTS Nano · Low-Spec PC",
         }
     }
 }
@@ -484,4 +569,37 @@ pub struct AutoLevelStats {
     pub rms_db: f32,
     pub peak_db: f32,
     pub updated_at_unix: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dj_voice_ben_and_blend_weights_are_valid() {
+        assert_eq!(DjVoiceId::from_id("am_ben"), DjVoiceId::Ben);
+        assert_eq!(DjVoiceId::from_id("ben"), DjVoiceId::Ben);
+        assert_eq!(DjVoiceId::default(), DjVoiceId::Xavier);
+        assert!(DjVoiceId::Ben.uses_warm_radio_dsp());
+        assert!(!DjVoiceId::Xavier.uses_warm_radio_dsp());
+
+        for &v in DjVoiceId::all() {
+            for (name, blend) in [
+                ("supertonic", v.supertonic_voice_blend()),
+                ("kokoro", v.kokoro_voice_blend()),
+                ("lite", v.lite_voice_blend()),
+            ] {
+                assert!(!blend.is_empty(), "{v:?} {name} blend must not be empty");
+                let mut sum = 0.0_f32;
+                for &(_key, w) in blend {
+                    assert!(w > 0.0 && w.is_finite(), "{v:?} {name} weight invalid: {w}");
+                    sum += w;
+                }
+                assert!(
+                    (sum - 1.0).abs() < 1e-4,
+                    "{v:?} {name} blend weights sum to {sum}, expected 1.0"
+                );
+            }
+        }
+    }
 }

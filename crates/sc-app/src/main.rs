@@ -3,6 +3,7 @@
 mod anim;
 mod app;
 mod artwork;
+mod backdrop;
 mod bezier_editor;
 mod diagnostics;
 mod dj_voice_client;
@@ -123,6 +124,7 @@ fn main() -> iced::Result {
         .antialiasing(true)
         .title(App::title)
         .theme(App::theme)
+        .style(App::style)
         .subscription(App::subscription)
         .run();
 

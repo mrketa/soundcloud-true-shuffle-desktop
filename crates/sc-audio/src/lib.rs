@@ -5,8 +5,9 @@ pub mod mixer;
 pub mod mpeg_ts;
 pub mod output;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use reqwest::Client;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -14,11 +15,14 @@ use sc_model::{AutoLevelStats, CrossfadeCurve, DeckId, EqSettings};
 use thiserror::Error;
 
 pub use decoder::{
-    AudioSource, DecodeReport, DecoderCommand, DecoderHandle, DecoderState, spawn_decoder_worker,
+    AudioSource, AutoLevelReport, DecodeReport, DecoderCommand, DecoderHandle, DecoderState,
+    LiveAutoLevelConfig, spawn_decoder_worker, spawn_decoder_worker_with_live,
 };
 pub use dsp::{
-    AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq, RunningLevelMeter, clamp_finite,
-    compute_auto_level_gain, evaluate_crossfade_gains, perceptual_volume_gain, soft_clip,
+    AUTO_LEVEL_PROVISIONAL_MAX_DB, AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq,
+    RunningLevelMeter, SAFETY_LIMITER_CEILING, SafetyLimiter, clamp_finite,
+    compute_auto_level_gain, compute_provisional_auto_level_gain, evaluate_crossfade_gains,
+    perceptual_volume_gain, soft_clip,
 };
 pub use mixer::{DualDeckMixer, MixerCommand, MixerSharedTelemetry};
 pub use output::{OutputSupervisor, list_output_devices};
@@ -245,8 +249,12 @@ pub struct AudioEngine {
     output: EngineOutput,
     cmd_tx: Arc<Mutex<Producer<MixerCommand>>>,
     garbage_rx: Consumer<Consumer<f32>>,
-    auto_level_tx: mpsc::SyncSender<AutoLevelStats>,
-    auto_level_rx: mpsc::Receiver<AutoLevelStats>,
+    auto_level_tx: mpsc::SyncSender<AutoLevelReport>,
+    auto_level_rx: mpsc::Receiver<AutoLevelReport>,
+    auto_level_enabled: Arc<AtomicBool>,
+    auto_level_target_lufs_bits: Arc<AtomicU32>,
+    deck_a_level: Arc<Mutex<Option<(u64, AutoLevelStats, bool)>>>,
+    deck_b_level: Arc<Mutex<Option<(u64, AutoLevelStats, bool)>>>,
     telemetry: Arc<MixerSharedTelemetry>,
     deck_a: Option<DecoderHandle>,
     deck_b: Option<DecoderHandle>,
@@ -267,7 +275,7 @@ impl AudioEngine {
     ) -> Result<Self, AudioError> {
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
 
         let mixer = DualDeckMixer::new(
@@ -288,6 +296,10 @@ impl AudioEngine {
             garbage_rx,
             auto_level_tx,
             auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(true)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
             telemetry,
             deck_a: None,
             deck_b: None,
@@ -299,12 +311,83 @@ impl AudioEngine {
         })
     }
 
-    pub fn drain_auto_level_reports(&self) -> Vec<AutoLevelStats> {
+    pub fn drain_auto_level_reports(&self) -> Vec<AutoLevelReport> {
         let mut out = Vec::new();
-        while let Ok(stats) = self.auto_level_rx.try_recv() {
-            out.push(stats);
+        while let Ok(report) = self.auto_level_rx.try_recv() {
+            out.push(report);
         }
         out
+    }
+
+    fn auto_level_target_lufs(&self) -> f32 {
+        clamp_finite(
+            f32::from_bits(self.auto_level_target_lufs_bits.load(Ordering::Relaxed)),
+            -23.0,
+            -8.0,
+            DEFAULT_TARGET_LUFS,
+        )
+    }
+
+    fn deck_level_slot(&self, deck: DeckId) -> &Arc<Mutex<Option<(u64, AutoLevelStats, bool)>>> {
+        match deck {
+            DeckId::A => &self.deck_a_level,
+            DeckId::B => &self.deck_b_level,
+        }
+    }
+
+    fn reapply_deck_auto_levels(&self, ramp_ms: u32) -> Result<(), AudioError> {
+        let enabled = self.auto_level_enabled.load(Ordering::Acquire);
+        let target = self.auto_level_target_lufs();
+        for deck in [DeckId::A, DeckId::B] {
+            if enabled {
+                if let Some((generation, stats, is_complete)) =
+                    self.deck_level_slot(deck).lock().ok().and_then(|g| *g)
+                {
+                    let gain = if is_complete {
+                        compute_auto_level_gain(&stats, target)
+                    } else {
+                        compute_provisional_auto_level_gain(&stats, target)
+                    };
+                    self.send_cmd(MixerCommand::SetDeckAutoLevelGain {
+                        deck,
+                        generation,
+                        gain,
+                        ramp_ms,
+                    })?;
+                }
+            } else {
+                self.send_cmd(MixerCommand::SetDeckAutoLevelGain {
+                    deck,
+                    generation: 0,
+                    gain: 1.0,
+                    ramp_ms,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_auto_level_enabled(&self, enabled: bool) -> Result<(), AudioError> {
+        self.auto_level_enabled.store(enabled, Ordering::Release);
+        self.reapply_deck_auto_levels(180)
+    }
+
+    pub fn set_auto_level_target_lufs(&self, target_lufs: f32) -> Result<(), AudioError> {
+        let clean = clamp_finite(target_lufs, -23.0, -8.0, DEFAULT_TARGET_LUFS);
+        self.auto_level_target_lufs_bits
+            .store(clean.to_bits(), Ordering::Relaxed);
+        if self.auto_level_enabled.load(Ordering::Acquire) {
+            self.reapply_deck_auto_levels(180)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn active_deck_auto_level(&self) -> Option<(AutoLevelStats, bool)> {
+        self.deck_level_slot(self.logical_active_deck)
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|(_, s, c)| (s, c)))
     }
 
     pub fn device_name(&self) -> String {
@@ -464,6 +547,9 @@ impl AudioEngine {
             if let Some(prev) = self.take_deck_handle(deck) {
                 prev.signal_stop();
             }
+            if let Ok(mut g) = self.deck_level_slot(deck).lock() {
+                *g = None;
+            }
             let _ = self.send_cmd(MixerCommand::ClearDeck(deck));
         }
     }
@@ -514,15 +600,76 @@ impl AudioEngine {
         let target_deck = self.logical_active_deck;
         let other_deck = Self::other_deck(target_deck);
         let generation = self.next_deck_gen.wrapping_add(1);
-        let gain = auto_level_stats
-            .map(|s| compute_auto_level_gain(s, DEFAULT_TARGET_LUFS))
-            .unwrap_or(1.0);
+        let target_lufs = self.auto_level_target_lufs();
+        let al_enabled = self.auto_level_enabled.load(Ordering::Acquire);
+        let gain = if al_enabled {
+            auto_level_stats
+                .map(|s| compute_auto_level_gain(s, target_lufs))
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
         let cap = self.ring_capacity_samples();
         let (prod, cons) = RingBuffer::<f32>::new(cap);
 
+        {
+            let mut tx = self
+                .cmd_tx
+                .lock()
+                .map_err(|_| AudioError::Device("command mutex poisoned".to_string()))?;
+            if tx.slots() < 2 {
+                return Err(AudioError::CommandQueueFull);
+            }
+            tx.push(MixerCommand::ClearDeck(other_deck))
+                .map_err(|_| AudioError::CommandQueueFull)?;
+            tx.push(MixerCommand::LoadDeck {
+                deck: target_deck,
+                consumer: cons,
+                auto_level_gain: gain,
+                make_active: true,
+                generation,
+            })
+            .map_err(|_| AudioError::CommandQueueFull)?;
+        }
+
+        if let Ok(mut g) = self.deck_level_slot(target_deck).lock() {
+            *g = auto_level_stats.map(|s| (generation, *s, true));
+        }
+        if let Ok(mut g) = self.deck_level_slot(other_deck).lock() {
+            *g = None;
+        }
+
         let cmd_tx_seek = Arc::clone(&self.cmd_tx);
+        let cmd_tx_live = Arc::clone(&self.cmd_tx);
+        let deck_level_live = Arc::clone(self.deck_level_slot(target_deck));
         let al_tx = self.auto_level_tx.clone();
-        let handle = spawn_decoder_worker(
+        let live_cfg = LiveAutoLevelConfig {
+            enabled: Arc::clone(&self.auto_level_enabled),
+            target_lufs_bits: Arc::clone(&self.auto_level_target_lufs_bits),
+            is_uncached: auto_level_stats.is_none(),
+            prebuffer_secs: 1.5,
+            prebuffer_timeout: Duration::from_millis(250),
+            on_live_update: Box::new(move |stats, live_gain, ramp_ms, send_gain| {
+                if let Ok(mut g) = deck_level_live.lock() {
+                    let can_update = match *g {
+                        None => true,
+                        Some((cur_gen, _, cur_complete)) => cur_gen == generation && !cur_complete,
+                    };
+                    if can_update {
+                        *g = Some((generation, stats, false));
+                    }
+                }
+                if send_gain && let Ok(mut tx) = cmd_tx_live.lock() {
+                    let _ = tx.push(MixerCommand::SetDeckAutoLevelGain {
+                        deck: target_deck,
+                        generation,
+                        gain: live_gain,
+                        ramp_ms,
+                    });
+                }
+            }),
+        };
+        let handle = spawn_decoder_worker_with_live(
             self.rt_handle.clone(),
             self.http.clone(),
             track_id,
@@ -539,35 +686,11 @@ impl AudioEngine {
                     });
                 }
             }),
-            Some(Box::new(move |stats| {
-                let _ = al_tx.try_send(stats);
+            Some(Box::new(move |report| {
+                let _ = al_tx.try_send(report);
             })),
+            Some(live_cfg),
         );
-
-        let push_res = {
-            let mut tx = self
-                .cmd_tx
-                .lock()
-                .map_err(|_| AudioError::Device("command mutex poisoned".to_string()))?;
-            if tx.slots() < 2 {
-                Err(AudioError::CommandQueueFull)
-            } else {
-                tx.push(MixerCommand::ClearDeck(other_deck))
-                    .map_err(|_| AudioError::CommandQueueFull)?;
-                tx.push(MixerCommand::LoadDeck {
-                    deck: target_deck,
-                    consumer: cons,
-                    auto_level_gain: gain,
-                    make_active: true,
-                    generation,
-                })
-                .map_err(|_| AudioError::CommandQueueFull)
-            }
-        };
-        if let Err(err) = push_res {
-            self.stop_and_track_decoder(handle);
-            return Err(err);
-        }
 
         self.next_deck_gen = generation;
         self.stop_retiring_decoders();
@@ -602,15 +725,61 @@ impl AudioEngine {
         }
         let target_deck = Self::other_deck(self.logical_active_deck);
         let generation = self.next_deck_gen.wrapping_add(1);
-        let gain = auto_level_stats
-            .map(|s| compute_auto_level_gain(s, DEFAULT_TARGET_LUFS))
-            .unwrap_or(1.0);
+        let target_lufs = self.auto_level_target_lufs();
+        let al_enabled = self.auto_level_enabled.load(Ordering::Acquire);
+        let gain = if al_enabled {
+            auto_level_stats
+                .map(|s| compute_auto_level_gain(s, target_lufs))
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
         let cap = self.ring_capacity_samples();
         let (prod, cons) = RingBuffer::<f32>::new(cap);
 
+        self.send_cmd(MixerCommand::LoadDeck {
+            deck: target_deck,
+            consumer: cons,
+            auto_level_gain: gain,
+            make_active: false,
+            generation,
+        })?;
+
+        if let Ok(mut g) = self.deck_level_slot(target_deck).lock() {
+            *g = auto_level_stats.map(|s| (generation, *s, true));
+        }
+
         let cmd_tx_seek = Arc::clone(&self.cmd_tx);
+        let cmd_tx_live = Arc::clone(&self.cmd_tx);
+        let deck_level_live = Arc::clone(self.deck_level_slot(target_deck));
         let al_tx = self.auto_level_tx.clone();
-        let handle = spawn_decoder_worker(
+        let live_cfg = LiveAutoLevelConfig {
+            enabled: Arc::clone(&self.auto_level_enabled),
+            target_lufs_bits: Arc::clone(&self.auto_level_target_lufs_bits),
+            is_uncached: auto_level_stats.is_none(),
+            prebuffer_secs: 3.0,
+            prebuffer_timeout: Duration::from_millis(1500),
+            on_live_update: Box::new(move |stats, live_gain, ramp_ms, send_gain| {
+                if let Ok(mut g) = deck_level_live.lock() {
+                    let can_update = match *g {
+                        None => true,
+                        Some((cur_gen, _, cur_complete)) => cur_gen == generation && !cur_complete,
+                    };
+                    if can_update {
+                        *g = Some((generation, stats, false));
+                    }
+                }
+                if send_gain && let Ok(mut tx) = cmd_tx_live.lock() {
+                    let _ = tx.push(MixerCommand::SetDeckAutoLevelGain {
+                        deck: target_deck,
+                        generation,
+                        gain: live_gain,
+                        ramp_ms,
+                    });
+                }
+            }),
+        };
+        let handle = spawn_decoder_worker_with_live(
             self.rt_handle.clone(),
             self.http.clone(),
             track_id,
@@ -627,22 +796,11 @@ impl AudioEngine {
                     });
                 }
             }),
-            Some(Box::new(move |stats| {
-                let _ = al_tx.try_send(stats);
+            Some(Box::new(move |report| {
+                let _ = al_tx.try_send(report);
             })),
+            Some(live_cfg),
         );
-
-        let push_res = self.send_cmd(MixerCommand::LoadDeck {
-            deck: target_deck,
-            consumer: cons,
-            auto_level_gain: gain,
-            make_active: false,
-            generation,
-        });
-        if let Err(err) = push_res {
-            self.stop_and_track_decoder(handle);
-            return Err(err);
-        }
 
         self.next_deck_gen = generation;
         self.replace_decoder(target_deck, handle);
@@ -997,7 +1155,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1018,6 +1176,10 @@ mod guard_tests {
             garbage_rx,
             auto_level_tx,
             auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(false)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
             telemetry: Arc::clone(&telemetry),
             deck_a: None,
             deck_b: None,
@@ -1086,7 +1248,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1107,6 +1269,10 @@ mod guard_tests {
             garbage_rx,
             auto_level_tx,
             auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(true)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
             telemetry: Arc::clone(&telemetry),
             deck_a: None,
             deck_b: None,
@@ -1156,7 +1322,7 @@ mod guard_tests {
         let (cmd_tx, mut cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (_garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
         let (auto_level_tx, auto_level_rx) =
-            mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+            mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
 
         let (dec_tx, dec_rx) = mpsc::channel();
@@ -1172,6 +1338,10 @@ mod guard_tests {
             garbage_rx,
             auto_level_tx,
             auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(true)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
             telemetry,
             deck_a: Some(dead_running),
             deck_b: None,
@@ -1211,7 +1381,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1232,6 +1402,10 @@ mod guard_tests {
             garbage_rx,
             auto_level_tx,
             auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(true)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
             telemetry: Arc::clone(&telemetry),
             deck_a: None,
             deck_b: None,
@@ -1273,7 +1447,7 @@ mod guard_tests {
             .unwrap();
         let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
-        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelStats>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let (auto_level_tx, auto_level_rx) = mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
         let telemetry = MixerSharedTelemetry::new();
         let mut mixer = DualDeckMixer::new(
             48_000,
@@ -1294,6 +1468,10 @@ mod guard_tests {
             garbage_rx,
             auto_level_tx,
             auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(true)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
             telemetry: Arc::clone(&telemetry),
             deck_a: None,
             deck_b: None,
@@ -1358,5 +1536,112 @@ mod guard_tests {
             "still-live active decoder must NOT be stopped on standby rejection"
         );
         assert!(engine.retiring_decoders.is_empty());
+    }
+
+    #[test]
+    fn auto_level_preplay_toggle_and_target_switch_apply_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(CMD_QUEUE_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::<Consumer<f32>>::new(GARBAGE_QUEUE_CAPACITY);
+        let (auto_level_tx, auto_level_rx) =
+            mpsc::sync_channel::<AutoLevelReport>(AUTO_LEVEL_CHANNEL_CAPACITY);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer = DualDeckMixer::new(
+            48_000,
+            2,
+            1.0,
+            false,
+            cmd_rx,
+            garbage_tx,
+            Arc::clone(&telemetry),
+        );
+        let mut engine = AudioEngine {
+            rt_handle: rt.handle().clone(),
+            http: Client::new(),
+            output: EngineOutput::Headless {
+                sample_rate: 48_000,
+            },
+            cmd_tx: Arc::new(Mutex::new(cmd_tx)),
+            garbage_rx,
+            auto_level_tx,
+            auto_level_rx,
+            auto_level_enabled: Arc::new(AtomicBool::new(true)),
+            auto_level_target_lufs_bits: Arc::new(AtomicU32::new(DEFAULT_TARGET_LUFS.to_bits())),
+            deck_a_level: Arc::new(Mutex::new(None)),
+            deck_b_level: Arc::new(Mutex::new(None)),
+            telemetry: Arc::clone(&telemetry),
+            deck_a: None,
+            deck_b: None,
+            standby_deck: None,
+            logical_active_deck: DeckId::A,
+            next_deck_gen: 0,
+            retiring_decoders: Vec::new(),
+            detached_joins: Vec::new(),
+        };
+
+        let sr = 48_000usize;
+        let mut pcm = Vec::with_capacity(sr * 2 * 2);
+        for i in 0..(sr * 2) {
+            let s = 0.7 * (std::f32::consts::TAU * 1_000.0 * i as f32 / sr as f32).sin();
+            pcm.push(s);
+            pcm.push(s);
+        }
+        engine
+            .load_active(
+                1,
+                AudioSource::SyntheticPcm {
+                    sample_rate: 48_000,
+                    samples_stereo: pcm,
+                },
+                None,
+            )
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while engine.active_deck_auto_level().is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(engine.active_deck_auto_level().is_some());
+
+        let rms_of = |slice: &[f32]| -> f32 {
+            let sum: f64 = slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            (sum / slice.len().max(1) as f64).sqrt() as f32
+        };
+        let raw_rms = 0.7 / std::f32::consts::SQRT_2;
+
+        // First 512 frames: micro-fade finishes by frame 240; tail must already be attenuated (~-11 dB).
+        let mut buf0 = vec![0.0_f32; 512 * 2];
+        mixer.render_stereo_f32(&mut buf0);
+        let rms_normal = rms_of(&buf0[256 * 2..]);
+        assert!(
+            rms_normal < raw_rms * 0.45 && rms_normal > raw_rms * 0.15,
+            "expected pre-play attenuation from sample 0 (raw={raw_rms:.3}), got {rms_normal:.3}"
+        );
+
+        // Switching target from -14 to -11 LUFS raises output by ~+3 dB (~1.41x).
+        engine.set_auto_level_target_lufs(-11.0).unwrap();
+        let mut buf_loud = vec![0.0_f32; 12_000 * 2];
+        mixer.render_stereo_f32(&mut buf_loud);
+        let rms_loud = rms_of(&buf_loud[buf_loud.len() - 2_400 * 2..]);
+        let ratio = rms_loud / rms_normal;
+        assert!(
+            (ratio - 1.41).abs() < 0.12,
+            "expected ~+3 dB (1.41x) increase on -11 LUFS switch, got {ratio:.3}x"
+        );
+
+        // Disabling Auto-Level restores unity output immediately.
+        engine.set_auto_level_enabled(false).unwrap();
+        let mut buf_off = vec![0.0_f32; 12_000 * 2];
+        mixer.render_stereo_f32(&mut buf_off);
+        let rms_off = rms_of(&buf_off[buf_off.len() - 2_400 * 2..]);
+        assert!(
+            (rms_off - raw_rms).abs() < 0.03,
+            "expected unity RMS ({raw_rms:.3}) when disabled, got {rms_off:.3}"
+        );
     }
 }

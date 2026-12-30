@@ -109,6 +109,9 @@ impl Default for AppLanguage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     TrueShuffleDark,
+    LiquidGlass,
+    AppleMusic,
+    SpotifyDark,
     SoundCloudOrange,
     CatppuccinMocha,
     CatppuccinMacchiato,
@@ -124,6 +127,9 @@ impl ThemeMode {
     pub const fn all() -> &'static [ThemeMode] {
         &[
             ThemeMode::TrueShuffleDark,
+            ThemeMode::LiquidGlass,
+            ThemeMode::AppleMusic,
+            ThemeMode::SpotifyDark,
             ThemeMode::SoundCloudOrange,
             ThemeMode::CatppuccinMocha,
             ThemeMode::CatppuccinMacchiato,
@@ -139,6 +145,9 @@ impl ThemeMode {
     pub const fn display_name(&self) -> &'static str {
         match self {
             ThemeMode::TrueShuffleDark => "Obsidian",
+            ThemeMode::LiquidGlass => "Liquid Glass",
+            ThemeMode::AppleMusic => "Apple Music",
+            ThemeMode::SpotifyDark => "Spotify",
             ThemeMode::SoundCloudOrange => "SoundCloud",
             ThemeMode::CatppuccinMocha => "Catppuccin Mocha",
             ThemeMode::CatppuccinMacchiato => "Catppuccin Macchiato",
@@ -245,6 +254,37 @@ fn sanitize_crossfade_curve(curve: &mut CrossfadeCurve) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoLevelTarget {
+    /// -16 LUFS (Apple Sound Check style, maximum dynamic headroom)
+    Quiet,
+    /// -14 LUFS (Spotify Normal / YouTube standard)
+    #[default]
+    Normal,
+    /// -11 LUFS (Spotify Loud / closer to raw SoundCloud loudness)
+    Loud,
+}
+
+impl AutoLevelTarget {
+    pub const ALL: [Self; 3] = [Self::Quiet, Self::Normal, Self::Loud];
+
+    pub fn target_lufs(self) -> f32 {
+        match self {
+            Self::Quiet => -16.0,
+            Self::Normal => -14.0,
+            Self::Loud => -11.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quiet => "-16 LUFS",
+            Self::Normal => "-14 LUFS",
+            Self::Loud => "-11 LUFS",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
@@ -268,6 +308,8 @@ pub struct AppSettings {
     pub custom_crossfade_presets: Vec<CrossfadePreset>,
     #[serde(default = "default_true")]
     pub auto_level_enabled: bool,
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
+    pub auto_level_target: AutoLevelTarget,
     #[serde(default)]
     pub eq: EqSettings,
     #[serde(default)]
@@ -296,6 +338,8 @@ pub struct AppSettings {
     pub dj_voice_volume: f32,
     #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
     pub dj_talk_frequency: DjTalkFrequency,
+    #[serde(default = "default_true")]
+    pub dj_radio_include_discovery: bool,
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
     #[serde(default)]
@@ -326,6 +370,8 @@ pub struct AppSettings {
     pub reverb_mix: f32,
     #[serde(default = "default_reverb_room")]
     pub reverb_room: f32,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 impl AppSettings {
@@ -409,6 +455,7 @@ impl Default for AppSettings {
             crossfade_curve: CrossfadeCurve::Smooth,
             custom_crossfade_presets: Vec::new(),
             auto_level_enabled: true,
+            auto_level_target: AutoLevelTarget::Normal,
             eq: EqSettings::default(),
             custom_eq_presets: Vec::new(),
             tray_on_close: true,
@@ -423,6 +470,7 @@ impl Default for AppSettings {
             dj_voice_id: DjVoiceId::Xavier,
             dj_voice_volume: 0.95,
             dj_talk_frequency: DjTalkFrequency::EverySet,
+            dj_radio_include_discovery: true,
             update_check_enabled: true,
             last_update_check_unix: 0,
             preferred_output_device: None,
@@ -438,6 +486,7 @@ impl Default for AppSettings {
             playback_speed: default_playback_speed(),
             reverb_mix: 0.0,
             reverb_room: default_reverb_room(),
+            onboarding_completed: true,
         }
     }
 }
@@ -598,17 +647,51 @@ mod tests {
 
     #[test]
     fn all_theme_modes_serde_roundtrip() {
-        assert_eq!(ThemeMode::all().len(), 10);
+        assert_eq!(ThemeMode::all().len(), 13);
+        let mut names = std::collections::HashSet::new();
         for &mode in ThemeMode::all() {
             let json = serde_json::to_string(&mode).unwrap();
             let decoded: ThemeMode = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, mode);
             assert!(!mode.display_name().is_empty());
             assert!(!mode.to_string().is_empty());
+            assert!(
+                names.insert(mode.display_name()),
+                "duplicate theme display_name: {}",
+                mode.display_name()
+            );
         }
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"LiquidGlass\"").unwrap(),
+            ThemeMode::LiquidGlass
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"AppleMusic\"").unwrap(),
+            ThemeMode::AppleMusic
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemeMode>("\"SpotifyDark\"").unwrap(),
+            ThemeMode::SpotifyDark
+        );
         assert!(ThemeMode::CatppuccinLatte.is_light());
         assert!(ThemeMode::CatppuccinLatte.to_string().contains("Light"));
         assert!(!ThemeMode::TrueShuffleDark.is_light());
+        assert!(!ThemeMode::LiquidGlass.is_light());
+        assert!(!ThemeMode::AppleMusic.is_light());
+        assert!(!ThemeMode::SpotifyDark.is_light());
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_true_for_upgrades_and_roundtrips_false() {
+        let upgraded: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(upgraded.onboarding_completed);
+
+        let mut fresh = AppSettings::default();
+        assert!(fresh.onboarding_completed);
+        fresh.onboarding_completed = false;
+        let json = serde_json::to_string(&fresh).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.onboarding_completed);
     }
 
     #[test]

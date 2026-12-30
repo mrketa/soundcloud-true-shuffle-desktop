@@ -3,8 +3,11 @@ use sc_model::{AutoLevelStats, CrossfadeCurve, EqSettings};
 pub const SOFT_CLIP_KNEE: f32 = 0.95;
 pub const DEFAULT_TARGET_LUFS: f32 = -14.0;
 pub const AUTO_LEVEL_MIN_DB: f32 = -12.0;
-pub const AUTO_LEVEL_MAX_DB: f32 = 9.0;
+pub const AUTO_LEVEL_MAX_DB: f32 = 6.0;
+pub const AUTO_LEVEL_PROVISIONAL_MAX_DB: f32 = 2.0;
 pub const AUTO_LEVEL_HEADROOM_DB: f32 = -0.5;
+pub const AUTO_LEVEL_LIMITER_ALLOWANCE_DB: f32 = 3.0;
+pub const SAFETY_LIMITER_CEILING: f32 = 0.94;
 pub const EQ_BAND_FREQS_HZ: [f32; 5] = [80.0, 250.0, 1000.0, 4000.0, 12000.0];
 pub const EQ_MIN_DB: f32 = -12.0;
 pub const EQ_MAX_DB: f32 = 12.0;
@@ -736,7 +739,63 @@ impl StereoReverb {
     }
 }
 
-/// Compute linear auto-level gain from stored loudness stats with peak headroom protection.
+/// Transparent real-time peak safety limiter (zero allocations, unity bypass below ceiling).
+#[derive(Debug, Clone, Copy)]
+pub struct SafetyLimiter {
+    env_gain: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl SafetyLimiter {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        let attack_coeff = 1.0 - (-1.0 / (0.0005 * sr)).exp();
+        let release_coeff = 1.0 - (-1.0 / (0.080 * sr)).exp();
+        Self {
+            env_gain: 1.0,
+            attack_coeff,
+            release_coeff,
+        }
+    }
+
+    #[inline]
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000) as f32;
+        self.attack_coeff = 1.0 - (-1.0 / (0.0005 * sr)).exp();
+        self.release_coeff = 1.0 - (-1.0 / (0.080 * sr)).exp();
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.env_gain = 1.0;
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let lf = if l.is_finite() { l } else { 0.0 };
+        let rf = if r.is_finite() { r } else { 0.0 };
+        let peak = lf.abs().max(rf.abs());
+        if peak <= SAFETY_LIMITER_CEILING && self.env_gain >= 0.99999 {
+            self.env_gain = 1.0;
+            return (lf, rf);
+        }
+        let target = if peak > SAFETY_LIMITER_CEILING {
+            SAFETY_LIMITER_CEILING / peak
+        } else {
+            1.0
+        };
+        let coeff = if target < self.env_gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.env_gain = (self.env_gain + (target - self.env_gain) * coeff).clamp(0.05, 1.0);
+        (lf * self.env_gain, rf * self.env_gain)
+    }
+}
+
+/// Compute linear auto-level gain from stored loudness stats with limiter-backed headroom.
 pub fn compute_auto_level_gain(stats: &AutoLevelStats, target_lufs: f32) -> f32 {
     let ref_level = if stats.integrated_lufs.is_finite() && stats.integrated_lufs > -70.0 {
         stats.integrated_lufs
@@ -751,49 +810,295 @@ pub fn compute_auto_level_gain(stats: &AutoLevelStats, target_lufs: f32) -> f32 
         AUTO_LEVEL_MAX_DB,
         0.0,
     );
-    if stats.peak_db.is_finite() && stats.peak_db > -60.0 {
-        let max_safe_db = AUTO_LEVEL_HEADROOM_DB - stats.peak_db;
-        if gain_db > max_safe_db {
-            gain_db = max_safe_db;
+    if gain_db > 0.0 && stats.peak_db.is_finite() && stats.peak_db > -60.0 {
+        // Clamp lossy decode overshoots (+0.1..+6 dBFS) to 0.0 so single-sample MP3/Opus peaks
+        // never steal boost or cause extra attenuation on top of loudness matching.
+        let effective_peak_db = stats.peak_db.min(0.0);
+        let max_safe_boost_db =
+            (AUTO_LEVEL_HEADROOM_DB + AUTO_LEVEL_LIMITER_ALLOWANCE_DB - effective_peak_db).max(0.0);
+        if gain_db > max_safe_boost_db {
+            gain_db = max_safe_boost_db;
         }
     }
     db_to_linear(gain_db)
 }
 
-/// Lightweight RMS/peak meter run on the decoder thread (never in the audio callback).
-#[derive(Debug, Default, Clone, Copy)]
+/// Compute conservative provisional gain for uncached live playback (strict peak cap, <= +2 dB).
+pub fn compute_provisional_auto_level_gain(stats: &AutoLevelStats, target_lufs: f32) -> f32 {
+    let ref_level = if stats.integrated_lufs.is_finite() && stats.integrated_lufs > -70.0 {
+        stats.integrated_lufs
+    } else if stats.rms_db.is_finite() && stats.rms_db > -70.0 {
+        stats.rms_db
+    } else {
+        return 1.0;
+    };
+    let mut gain_db = clamp_finite(
+        target_lufs - ref_level,
+        AUTO_LEVEL_MIN_DB,
+        AUTO_LEVEL_PROVISIONAL_MAX_DB,
+        0.0,
+    );
+    if gain_db > 0.0 && stats.peak_db.is_finite() && stats.peak_db > -60.0 {
+        let max_safe_boost_db = (AUTO_LEVEL_HEADROOM_DB - stats.peak_db).max(0.0);
+        if gain_db > max_safe_boost_db {
+            gain_db = max_safe_boost_db;
+        }
+    }
+    db_to_linear(gain_db)
+}
+
+const LUFS_HIST_BINS: usize = 800; // -70.0 .. +10.0 LUFS in 0.1 dB steps
+const LUFS_HIST_MIN_DB: f64 = -70.0;
+const LUFS_HIST_STEP_DB: f64 = 0.1;
+
+#[derive(Debug, Clone, Copy)]
+struct BiquadCoeffsF64 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadStateF64 {
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadStateF64 {
+    #[inline]
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f64, c: BiquadCoeffsF64) -> f64 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        y
+    }
+}
+
+fn k_weight_coeffs(sample_rate: u32) -> (BiquadCoeffsF64, BiquadCoeffsF64) {
+    let fs = sample_rate.clamp(8_000, 384_000) as f64;
+    // ITU-R BS.1770-4 Stage 1: pre-filter high shelf.
+    let db = 3.999843853973347_f64;
+    let f0_1 = 1681.974450955533_f64;
+    let q_1 = 0.7071752369554196_f64;
+    let k1 = (std::f64::consts::PI * f0_1 / fs).tan();
+    let vh = 10.0_f64.powf(db / 20.0);
+    let vb = vh.powf(0.4996667741545416);
+    let a0_1 = 1.0 + k1 / q_1 + k1 * k1;
+    let s1 = BiquadCoeffsF64 {
+        b0: (vh + vb * k1 / q_1 + k1 * k1) / a0_1,
+        b1: 2.0 * (k1 * k1 - vh) / a0_1,
+        b2: (vh - vb * k1 / q_1 + k1 * k1) / a0_1,
+        a1: 2.0 * (k1 * k1 - 1.0) / a0_1,
+        a2: (1.0 - k1 / q_1 + k1 * k1) / a0_1,
+    };
+    // ITU-R BS.1770-4 Stage 2: RLB high-pass.
+    let f0_2 = 38.13547087602444_f64;
+    let q_2 = 0.5003270373238773_f64;
+    let k2 = (std::f64::consts::PI * f0_2 / fs).tan();
+    let a0_2 = 1.0 + k2 / q_2 + k2 * k2;
+    let s2 = BiquadCoeffsF64 {
+        b0: 1.0 / a0_2,
+        b1: -2.0 / a0_2,
+        b2: 1.0 / a0_2,
+        a1: 2.0 * (k2 * k2 - 1.0) / a0_2,
+        a2: (1.0 - k2 / q_2 + k2 * k2) / a0_2,
+    };
+    (s1, s2)
+}
+
+/// ITU-R BS.1770-4 K-weighted, 400 ms block-gated (100 ms hop) loudness meter.
+/// Run on the decoder thread only (never in the real-time audio callback).
+#[derive(Debug, Clone)]
 pub struct RunningLevelMeter {
+    sample_rate: u32,
+    hop_frames: usize,
+    stage1: BiquadCoeffsF64,
+    stage2: BiquadCoeffsF64,
+    s1_l: BiquadStateF64,
+    s1_r: BiquadStateF64,
+    s2_l: BiquadStateF64,
+    s2_r: BiquadStateF64,
     sum_sq: f64,
     samples: u64,
     peak: f32,
+    total_frames: u64,
+    k_total_sq: f64,
+    sub_power: [f64; 4],
+    sub_written: u64,
+    cur_sub_sq: f64,
+    cur_sub_frames: usize,
+    abs_gated_sum: f64,
+    abs_gated_count: u64,
+    hist: Box<[u32; LUFS_HIST_BINS]>,
+}
+
+impl Default for RunningLevelMeter {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
 }
 
 impl RunningLevelMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.clamp(8_000, 384_000);
+        let (stage1, stage2) = k_weight_coeffs(sr);
+        Self {
+            sample_rate: sr,
+            hop_frames: ((sr / 10) as usize).max(1),
+            stage1,
+            stage2,
+            s1_l: BiquadStateF64::default(),
+            s1_r: BiquadStateF64::default(),
+            s2_l: BiquadStateF64::default(),
+            s2_r: BiquadStateF64::default(),
+            sum_sq: 0.0,
+            samples: 0,
+            peak: 0.0,
+            total_frames: 0,
+            k_total_sq: 0.0,
+            sub_power: [0.0; 4],
+            sub_written: 0,
+            cur_sub_sq: 0.0,
+            cur_sub_frames: 0,
+            abs_gated_sum: 0.0,
+            abs_gated_count: 0,
+            hist: Box::new([0u32; LUFS_HIST_BINS]),
+        }
+    }
+
+    pub fn configure_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.clamp(8_000, 384_000);
+        if sr == self.sample_rate {
+            return;
+        }
+        let (stage1, stage2) = k_weight_coeffs(sr);
+        self.sample_rate = sr;
+        self.hop_frames = ((sr / 10) as usize).max(1);
+        self.stage1 = stage1;
+        self.stage2 = stage2;
+        self.s1_l.reset();
+        self.s1_r.reset();
+        self.s2_l.reset();
+        self.s2_r.reset();
+        self.cur_sub_sq = 0.0;
+        self.cur_sub_frames = 0;
+    }
+
     pub fn observe_stereo(&mut self, l: f32, r: f32) {
         let lf = if l.is_finite() { l } else { 0.0 };
         let rf = if r.is_finite() { r } else { 0.0 };
-        self.sum_sq += (lf as f64) * (lf as f64) + (rf as f64) * (rf as f64);
+        let l64 = lf as f64;
+        let r64 = rf as f64;
+        self.sum_sq += l64 * l64 + r64 * r64;
         self.samples += 2;
+        self.total_frames += 1;
         let p = lf.abs().max(rf.abs());
         if p > self.peak {
             self.peak = p;
         }
+
+        let kl = self.s2_l.process(self.s1_l.process(l64, self.stage1), self.stage2);
+        let kr = self.s2_r.process(self.s1_r.process(r64, self.stage1), self.stage2);
+        let k_pow = kl * kl + kr * kr;
+        self.k_total_sq += k_pow;
+        self.cur_sub_sq += k_pow;
+        self.cur_sub_frames += 1;
+
+        if self.cur_sub_frames >= self.hop_frames {
+            let slot = (self.sub_written % 4) as usize;
+            self.sub_power[slot] = self.cur_sub_sq / self.hop_frames as f64;
+            self.sub_written += 1;
+            self.cur_sub_sq = 0.0;
+            self.cur_sub_frames = 0;
+
+            if self.sub_written >= 4 {
+                let block_power = 0.25
+                    * (self.sub_power[0]
+                        + self.sub_power[1]
+                        + self.sub_power[2]
+                        + self.sub_power[3]);
+                if block_power > 0.0 {
+                    let block_lufs = -0.691 + 10.0 * block_power.log10();
+                    if block_lufs > LUFS_HIST_MIN_DB {
+                        let idx = ((block_lufs - LUFS_HIST_MIN_DB) / LUFS_HIST_STEP_DB)
+                            .floor()
+                            .clamp(0.0, (LUFS_HIST_BINS - 1) as f64)
+                            as usize;
+                        self.hist[idx] = self.hist[idx].saturating_add(1);
+                        self.abs_gated_sum += block_power;
+                        self.abs_gated_count += 1;
+                    }
+                }
+            }
+        }
     }
 
-    pub fn finalize(&self, track_id: u64, now_unix: u64) -> Option<AutoLevelStats> {
+    #[inline]
+    pub fn gated_blocks(&self) -> u64 {
+        self.abs_gated_count
+    }
+
+    pub fn integrated_lufs(&self) -> Option<f32> {
+        if self.abs_gated_count > 0 {
+            let abs_mean = self.abs_gated_sum / self.abs_gated_count as f64;
+            if abs_mean > 0.0 {
+                let rel_thresh = -0.691 + 10.0 * abs_mean.log10() - 10.0;
+                let mut rel_sum = 0.0_f64;
+                let mut rel_count = 0u64;
+                for (i, &count) in self.hist.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let center_lufs = LUFS_HIST_MIN_DB + (i as f64 + 0.5) * LUFS_HIST_STEP_DB;
+                    if center_lufs > rel_thresh {
+                        let bin_power = 10.0_f64.powf((center_lufs + 0.691) / 10.0);
+                        rel_sum += count as f64 * bin_power;
+                        rel_count += count as u64;
+                    }
+                }
+                if rel_count > 0 && rel_sum > 0.0 {
+                    let lufs = -0.691 + 10.0 * (rel_sum / rel_count as f64).log10();
+                    if lufs.is_finite() {
+                        return Some(lufs as f32);
+                    }
+                }
+            }
+        } else if self.total_frames > 0 && self.k_total_sq > 0.0 {
+            let lufs = -0.691 + 10.0 * (self.k_total_sq / self.total_frames as f64).log10();
+            if lufs.is_finite() && lufs > LUFS_HIST_MIN_DB {
+                return Some(lufs as f32);
+            }
+        }
+        None
+    }
+
+    pub fn snapshot(&self, track_id: u64, now_unix: u64) -> Option<AutoLevelStats> {
         if self.samples == 0 {
             return None;
         }
+        let integrated_lufs = self.integrated_lufs()?;
         let rms = (self.sum_sq / self.samples as f64).sqrt() as f32;
         let rms_db = linear_to_db(rms);
         let peak_db = linear_to_db(self.peak);
         Some(AutoLevelStats {
             track_id,
-            integrated_lufs: rms_db + 3.01,
+            integrated_lufs,
             rms_db,
             peak_db,
             updated_at_unix: now_unix,
         })
+    }
+
+    pub fn finalize(&self, track_id: u64, now_unix: u64) -> Option<AutoLevelStats> {
+        self.snapshot(track_id, now_unix)
     }
 }
 

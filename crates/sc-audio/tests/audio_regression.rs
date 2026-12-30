@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cpal::Sample;
 use rtrb::RingBuffer;
 use sc_audio::{
-    DualDeckMixer, MixerCommand, MixerSharedTelemetry, compute_auto_level_gain,
-    evaluate_crossfade_gains, soft_clip,
+    DEFAULT_TARGET_LUFS, DualDeckMixer, MixerCommand, MixerSharedTelemetry, RunningLevelMeter,
+    SAFETY_LIMITER_CEILING, SafetyLimiter, compute_auto_level_gain,
+    compute_provisional_auto_level_gain, evaluate_crossfade_gains, soft_clip,
 };
 use sc_model::{AutoLevelStats, CrossfadeCurve, DeckId};
 
@@ -393,7 +394,55 @@ fn auto_level_and_safety_clipper_bounds() {
         updated_at_unix: 1,
     };
     let gain_limited = compute_auto_level_gain(&hot_peak, -14.0);
-    assert!(gain_limited < 1.1); // headroom clamped to <= -0.5 dB peak
+    // Limiter-backed headroom: (-0.5 + 3.0 - (-1.0)) = +3.5 dB => ~1.496
+    assert!(
+        gain_limited > 1.2 && gain_limited < 1.6,
+        "expected limiter-backed boost ~1.496, got {gain_limited}"
+    );
+
+    // Lossy MP3/Opus overshoot peak (+2.5 dBFS) must NOT steal boost or over-cut loudness matching.
+    let mp3_overshoot = AutoLevelStats {
+        track_id: 3,
+        integrated_lufs: -15.3,
+        rms_db: -18.3,
+        peak_db: 2.5,
+        updated_at_unix: 1,
+    };
+    let gain_os = compute_auto_level_gain(&mp3_overshoot, DEFAULT_TARGET_LUFS);
+    let gain_os_db = 20.0 * gain_os.log10();
+    assert!(
+        (gain_os_db - 1.3).abs() < 0.05,
+        "expected +1.3 dB despite +2.5 dBFS overshoot, got {gain_os_db:+.2} dB"
+    );
+
+    let loud_os = AutoLevelStats {
+        track_id: 4,
+        integrated_lufs: -4.0,
+        rms_db: -7.0,
+        peak_db: 4.5,
+        updated_at_unix: 1,
+    };
+    let gain_loud_db = 20.0 * compute_auto_level_gain(&loud_os, DEFAULT_TARGET_LUFS).log10();
+    assert!(
+        (gain_loud_db - (-10.0)).abs() < 0.05,
+        "expected -10.0 dB loudness cut, got {gain_loud_db:+.2} dB"
+    );
+
+    // Provisional gain caps boosts at +2.0 dB (strict peak cap) while allowing full cuts down to -12 dB.
+    let prov_quiet = compute_provisional_auto_level_gain(&quiet, -14.0);
+    let prov_quiet_db = 20.0 * prov_quiet.log10();
+    assert!(
+        (prov_quiet_db - 2.0).abs() < 0.05,
+        "expected provisional +2.0 dB cap, got {prov_quiet_db:+.2} dB"
+    );
+    let prov_hot = compute_provisional_auto_level_gain(&hot_peak, -14.0);
+    let prov_hot_db = 20.0 * prov_hot.log10();
+    assert!(
+        (prov_hot_db - 0.5).abs() < 0.05,
+        "expected strict provisional +0.5 dB peak cap, got {prov_hot_db:+.2} dB"
+    );
+    let prov_loud_db = 20.0 * compute_provisional_auto_level_gain(&loud_os, -14.0).log10();
+    assert!((prov_loud_db - (-10.0)).abs() < 0.05);
 
     assert!(soft_clip(10.0) <= 1.0 && soft_clip(10.0) > 0.95);
     assert!(soft_clip(-10.0) >= -1.0 && soft_clip(-10.0) < -0.95);
@@ -1129,4 +1178,136 @@ fn abandoned_single_sample_standby_counts_as_drained_and_rejects_swap() {
     assert_eq!(tel.crossfades_completed.load(Ordering::Relaxed), 0);
     assert_eq!(tel.preempt_swaps.load(Ordering::Relaxed), 0);
     assert_eq!(tel.active_deck.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn itu_r_bs1770_meter_accuracy_k_weighting_and_gating() {
+    for sr in [44_100u32, 48_000, 96_000] {
+        let mut meter = RunningLevelMeter::new(sr);
+        for i in 0..(sr as usize * 2) {
+            let s = (std::f32::consts::TAU * 1_000.0 * i as f32 / sr as f32).sin();
+            meter.observe_stereo(s, s);
+        }
+        let lufs = meter.integrated_lufs().expect("1kHz sine LUFS");
+        assert!(
+            (lufs - (-0.04)).abs() < 0.2,
+            "sr={sr}: expected ~-0.04 LUFS for 1kHz stereo 0 dBFS, got {lufs:.3}"
+        );
+    }
+
+    // 50 Hz sub-bass must be attenuated > 4 dB compared to unweighted stereo RMS (~0 dBFS).
+    let mut sub_meter = RunningLevelMeter::new(48_000);
+    for i in 0..(48_000 * 2) {
+        let s = (std::f32::consts::TAU * 50.0 * i as f32 / 48_000.0).sin();
+        sub_meter.observe_stereo(s, s);
+    }
+    let sub_lufs = sub_meter.integrated_lufs().expect("50Hz sine LUFS");
+    assert!(
+        sub_lufs < -4.0,
+        "expected 50 Hz sub-bass K-weighted attenuation > 4 dB, got {sub_lufs:.3} LUFS"
+    );
+
+    // 50% silence + 50% ~-10 LUFS tone must gate out the silence (within +-0.5 dB of -10 LUFS).
+    let mut gated = RunningLevelMeter::new(48_000);
+    let amp = 10.0_f32.powf((-10.0 + 0.04) / 20.0);
+    for _ in 0..(48_000 * 3) {
+        gated.observe_stereo(0.0, 0.0);
+    }
+    for i in 0..(48_000 * 3) {
+        let s = amp * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin();
+        gated.observe_stereo(s, s);
+    }
+    let gated_lufs = gated.integrated_lufs().expect("gated LUFS");
+    assert!(
+        (gated_lufs - (-10.0)).abs() < 0.5,
+        "expected silence gated out (~-10.0 LUFS), got {gated_lufs:.3}"
+    );
+}
+
+#[test]
+fn safety_limiter_is_identity_below_ceiling_and_smoothly_limits_overs() {
+    let mut lim = SafetyLimiter::new(48_000);
+    assert_eq!(lim.process_stereo(0.5, -0.75), (0.5, -0.75));
+    assert_eq!(
+        lim.process_stereo(SAFETY_LIMITER_CEILING, -SAFETY_LIMITER_CEILING),
+        (SAFETY_LIMITER_CEILING, -SAFETY_LIMITER_CEILING)
+    );
+
+    let mut max_out = 0.0_f32;
+    for _ in 0..4_800 {
+        let (l, r) = lim.process_stereo(1.5, -1.5);
+        assert!(l.is_finite() && r.is_finite());
+        max_out = max_out.max(l.abs()).max(r.abs());
+    }
+    let (tail_l, tail_r) = lim.process_stereo(1.5, -1.5);
+    assert!(
+        tail_l.abs() <= SAFETY_LIMITER_CEILING + 0.01
+            && tail_r.abs() <= SAFETY_LIMITER_CEILING + 0.01,
+        "expected limiter steady output <= ceiling, got ({tail_l}, {tail_r})"
+    );
+    assert!(max_out >= SAFETY_LIMITER_CEILING);
+}
+
+#[test]
+fn set_deck_auto_level_gain_ramps_honors_generation_and_zero_rt_allocs() {
+    let sr = 48_000;
+    let (mut mixer, mut cmd_tx, mut _garb_rx, _tel) = setup_mixer(sr);
+    let (mut prod, cons) = RingBuffer::<f32>::new(sr as usize * 4);
+    for _ in 0..(sr as usize * 2) {
+        prod.push(0.5).unwrap();
+        prod.push(0.5).unwrap();
+    }
+    cmd_tx.push(MixerCommand::SetVolume(1.0)).unwrap();
+    cmd_tx
+        .push(MixerCommand::LoadDeck {
+            deck: DeckId::A,
+            consumer: cons,
+            auto_level_gain: 1.0,
+            make_active: true,
+            generation: 7,
+        })
+        .unwrap();
+    let mut warmup = vec![0.0_f32; 512 * 2];
+    mixer.render_stereo_f32(&mut warmup);
+
+    // Wrong generation MUST be ignored.
+    cmd_tx
+        .push(MixerCommand::SetDeckAutoLevelGain {
+            deck: DeckId::A,
+            generation: 99,
+            gain: 0.2,
+            ramp_ms: 0,
+        })
+        .unwrap();
+    let mut same = vec![0.0_f32; 256 * 2];
+    mixer.render_stereo_f32(&mut same);
+    let avg_same = same[same.len() - 64..].iter().sum::<f32>() / 64.0;
+    assert!((avg_same - 0.5).abs() < 0.02, "wrong gen altered gain: {avg_same}");
+
+    // Matching generation ramps smoothly with 0 RT allocations (including under varispeed).
+    cmd_tx
+        .push(MixerCommand::SetPlaybackSpeed(1.25))
+        .unwrap();
+    cmd_tx
+        .push(MixerCommand::SetDeckAutoLevelGain {
+            deck: DeckId::A,
+            generation: 7,
+            gain: 0.4,
+            ramp_ms: 20,
+        })
+        .unwrap();
+    let mut out = vec![0.0_f32; 4_800 * 2];
+    let a0 = ALLOCS.load(Ordering::SeqCst);
+    let d0 = DEALLOCS.load(Ordering::SeqCst);
+    COUNT_THIS_THREAD.with(|c| c.set(true));
+    mixer.render_stereo_f32(&mut out);
+    COUNT_THIS_THREAD.with(|c| c.set(false));
+    let allocs = ALLOCS.load(Ordering::SeqCst).saturating_sub(a0);
+    let deallocs = DEALLOCS.load(Ordering::SeqCst).saturating_sub(d0);
+    assert_eq!(allocs, 0, "expected 0 RT allocs");
+    assert_eq!(deallocs, 0, "expected 0 RT deallocs");
+    let head_avg = out[..64].iter().sum::<f32>() / 64.0;
+    let tail_avg = out[out.len() - 64..].iter().sum::<f32>() / 64.0;
+    assert!(head_avg > 0.42, "expected smooth ramp start near 0.5, got {head_avg}");
+    assert!((tail_avg - 0.2).abs() < 0.02, "expected settled gain 0.2, got {tail_avg}");
 }

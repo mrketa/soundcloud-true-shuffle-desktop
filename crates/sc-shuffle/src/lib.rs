@@ -1,12 +1,17 @@
 pub mod dj;
+pub mod dj_radio;
 pub mod dj_voice;
 
 use std::collections::{HashMap, HashSet};
 
-pub use dj::{CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm, parse_camelot_key};
+pub use dj::{
+    CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm, parse_camelot_key,
+    sort_tracks_for_dj,
+};
+pub use dj_radio::{DjChapterKind, DjChapterPlan, DjRadioLibrary, DjRadioSession};
 pub use dj_voice::{
     DjAnnounceReason, DjDaypart, DjScriptGenerator, DjScriptLine, clean_artist_for_dj_speech,
-    clean_title_for_dj_speech, normalize_for_speech,
+    clean_genre_for_dj_speech, clean_title_for_dj_speech, normalize_for_speech,
 };
 
 use rand::seq::SliceRandom;
@@ -232,6 +237,14 @@ impl TrueShuffleQueue {
 
     pub fn active_sources(&self) -> &[(SourceId, String)] {
         &self.active_sources
+    }
+
+    pub fn blocked_tracks(&self) -> &HashSet<u64> {
+        &self.blocked_tracks
+    }
+
+    pub fn blocked_artists(&self) -> &HashSet<u64> {
+        &self.blocked_artists
     }
 
     pub fn history(&self) -> &[u64] {
@@ -1354,6 +1367,104 @@ impl TrueShuffleQueue {
         }
     }
 
+    /// Loads an exact ordered DJ Radio chapter (+ optional lookahead chapter) into the queue.
+    pub fn load_dj_radio_tracks(&mut self, label: impl Into<String>, incoming: Vec<Track>) {
+        let lbl = label.into();
+        let src = SourceId::Search(lbl.clone());
+        self.tracks.clear();
+        self.source_membership.clear();
+        self.active_sources.clear();
+        self.order.clear();
+        self.current_index = None;
+        self.play_next_count = 0;
+        self.history.clear();
+        self.round = 1;
+        self.shuffle_enabled = false;
+        self.next_round_order = None;
+        self.current_removed = false;
+        self.current_removed_is_play_next = false;
+        self.current_removed_at_tail = false;
+
+        let mut seen = HashSet::new();
+        for tr in incoming {
+            if tr.id == 0 || self.is_blocked(&tr) || !seen.insert(tr.id) {
+                continue;
+            }
+            if self.order.len() >= MAX_QUEUE_TRACKS {
+                break;
+            }
+            let id = tr.id;
+            self.order.push(id);
+            self.tracks.insert(id, tr);
+            self.source_membership
+                .entry(id)
+                .or_default()
+                .insert(src.clone());
+        }
+        if !self.order.is_empty() {
+            self.active_sources.push((src, lbl));
+            self.current_index = Some(0);
+        }
+        self.bump_revision();
+    }
+
+    /// Appends a lookahead DJ Radio chapter behind the active queue, pruning entries older than `max_behind`.
+    pub fn append_dj_radio_tracks(
+        &mut self,
+        label: impl Into<String>,
+        incoming: Vec<Track>,
+        max_behind: usize,
+    ) -> usize {
+        let lbl = label.into();
+        let src = SourceId::Search(lbl.clone());
+        let cur = self.current_index.unwrap_or(0);
+        let upcoming: HashSet<u64> = self
+            .order
+            .iter()
+            .skip(cur)
+            .copied()
+            .collect();
+
+        let mut added = 0usize;
+        for tr in incoming {
+            if tr.id == 0 || self.is_blocked(&tr) || upcoming.contains(&tr.id) {
+                continue;
+            }
+            if self.order.len() >= MAX_QUEUE_TRACKS {
+                break;
+            }
+            let id = tr.id;
+            self.order.push(id);
+            self.tracks.insert(id, tr);
+            self.source_membership
+                .entry(id)
+                .or_default()
+                .insert(src.clone());
+            added += 1;
+        }
+
+        if let Some(cur_idx) = self.current_index
+            && cur_idx > max_behind
+        {
+            let drop_n = cur_idx - max_behind;
+            let dropped: Vec<u64> = self.order.drain(..drop_n).collect();
+            self.current_index = Some(max_behind);
+            let live_set: HashSet<u64> = self.order.iter().copied().collect();
+            for id in dropped {
+                if !live_set.contains(&id) {
+                    self.tracks.remove(&id);
+                    self.source_membership.remove(&id);
+                }
+            }
+        }
+
+        self.active_sources = vec![(src, lbl)];
+        if added > 0 {
+            self.bump_revision();
+        }
+        added
+    }
+
     pub fn export_permalink_list(&self) -> String {
         self.order
             .iter()
@@ -2338,5 +2449,29 @@ mod tests {
         assert_eq!(cur_track.id, pred_id);
         assert_eq!(q.play_now(cur_track).unwrap().id, pred_id);
         assert!(!q.current_removed_at_tail);
+    }
+
+    #[test]
+    fn dj_radio_load_and_append_preserves_order_and_prunes_old_tail() {
+        let mut q = TrueShuffleQueue::new(true);
+        let initial: Vec<Track> = (1..=6)
+            .map(|id| make_track(id, &format!("T{id}"), "Artist"))
+            .collect();
+        q.load_dj_radio_tracks("DJ · House", initial);
+        assert!(!q.shuffle_enabled());
+        assert_eq!(q.order(), &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(q.current_index(), Some(0));
+
+        assert_eq!(q.jump_to(4).unwrap().id, 5);
+        let next_ch: Vec<Track> = (5..=9)
+            .map(|id| make_track(id, &format!("T{id}"), "Artist"))
+            .collect();
+        // 5 and 6 are already in the upcoming tail so only 7, 8, 9 are appended.
+        let added = q.append_dj_radio_tracks("DJ · Techno", next_ch, 2);
+        assert_eq!(added, 3);
+        assert_eq!(q.current_index(), Some(2));
+        assert_eq!(q.order(), &[3, 4, 5, 6, 7, 8, 9]);
+        assert!(q.track_by_id(1).is_none());
+        assert!(q.track_by_id(2).is_none());
     }
 }

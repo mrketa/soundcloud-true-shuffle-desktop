@@ -7,6 +7,8 @@ mod npz;
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod ort_runtime;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+mod supertonic;
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 fn main() {

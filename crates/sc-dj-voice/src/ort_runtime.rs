@@ -28,7 +28,7 @@ use sc_model::{DjVoiceId, DjVoiceModel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dsp::{encode_i16_b64, prepare_dj_voice_samples};
+use crate::dsp::{VoiceDspProfile, encode_i16_b64, prepare_dj_voice_samples_with_profile};
 use crate::g2p::VoicePhonemizer;
 use crate::npz::{VoiceMatrix, parse_voices_npz};
 
@@ -104,8 +104,99 @@ fn emit(ev: &VoiceEvent<'_>) {
     }
 }
 
+pub(crate) fn emit_ready_status(model: DjVoiceModel) {
+    emit(&VoiceEvent::Status {
+        status: "ready",
+        progress: 100,
+        detail: &format!("{} ready on device", model.subtitle()),
+    });
+}
+
+fn blend_kokoro_row(components: &[(&[f32], f32)], token_len: usize) -> Result<Vec<f32>> {
+    if components.is_empty() {
+        bail!("cannot blend empty Kokoro voice list");
+    }
+    let mut w_sum = 0.0_f32;
+    for &(buf, weight) in components {
+        if buf.len() < 256 {
+            bail!("invalid Kokoro voice embedding length: {}", buf.len());
+        }
+        if weight.is_finite() && weight > 0.0 {
+            w_sum += weight;
+        }
+    }
+    if w_sum <= 0.0 || !w_sum.is_finite() {
+        bail!("Kokoro voice blend weights must sum to a positive value");
+    }
+    let mut out = vec![0.0_f32; 256];
+    for &(buf, weight) in components {
+        if !weight.is_finite() || weight <= 0.0 {
+            continue;
+        }
+        let max_row = (buf.len() / 256).saturating_sub(1);
+        let row = token_len.min(max_row);
+        let scale = weight / w_sum;
+        let src = &buf[row * 256..(row + 1) * 256];
+        for (dst, &v) in out.iter_mut().zip(src.iter()) {
+            let clean = if v.is_finite() { v } else { 0.0 };
+            *dst += clean * scale;
+        }
+    }
+    Ok(out)
+}
+
+fn blend_lite_row(
+    voices: &HashMap<String, VoiceMatrix>,
+    blend: &[(&str, f32)],
+    char_count: usize,
+) -> Result<(Vec<f32>, usize)> {
+    let mut matched: Vec<(&VoiceMatrix, f32)> = Vec::with_capacity(blend.len());
+    let mut target_cols: Option<usize> = None;
+    for &(key, weight) in blend {
+        if !weight.is_finite() || weight <= 0.0 {
+            continue;
+        }
+        if let Some(entry) = voices.get(key)
+            && entry.cols > 0
+            && entry.rows > 0
+        {
+            match target_cols {
+                None => {
+                    target_cols = Some(entry.cols);
+                    matched.push((entry, weight));
+                }
+                Some(cols) if entry.cols == cols => {
+                    matched.push((entry, weight));
+                }
+                _ => {}
+            }
+        }
+    }
+    if matched.is_empty() {
+        let fallback = voices
+            .values()
+            .find(|v| v.cols > 0 && v.rows > 0)
+            .context("no Fast Lite voice available")?;
+        matched.push((fallback, 1.0));
+    }
+    let cols = matched[0].0.cols;
+    let w_sum: f32 = matched.iter().map(|(_, w)| *w).sum();
+    let mut out = vec![0.0_f32; cols];
+    for (entry, weight) in matched {
+        let ref_idx = char_count.min(entry.rows.saturating_sub(1));
+        let scale = weight / w_sum;
+        let src = &entry.data[ref_idx * cols..(ref_idx + 1) * cols];
+        for (dst, &v) in out.iter_mut().zip(src.iter()) {
+            let clean = if v.is_finite() { v } else { 0.0 };
+            *dst += clean * scale;
+        }
+    }
+    Ok((out, cols))
+}
+
 fn parse_model(raw: &str) -> DjVoiceModel {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "ultra-studio" | "ultra" | "supertonic" => DjVoiceModel::UltraStudio,
         "fast-lite" | "lite" => DjVoiceModel::FastLite,
         _ => DjVoiceModel::StudioHd,
     }
@@ -131,7 +222,7 @@ fn parse_tokenizer_vocab(tok_bytes: &[u8]) -> Result<HashMap<char, i64>> {
     Ok(vocab)
 }
 
-async fn ensure_file_downloaded(
+pub(crate) async fn ensure_file_downloaded(
     http: &reqwest::Client,
     dest: &Path,
     primary_url: &str,
@@ -266,12 +357,17 @@ struct CachedClip {
 
 enum LoadedBackend {
     Kokoro {
+        session: Session,
+        vocab: HashMap<char, i64>,
         model_dir: PathBuf,
         voices: HashMap<String, Vec<f32>>,
     },
     Lite {
+        session: Session,
+        vocab: HashMap<char, i64>,
         voices: HashMap<String, VoiceMatrix>,
     },
+    Supertonic(Box<crate::supertonic::SupertonicBackend>),
 }
 
 struct VoiceEngine {
@@ -279,10 +375,31 @@ struct VoiceEngine {
     http: reqwest::Client,
     rt: tokio::runtime::Runtime,
     phonemizer: VoicePhonemizer,
-    vocab: HashMap<char, i64>,
-    session: Session,
     backend: LoadedBackend,
     cache: VecDeque<CachedClip>,
+}
+
+fn build_ort_session(env: &ort::environment::Environment, model_path: &Path) -> Result<Session> {
+    match Session::builder(env)
+        .context("failed to create ONNX SessionBuilder")?
+        .with_optimization_level(GraphOptimizationLevel::All)
+        .map_err(|e| anyhow::anyhow!("failed to set ONNX optimization level: {e}"))?
+        .with_memory_pattern(false)
+        .map_err(|e| anyhow::anyhow!("failed to disable ONNX memory pattern: {e}"))?
+        .with_execution_providers([ort::ep::CPU::default()
+            .with_arena_allocator(false)
+            .build()])
+        .map_err(|e| anyhow::anyhow!("failed to configure ONNX CPU arena: {e}"))?
+        .with_intra_threads(2)
+        .map_err(|e| anyhow::anyhow!("failed to set ONNX intra threads: {e}"))?
+        .commit_from_file(model_path)
+    {
+        Ok(s) => Ok(s),
+        Err(err) => {
+            let _ = std::fs::remove_file(model_path);
+            Err(err).with_context(|| format!("failed to load ONNX model {}", model_path.display()))
+        }
+    }
 }
 
 impl VoiceEngine {
@@ -297,8 +414,21 @@ impl VoiceEngine {
             .read_timeout(Duration::from_secs(60))
             .build()
             .context("failed to build HTTP client")?;
+        let env = ort::init()
+            .with_name("sc-dj-voice")
+            .build()
+            .context("failed to initialize ONNX Runtime")?;
 
-        let (model_path, vocab, backend) = match model {
+        let backend = match model {
+            DjVoiceModel::UltraStudio => {
+                emit(&VoiceEvent::Status {
+                    status: "loading",
+                    progress: 100,
+                    detail: &format!("Loading {}...", model.label()),
+                });
+                let st = crate::supertonic::SupertonicBackend::boot(cache_dir, &http, &rt, &env)?;
+                LoadedBackend::Supertonic(Box::new(st))
+            }
             DjVoiceModel::StudioHd => {
                 let dir = cache_dir.join("kokoro-v1.0");
                 let tok_path = dir.join("tokenizer.json");
@@ -328,7 +458,7 @@ impl VoiceEngine {
                         &mdl_path,
                         &format!("{KOKORO_BASE}/onnx/model_quantized.onnx"),
                         &format!("{KOKORO_LEGACY_BASE}/onnx/model_quantized.onnx"),
-                        "Kokoro 82M Studio HD (~88 MB)",
+                        "Kokoro 82M Balanced HD (~88 MB)",
                         92_361_116,
                     )
                     .await
@@ -336,14 +466,18 @@ impl VoiceEngine {
                 let vocab = load_tokenizer_vocab(&tok_path)?;
                 let mut voices = HashMap::new();
                 voices.insert("am_michael".to_string(), load_kokoro_voice_bin(&default_voice_path)?);
-                (
-                    mdl_path,
+                emit(&VoiceEvent::Status {
+                    status: "loading",
+                    progress: 100,
+                    detail: &format!("Loading {}...", model.label()),
+                });
+                let session = build_ort_session(&env, &mdl_path)?;
+                LoadedBackend::Kokoro {
+                    session,
                     vocab,
-                    LoadedBackend::Kokoro {
-                        model_dir: dir,
-                        voices,
-                    },
-                )
+                    model_dir: dir,
+                    voices,
+                }
             }
             DjVoiceModel::FastLite => {
                 let dir = cache_dir.join("kitten-nano");
@@ -381,55 +515,27 @@ impl VoiceEngine {
                 })?;
                 let vocab = load_tokenizer_vocab(&tok_path)?;
                 let voices = load_voices_npz(&voices_path)?;
-                (mdl_path, vocab, LoadedBackend::Lite { voices })
+                emit(&VoiceEvent::Status {
+                    status: "loading",
+                    progress: 100,
+                    detail: &format!("Loading {}...", model.label()),
+                });
+                let session = build_ort_session(&env, &mdl_path)?;
+                LoadedBackend::Lite {
+                    session,
+                    vocab,
+                    voices,
+                }
             }
         };
 
-        emit(&VoiceEvent::Status {
-            status: "loading",
-            progress: 100,
-            detail: &format!("Loading {}...", model.label()),
-        });
-
-        let env = ort::init()
-            .with_name("sc-dj-voice")
-            .build()
-            .context("failed to initialize ONNX Runtime")?;
-        let session = match Session::builder(&env)
-            .context("failed to create ONNX SessionBuilder")?
-            .with_optimization_level(GraphOptimizationLevel::All)
-            .map_err(|e| anyhow::anyhow!("failed to set ONNX optimization level: {e}"))?
-            .with_memory_pattern(false)
-            .map_err(|e| anyhow::anyhow!("failed to disable ONNX memory pattern: {e}"))?
-            .with_execution_providers([ort::ep::CPU::default()
-                .with_arena_allocator(false)
-                .build()])
-            .map_err(|e| anyhow::anyhow!("failed to configure ONNX CPU arena: {e}"))?
-            .with_intra_threads(2)
-            .map_err(|e| anyhow::anyhow!("failed to set ONNX intra threads: {e}"))?
-            .commit_from_file(&model_path)
-        {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = std::fs::remove_file(&model_path);
-                return Err(err)
-                    .with_context(|| format!("failed to load ONNX model {}", model_path.display()));
-            }
-        };
-
-        emit(&VoiceEvent::Status {
-            status: "ready",
-            progress: 100,
-            detail: &format!("{} ready on device", model.subtitle()),
-        });
+        emit_ready_status(model);
 
         Ok(Self {
             model,
             http,
             rt,
             phonemizer: VoicePhonemizer::new(),
-            vocab,
-            session,
             backend,
             cache: VecDeque::with_capacity(MAX_UTTERANCE_CACHE),
         })
@@ -453,52 +559,57 @@ impl VoiceEngine {
             return Ok((hit.sample_rate, hit.pcm_i16_b64.clone(), hit.duration_secs));
         }
 
-        let is_lite = matches!(self.backend, LoadedBackend::Lite { .. });
-        let mut combined_raw = Vec::new();
-        let chunks = split_text_chunks(cleaned, 360);
-
-        // Ensure Kokoro voice is loaded once before chunk loop.
-        if let LoadedBackend::Kokoro { model_dir, voices } = &mut self.backend {
-            let v_key = voice.id();
-            if !voices.contains_key(v_key) {
-                let v_path = model_dir.join("voices").join(format!("{v_key}.bin"));
-                self.rt.block_on(ensure_file_downloaded(
-                    &self.http,
-                    &v_path,
-                    &format!("{KOKORO_BASE}/voices/{v_key}.bin"),
-                    &format!("{KOKORO_LEGACY_BASE}/voices/{v_key}.bin"),
-                    &format!("{} voice", voice.host_name()),
-                    522_240,
-                ))?;
-                voices.insert(v_key.to_string(), load_kokoro_voice_bin(&v_path)?);
-                emit(&VoiceEvent::Status {
-                    status: "ready",
-                    progress: 100,
-                    detail: &format!("{} ready on device", self.model.subtitle()),
-                });
+        let (combined_raw, raw_sr) = match &mut self.backend {
+            LoadedBackend::Supertonic(st) => {
+                let chunks = split_text_chunks(cleaned, 300);
+                st.synthesize_chunks(&chunks, voice, speed_mul, &self.http, &self.rt)?
             }
-        }
-
-        let token_batches = match &self.backend {
-            LoadedBackend::Kokoro { voices, .. } => {
-                let v_key = voice.id();
-                let v_f32 = voices
-                    .get(v_key)
-                    .context("missing Kokoro voice embedding")?;
-                let max_row = (v_f32.len() / 256).saturating_sub(1);
+            LoadedBackend::Kokoro {
+                session,
+                vocab,
+                model_dir,
+                voices,
+            } => {
+                let chunks = split_text_chunks(cleaned, 360);
+                let blend = voice.kokoro_voice_blend();
+                let mut downloaded_any = false;
+                for &(v_key, _) in blend {
+                    if !voices.contains_key(v_key) {
+                        let v_path = model_dir.join("voices").join(format!("{v_key}.bin"));
+                        self.rt.block_on(ensure_file_downloaded(
+                            &self.http,
+                            &v_path,
+                            &format!("{KOKORO_BASE}/voices/{v_key}.bin"),
+                            &format!("{KOKORO_LEGACY_BASE}/voices/{v_key}.bin"),
+                            &format!("{} voice ({v_key})", voice.host_name()),
+                            522_240,
+                        ))?;
+                        voices.insert(v_key.to_string(), load_kokoro_voice_bin(&v_path)?);
+                        downloaded_any = true;
+                    }
+                }
+                if downloaded_any {
+                    emit_ready_status(self.model);
+                }
+                let mut blend_refs: Vec<(&[f32], f32)> = Vec::with_capacity(blend.len());
+                for &(v_key, weight) in blend {
+                    let v_f32 = voices
+                        .get(v_key)
+                        .context("missing Kokoro voice embedding")?;
+                    blend_refs.push((v_f32.as_slice(), weight));
+                }
                 let mut batches = Vec::new();
                 for chunk in &chunks {
                     let ipa = self.phonemizer.phonemize_for_kokoro(chunk, voice.is_british());
                     let all_tokens: Vec<i64> = ipa
                         .chars()
-                        .filter_map(|ch| self.vocab.get(&ch).copied())
+                        .filter_map(|ch| vocab.get(&ch).copied())
                         .collect();
                     for sub in all_tokens.chunks(510) {
                         if sub.is_empty() {
                             continue;
                         }
-                        let ref_idx = sub.len().min(max_row);
-                        let style = v_f32[ref_idx * 256..(ref_idx + 1) * 256].to_vec();
+                        let style = blend_kokoro_row(&blend_refs, sub.len())?;
                         let mut ids = Vec::with_capacity(sub.len() + 2);
                         ids.push(0);
                         ids.extend_from_slice(sub);
@@ -506,14 +617,52 @@ impl VoiceEngine {
                         batches.push((ids, style, 256usize, voice.kokoro_speed_prior() * speed_mul));
                     }
                 }
-                batches
+                if batches.is_empty() {
+                    bail!("empty phonetic token sequence");
+                }
+                let mut combined = Vec::new();
+                let batch_count = batches.len();
+                for (idx, (input_ids, style_vec, style_cols, effective_speed)) in
+                    batches.into_iter().enumerate()
+                {
+                    let id_len = input_ids.len();
+                    let t_ids = Tensor::from_array(([1usize, id_len], input_ids))
+                        .context("failed to build input_ids tensor")?;
+                    let t_style = Tensor::from_array(([1usize, style_cols], style_vec))
+                        .context("failed to build style tensor")?;
+                    let t_speed = Tensor::from_array(([1usize], vec![effective_speed]))
+                        .context("failed to build speed tensor")?;
+                    let outputs = session
+                        .run(ort::inputs![
+                            "input_ids" => t_ids,
+                            "style" => t_style,
+                            "speed" => t_speed,
+                        ])
+                        .context("ONNX inference failed")?;
+                    let (_name, out_val) = outputs
+                        .into_iter()
+                        .next()
+                        .context("model returned no outputs")?;
+                    let (_shape, raw) = out_val
+                        .try_extract_tensor::<f32>()
+                        .context("failed to extract audio tensor")?;
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    combined.extend_from_slice(raw);
+                    if idx + 1 < batch_count {
+                        combined.resize(combined.len() + 1_200, 0.0);
+                    }
+                }
+                (combined, 24_000)
             }
-            LoadedBackend::Lite { voices } => {
-                let v_entry = voices
-                    .get(voice.lite_voice_key())
-                    .or_else(|| voices.values().next())
-                    .context("no Fast Lite voice available")?;
-                let cols = v_entry.cols;
+            LoadedBackend::Lite {
+                session,
+                vocab,
+                voices,
+            } => {
+                let chunks = split_text_chunks(cleaned, 360);
+                let lite_blend = voice.lite_voice_blend();
                 let mut batches = Vec::new();
                 for chunk in &chunks {
                     let clause = if chunk.ends_with('.') || chunk.ends_with('!') || chunk.ends_with('?') {
@@ -527,15 +676,14 @@ impl VoiceEngine {
                     let ipa = self.phonemizer.phonemize_for_lite(&clause, voice.is_british());
                     let all_tokens: Vec<i64> = ipa
                         .chars()
-                        .filter_map(|ch| self.vocab.get(&ch).copied())
+                        .filter_map(|ch| vocab.get(&ch).copied())
                         .collect();
                     let char_count = clause.chars().count();
                     for sub in all_tokens.chunks(510) {
                         if sub.is_empty() {
                             continue;
                         }
-                        let ref_idx = char_count.min(v_entry.rows.saturating_sub(1));
-                        let style = v_entry.data[ref_idx * cols..(ref_idx + 1) * cols].to_vec();
+                        let (style, cols) = blend_lite_row(voices, lite_blend, char_count)?;
                         let mut ids = Vec::with_capacity(sub.len() + 2);
                         ids.push(0);
                         ids.extend_from_slice(sub);
@@ -543,62 +691,65 @@ impl VoiceEngine {
                         batches.push((ids, style, cols, voice.lite_speed_prior() * speed_mul));
                     }
                 }
-                batches
+                if batches.is_empty() {
+                    bail!("empty phonetic token sequence");
+                }
+                let mut combined = Vec::new();
+                let batch_count = batches.len();
+                for (idx, (input_ids, style_vec, style_cols, effective_speed)) in
+                    batches.into_iter().enumerate()
+                {
+                    let id_len = input_ids.len();
+                    let t_ids = Tensor::from_array(([1usize, id_len], input_ids))
+                        .context("failed to build input_ids tensor")?;
+                    let t_style = Tensor::from_array(([1usize, style_cols], style_vec))
+                        .context("failed to build style tensor")?;
+                    let t_speed = Tensor::from_array(([1usize], vec![effective_speed]))
+                        .context("failed to build speed tensor")?;
+                    let outputs = session
+                        .run(ort::inputs![
+                            "input_ids" => t_ids,
+                            "style" => t_style,
+                            "speed" => t_speed,
+                        ])
+                        .context("ONNX inference failed")?;
+                    let (_name, out_val) = outputs
+                        .into_iter()
+                        .next()
+                        .context("model returned no outputs")?;
+                    let (_shape, raw) = out_val
+                        .try_extract_tensor::<f32>()
+                        .context("failed to extract audio tensor")?;
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let slice = if raw.len() > 12_000 {
+                        &raw[..raw.len() - 5_000]
+                    } else if raw.len() > 6_000 {
+                        &raw[..raw.len() - (raw.len() / 4).min(5_000)]
+                    } else {
+                        raw
+                    };
+                    combined.extend_from_slice(slice);
+                    if idx + 1 < batch_count {
+                        combined.resize(combined.len() + 1_200, 0.0);
+                    }
+                }
+                (combined, 24_000)
             }
         };
-
-        if token_batches.is_empty() {
-            bail!("empty phonetic token sequence");
-        }
-
-        let batch_count = token_batches.len();
-        for (idx, (input_ids, style_vec, style_cols, effective_speed)) in
-            token_batches.into_iter().enumerate()
-        {
-            let id_len = input_ids.len();
-            let t_ids = Tensor::from_array(([1usize, id_len], input_ids))
-                .context("failed to build input_ids tensor")?;
-            let t_style = Tensor::from_array(([1usize, style_cols], style_vec))
-                .context("failed to build style tensor")?;
-            let t_speed = Tensor::from_array(([1usize], vec![effective_speed]))
-                .context("failed to build speed tensor")?;
-
-            let outputs = self
-                .session
-                .run(ort::inputs![
-                    "input_ids" => t_ids,
-                    "style" => t_style,
-                    "speed" => t_speed,
-                ])
-                .context("ONNX inference failed")?;
-            let (_name, out_val) = outputs
-                .into_iter()
-                .next()
-                .context("model returned no outputs")?;
-            let (_shape, raw) = out_val
-                .try_extract_tensor::<f32>()
-                .context("failed to extract audio tensor")?;
-            if raw.is_empty() {
-                continue;
-            }
-            let slice = if is_lite && raw.len() > 12_000 {
-                &raw[..raw.len() - 5_000]
-            } else if is_lite && raw.len() > 6_000 {
-                &raw[..raw.len() - (raw.len() / 4).min(5_000)]
-            } else {
-                raw
-            };
-            combined_raw.extend_from_slice(slice);
-            if idx + 1 < batch_count {
-                combined_raw.resize(combined_raw.len() + 1_200, 0.0); // 50 ms pause at 24 kHz
-            }
-        }
 
         if combined_raw.is_empty() {
             bail!("model returned empty audio");
         }
+        let dsp_profile = if voice.uses_warm_radio_dsp() {
+            VoiceDspProfile::WarmRadio
+        } else {
+            VoiceDspProfile::Standard
+        };
         let (processed, out_sr) =
-            prepare_dj_voice_samples(&combined_raw, 24_000).context("synthesized audio was silent")?;
+            prepare_dj_voice_samples_with_profile(&combined_raw, raw_sr, dsp_profile)
+                .context("synthesized audio was silent")?;
         let duration_secs = processed.len() as f32 / out_sr as f32;
         let pcm_i16_b64 = encode_i16_b64(&processed);
 
@@ -732,6 +883,7 @@ pub fn run() {
                 Err(err) => {
                     let msg = format!("{err:#}");
                     emit(&VoiceEvent::Error { id, message: &msg });
+                    emit_ready_status(engine.model);
                 }
             },
             Err(err) => {
@@ -817,5 +969,60 @@ mod tests {
         assert!(res.is_err(), "expected truncated download to fail");
         assert!(!dest.exists(), "truncated asset must not be committed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_model_maps_all_three_tiers() {
+        assert_eq!(parse_model("ultra-studio"), DjVoiceModel::UltraStudio);
+        assert_eq!(parse_model("supertonic"), DjVoiceModel::UltraStudio);
+        assert_eq!(parse_model("studio-hd"), DjVoiceModel::StudioHd);
+        assert_eq!(parse_model("unknown"), DjVoiceModel::StudioHd);
+        assert_eq!(parse_model("fast-lite"), DjVoiceModel::FastLite);
+    }
+
+    #[test]
+    fn blend_kokoro_row_computes_normalized_weighted_average() {
+        let mut a = vec![1.0_f32; 512];
+        for v in &mut a[256..512] {
+            *v = 10.0;
+        }
+        let b = vec![2.0_f32; 256]; // only 1 row, exercises clamping
+        let c = vec![20.0_f32; 512];
+        let out = blend_kokoro_row(&[(&a, 0.5), (&b, 0.3), (&c, 0.2)], 1).unwrap();
+        assert_eq!(out.len(), 256);
+        let expected = 0.5 * 10.0 + 0.3 * 2.0 + 0.2 * 20.0;
+        assert!((out[0] - expected).abs() < 1e-4, "got {}, expected {expected}", out[0]);
+        assert!(blend_kokoro_row(&[], 0).is_err());
+        assert!(blend_kokoro_row(&[(&[0.0_f32; 16], 1.0)], 0).is_err());
+    }
+
+    #[test]
+    fn blend_lite_row_computes_weighted_average_and_falls_back() {
+        let mut voices = HashMap::new();
+        voices.insert(
+            "v1".to_string(),
+            VoiceMatrix {
+                rows: 2,
+                cols: 3,
+                data: vec![1.0, 2.0, 3.0, 10.0, 20.0, 30.0],
+            },
+        );
+        voices.insert(
+            "v2".to_string(),
+            VoiceMatrix {
+                rows: 1,
+                cols: 3,
+                data: vec![0.0, 10.0, 20.0],
+            },
+        );
+        let (blended, cols) = blend_lite_row(&voices, &[("v1", 0.6), ("v2", 0.4)], 5).unwrap();
+        assert_eq!(cols, 3);
+        assert!((blended[0] - 6.0).abs() < 1e-5);
+        assert!((blended[1] - 16.0).abs() < 1e-5);
+        assert!((blended[2] - 26.0).abs() < 1e-5);
+
+        let (fallback, f_cols) = blend_lite_row(&voices, &[("missing", 1.0)], 0).unwrap();
+        assert_eq!(f_cols, 3);
+        assert_eq!(fallback.len(), 3);
     }
 }

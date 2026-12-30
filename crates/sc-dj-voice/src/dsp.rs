@@ -46,54 +46,114 @@ fn apply_peaking(samples: &mut [f32], sr: f64, freq_hz: f64, gain_db: f64, q: f6
     );
 }
 
-fn apply_studio_vocal_eq(samples: &mut [f32], sample_rate: u32) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceDspProfile {
+    Standard,
+    WarmRadio,
+}
+
+fn apply_studio_vocal_eq(samples: &mut [f32], sample_rate: u32, profile: VoiceDspProfile) {
     if samples.is_empty() || sample_rate < 16_000 {
         return;
     }
     let sr = sample_rate as f64;
-    // 1. 80 Hz Butterworth highpass: removes sub-bass & plosive rumble.
-    {
-        let w0 = std::f64::consts::TAU * 80.0 / sr;
-        let c = w0.cos();
-        let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-        apply_biquad_in_place(
-            samples,
-            (1.0 + c) * 0.5,
-            -(1.0 + c),
-            (1.0 + c) * 0.5,
-            1.0 + alpha,
-            -2.0 * c,
-            1.0 - alpha,
-        );
-    }
-    // 2. 185 Hz +1.8 dB peaking (Q=0.85): broadcast chest warmth.
-    apply_peaking(samples, sr, 185.0, 1.8, 0.85);
-    // 3. 350 Hz -1.4 dB peaking (Q=1.25): carves out boxy low-mid muddiness.
-    apply_peaking(samples, sr, 350.0, -1.4, 1.25);
-    // 4. 3100 Hz +1.8 dB peaking (Q=0.90): vocal presence & intelligibility.
-    apply_peaking(samples, sr, 3100.0, 1.8, 0.90);
-    // 5. 8600 Hz +1.2 dB air + 13800 Hz Butterworth lowpass.
-    if sample_rate > 24_000 {
-        apply_peaking(samples, sr, 8600.0, 1.2, 0.75);
-        let w0 = std::f64::consts::TAU * 13_800.0 / sr;
-        let c = w0.cos();
-        let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
-        apply_biquad_in_place(
-            samples,
-            (1.0 - c) * 0.5,
-            1.0 - c,
-            (1.0 - c) * 0.5,
-            1.0 + alpha,
-            -2.0 * c,
-            1.0 - alpha,
-        );
+    match profile {
+        VoiceDspProfile::Standard => {
+            // 1. 80 Hz Butterworth highpass: removes sub-bass & plosive rumble.
+            {
+                let w0 = std::f64::consts::TAU * 80.0 / sr;
+                let c = w0.cos();
+                let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+                apply_biquad_in_place(
+                    samples,
+                    (1.0 + c) * 0.5,
+                    -(1.0 + c),
+                    (1.0 + c) * 0.5,
+                    1.0 + alpha,
+                    -2.0 * c,
+                    1.0 - alpha,
+                );
+            }
+            // 2. 185 Hz +1.8 dB peaking (Q=0.85): broadcast chest warmth.
+            apply_peaking(samples, sr, 185.0, 1.8, 0.85);
+            // 3. 350 Hz -1.4 dB peaking (Q=1.25): carves out boxy low-mid muddiness.
+            apply_peaking(samples, sr, 350.0, -1.4, 1.25);
+            // 4. 3100 Hz +1.8 dB peaking (Q=0.90): vocal presence & intelligibility.
+            apply_peaking(samples, sr, 3100.0, 1.8, 0.90);
+            // 5. 8600 Hz +1.2 dB air + 13800 Hz Butterworth lowpass.
+            if sample_rate > 24_000 {
+                apply_peaking(samples, sr, 8600.0, 1.2, 0.75);
+                let w0 = std::f64::consts::TAU * 13_800.0 / sr;
+                let c = w0.cos();
+                let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+                apply_biquad_in_place(
+                    samples,
+                    (1.0 - c) * 0.5,
+                    1.0 - c,
+                    (1.0 - c) * 0.5,
+                    1.0 + alpha,
+                    -2.0 * c,
+                    1.0 - alpha,
+                );
+            }
+        }
+        VoiceDspProfile::WarmRadio => {
+            // 1. 80 Hz Butterworth highpass: tight broadcast low-end, zero rumble.
+            {
+                let w0 = std::f64::consts::TAU * 80.0 / sr;
+                let c = w0.cos();
+                let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+                apply_biquad_in_place(
+                    samples,
+                    (1.0 + c) * 0.5,
+                    -(1.0 + c),
+                    (1.0 + c) * 0.5,
+                    1.0 + alpha,
+                    -2.0 * c,
+                    1.0 - alpha,
+                );
+            }
+            // 2. 125 Hz +3.4 dB peaking (Q=0.85): deep close-mic RE20/SM7B proximity chest resonance.
+            apply_peaking(samples, sr, 125.0, 3.4, 0.85);
+            // 3. 340 Hz -3.1 dB peaking (Q=1.15): scoops out boxy/cardboard low-mids.
+            apply_peaking(samples, sr, 340.0, -3.1, 1.15);
+            // 4. 3500 Hz +3.1 dB peaking (Q=0.88): crisp, balanced studio mic presence.
+            apply_peaking(samples, sr, 3500.0, 3.1, 0.88);
+            // 5. 7200 Hz -0.8 dB peaking (Q=2.20): surgical narrow sibilance control.
+            apply_peaking(samples, sr, 7200.0, -0.8, 2.20);
+            // 6. 10500 Hz +2.4 dB glossy studio air + 15500 Hz Butterworth lowpass.
+            if sample_rate > 24_000 {
+                apply_peaking(samples, sr, 10_500.0, 2.4, 0.70);
+                let w0 = std::f64::consts::TAU * 15_500.0 / sr;
+                let c = w0.cos();
+                let alpha = w0.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+                apply_biquad_in_place(
+                    samples,
+                    (1.0 - c) * 0.5,
+                    1.0 - c,
+                    (1.0 - c) * 0.5,
+                    1.0 + alpha,
+                    -2.0 * c,
+                    1.0 - alpha,
+                );
+            }
+        }
     }
 }
 
 /// Broadcast-grade studio voice processor matching `prepareDjVoiceSamples` in `SC Trueshuffle.js`.
 /// Trims silence, removes DC offset, Kaiser 2x upsamples 24 kHz -> 48 kHz, applies 5-stage vocal EQ,
-/// runs a 2.8:1 vocal leveler with gated active-speech RMS makeup, soft limits, and adds cosine fades.
+/// runs a vocal leveler with gated active-speech RMS makeup, soft limits, and adds cosine fades.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn prepare_dj_voice_samples(raw_samples: &[f32], sample_rate: u32) -> Option<(Vec<f32>, u32)> {
+    prepare_dj_voice_samples_with_profile(raw_samples, sample_rate, VoiceDspProfile::Standard)
+}
+
+pub fn prepare_dj_voice_samples_with_profile(
+    raw_samples: &[f32],
+    sample_rate: u32,
+    profile: VoiceDspProfile,
+) -> Option<(Vec<f32>, u32)> {
     if raw_samples.len() < 64 {
         return None;
     }
@@ -158,7 +218,7 @@ pub fn prepare_dj_voice_samples(raw_samples: &[f32], sample_rate: u32) -> Option
         (base, rate)
     };
 
-    apply_studio_vocal_eq(&mut out, out_rate);
+    apply_studio_vocal_eq(&mut out, out_rate, profile);
 
     let mut eq_peak = 0.0_f32;
     for &s in &out {
@@ -176,10 +236,13 @@ pub fn prepare_dj_voice_samples(raw_samples: &[f32], sample_rate: u32) -> Option
     } else {
         1.0
     };
-    let att_coeff = (-1.0_f32 / ((out_rate as f32 * 0.004).max(1.0))).exp();
-    let rel_coeff = (-1.0_f32 / ((out_rate as f32 * 0.085).max(1.0))).exp();
-    let comp_thresh = 0.20_f32;
-    let comp_slope = 1.0 - (1.0 / 2.8_f32);
+    let (att_secs, rel_secs, comp_thresh, comp_ratio, target_rms) = match profile {
+        VoiceDspProfile::Standard => (0.004_f32, 0.085_f32, 0.20_f32, 2.8_f32, 0.27_f32),
+        VoiceDspProfile::WarmRadio => (0.0025_f32, 0.060_f32, 0.145_f32, 3.8_f32, 0.295_f32),
+    };
+    let att_coeff = (-1.0_f32 / ((out_rate as f32 * att_secs).max(1.0))).exp();
+    let rel_coeff = (-1.0_f32 / ((out_rate as f32 * rel_secs).max(1.0))).exp();
+    let comp_slope = 1.0 - (1.0 / comp_ratio);
     let mut env = 0.0_f32;
     let mut active_sq = 0.0_f64;
     let mut active_cnt = 0usize;
@@ -215,13 +278,17 @@ pub fn prepare_dj_voice_samples(raw_samples: &[f32], sample_rate: u32) -> Option
         (total_sq / out_len.max(1) as f64).sqrt() as f32
     };
     let makeup_gain = if measured_rms > 0.01 {
-        (0.27 / measured_rms).clamp(0.85, 2.85)
+        (target_rms / measured_rms).clamp(0.85, 2.85)
     } else {
         1.0
     };
 
     for s in &mut out {
         let mut v = *s * makeup_gain;
+        if profile == VoiceDspProfile::WarmRadio {
+            let sat = (v * 1.45_f32).tanh() / 1.45_f32.tanh();
+            v = 0.75 * v + 0.25 * sat;
+        }
         let abs = v.abs();
         if abs > 0.80 {
             let sign = if v < 0.0 { -1.0 } else { 1.0 };
@@ -301,5 +368,58 @@ mod tests {
     fn dsp_rejects_silence() {
         let silent = vec![0.0_f32; 2048];
         assert!(prepare_dj_voice_samples(&silent, 24_000).is_none());
+    }
+
+    #[test]
+    fn warm_radio_profile_processes_24k_and_44k_cleanly_with_low_warmth() {
+        let sine = |sr: u32, freq_hz: f32, amp: f32, secs: f32| -> Vec<f32> {
+            let n = (sr as f32 * secs) as usize;
+            (0..n)
+                .map(|i| (std::f32::consts::TAU * freq_hz * i as f32 / sr as f32).sin() * amp)
+                .collect()
+        };
+        let rms_mid = |samples: &[f32]| -> f64 {
+            let start = samples.len() / 4;
+            let end = samples.len() * 3 / 4;
+            let slice = &samples[start..end];
+            (slice.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / slice.len().max(1) as f64)
+                .sqrt()
+        };
+
+        let raw_24k = sine(24_000, 155.0, 0.5, 0.4);
+        let (out_48k, sr_48k) =
+            prepare_dj_voice_samples_with_profile(&raw_24k, 24_000, VoiceDspProfile::WarmRadio)
+                .expect("24k WarmRadio output");
+        assert_eq!(sr_48k, 48_000);
+        assert!(out_48k.iter().all(|s| s.is_finite() && s.abs() <= 0.98));
+        assert_eq!(out_48k[0], 0.0);
+        assert_eq!(*out_48k.last().unwrap(), 0.0);
+
+        let raw_44k = sine(44_100, 155.0, 0.5, 0.4);
+        let (out_44k, sr_44k) =
+            prepare_dj_voice_samples_with_profile(&raw_44k, 44_100, VoiceDspProfile::WarmRadio)
+                .expect("44.1k WarmRadio output");
+        assert_eq!(sr_44k, 44_100);
+        assert!(out_44k.iter().all(|s| s.is_finite() && s.abs() <= 0.98));
+        assert_eq!(out_44k[0], 0.0);
+        assert_eq!(*out_44k.last().unwrap(), 0.0);
+
+        // Verify studio EQ shape: proximity boost at 125 Hz & presence at 3.5 kHz vs scooped 340 Hz.
+        let mut eq_125 = sine(44_100, 125.0, 0.3, 0.4);
+        let mut eq_340 = sine(44_100, 340.0, 0.3, 0.4);
+        let mut eq_3500 = sine(44_100, 3500.0, 0.3, 0.4);
+        apply_studio_vocal_eq(&mut eq_125, 44_100, VoiceDspProfile::WarmRadio);
+        apply_studio_vocal_eq(&mut eq_340, 44_100, VoiceDspProfile::WarmRadio);
+        apply_studio_vocal_eq(&mut eq_3500, 44_100, VoiceDspProfile::WarmRadio);
+        let low_ratio = rms_mid(&eq_125) / rms_mid(&eq_340).max(1e-9);
+        let pres_ratio = rms_mid(&eq_3500) / rms_mid(&eq_340).max(1e-9);
+        assert!(
+            low_ratio > 1.5,
+            "expected WarmRadio 125Hz/340Hz energy ratio > 1.5, got {low_ratio:.3}"
+        );
+        assert!(
+            pres_ratio > 1.5,
+            "expected WarmRadio 3500Hz/340Hz energy ratio > 1.5, got {pres_ratio:.3}"
+        );
     }
 }

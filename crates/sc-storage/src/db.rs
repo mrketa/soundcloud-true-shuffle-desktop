@@ -78,7 +78,12 @@ CREATE TABLE IF NOT EXISTS saved_mixes (
 );
 "#;
 
-const LATEST_SCHEMA_VERSION: u32 = 4;
+const SCHEMA_V5: &str = r#"
+ALTER TABLE auto_level_cache ADD COLUMN is_complete INTEGER NOT NULL DEFAULT 0;
+DELETE FROM auto_level_cache;
+"#;
+
+const LATEST_SCHEMA_VERSION: u32 = 5;
 const MAX_SAVED_MIXES: i64 = 32;
 
 pub const MAX_CACHED_TRACK_ROWS: i64 = 20_000;
@@ -154,6 +159,9 @@ impl Database {
         if current < 4 {
             tx.execute_batch(SCHEMA_V4)?;
         }
+        if current < 5 {
+            tx.execute_batch(SCHEMA_V5)?;
+        }
         if current < LATEST_SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
         }
@@ -180,6 +188,10 @@ impl Database {
             params![key, value, now_unix as i64],
         )?;
         Ok(())
+    }
+
+    pub fn has_saved_settings(&self) -> Result<bool, StorageError> {
+        Ok(self.get_kv(KV_SETTINGS)?.is_some())
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
@@ -390,26 +402,38 @@ impl Database {
     }
 
     pub fn save_auto_level(&self, stats: &AutoLevelStats) -> Result<(), StorageError> {
+        self.save_auto_level_checked(stats, true)
+    }
+
+    pub fn save_auto_level_checked(
+        &self,
+        stats: &AutoLevelStats,
+        is_complete: bool,
+    ) -> Result<(), StorageError> {
         if !stats.integrated_lufs.is_finite()
             || !stats.rms_db.is_finite()
             || !stats.peak_db.is_finite()
+            || !(-45.0..=3.0).contains(&stats.integrated_lufs)
         {
             return Ok(());
         }
         self.conn.execute(
-            "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at, is_complete)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(track_id) DO UPDATE SET
                integrated_lufs = excluded.integrated_lufs,
                rms_db = excluded.rms_db,
                peak_db = excluded.peak_db,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               is_complete = excluded.is_complete
+             WHERE excluded.is_complete >= auto_level_cache.is_complete",
             params![
                 stats.track_id as i64,
                 stats.integrated_lufs as f64,
                 stats.rms_db as f64,
                 stats.peak_db as f64,
                 stats.updated_at_unix as i64,
+                i64::from(is_complete),
             ],
         )?;
         self.prune_cache_table_if_needed("auto_level_cache", false)?;
@@ -430,7 +454,9 @@ impl Database {
                     let peak = value_to_finite_f32(r.get::<_, rusqlite::types::Value>(3)?);
                     let updated = r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64;
                     Ok(match (lufs, rms, peak) {
-                        (Some(integrated_lufs), Some(rms_db), Some(peak_db)) => {
+                        (Some(integrated_lufs), Some(rms_db), Some(peak_db))
+                            if (-45.0..=3.0).contains(&integrated_lufs) =>
+                        {
                             Some(AutoLevelStats {
                                 track_id: id,
                                 integrated_lufs,
@@ -605,14 +631,16 @@ mod tests {
     #[test]
     fn migration_is_idempotent_and_crud_roundtrips() {
         let mut db = Database::open_in_memory().unwrap();
-        assert_eq!(db.user_version().unwrap(), 4);
+        assert_eq!(db.user_version().unwrap(), 5);
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 4);
+        assert_eq!(db.user_version().unwrap(), 5);
+        assert!(!db.has_saved_settings().unwrap());
 
         let mut settings = AppSettings::default();
         settings.theme = ThemeMode::SoundCloudOrange;
         settings.volume = 0.42;
         db.save_settings(&settings, 1000).unwrap();
+        assert!(db.has_saved_settings().unwrap());
         assert_eq!(db.load_settings().unwrap(), settings);
 
         let q = QueueSnapshot {
@@ -670,7 +698,7 @@ mod tests {
 
         let mut db = Database { conn };
         db.migrate().unwrap();
-        assert_eq!(db.user_version().unwrap(), 4);
+        assert_eq!(db.user_version().unwrap(), 5);
 
         // Existing v1 rows remain intact.
         let summary = db.total_listening_summary().unwrap();
@@ -692,6 +720,39 @@ mod tests {
         assert_eq!(top[0].artist.as_deref(), Some("Artist A"));
         assert_eq!(top[1].stats.track_id, 200);
         assert_eq!(top[1].title, None);
+    }
+
+    #[test]
+    fn migrates_v4_to_v5_clearing_legacy_auto_level_cache_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        conn.execute_batch(SCHEMA_V3).unwrap();
+        conn.execute_batch(SCHEMA_V4).unwrap();
+        conn.pragma_update(None, "user_version", 4u32).unwrap();
+        conn.execute(
+            "INSERT INTO track_stats (track_id, play_count, total_played_ms, last_played_at)
+             VALUES (100, 5, 300000, 999)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv_store (key, value, updated_at) VALUES ('k1', 'v1', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
+             VALUES (100, -3.5, -6.5, 4.1, 100)",
+            [],
+        )
+        .unwrap();
+        let mut db = Database { conn };
+        db.migrate().unwrap();
+        assert_eq!(db.user_version().unwrap(), 5);
+        assert_eq!(db.load_auto_level(100).unwrap(), None);
+        assert_eq!(db.total_listening_summary().unwrap().total_plays, 5);
+        assert_eq!(db.get_kv("k1").unwrap().as_deref(), Some("v1"));
     }
 
     #[test]
@@ -726,12 +787,52 @@ mod tests {
         // Simulate corrupt text/Infinity row directly in SQLite (SQLite allows text/Inf in NOT NULL REAL columns).
         db.conn()
             .execute(
-                "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at)
-                 VALUES (88, 9e999, 'corrupt', -1.0, 100)",
+                "INSERT INTO auto_level_cache (track_id, integrated_lufs, rms_db, peak_db, updated_at, is_complete)
+                 VALUES (88, 9e999, 'corrupt', -1.0, 100, 1)",
                 [],
             )
             .unwrap();
         assert_eq!(db.load_auto_level(88).unwrap(), None);
+
+        // Out-of-range loudness (-60 LUFS) is rejected on both save and load.
+        let too_quiet = AutoLevelStats {
+            track_id: 89,
+            integrated_lufs: -60.0,
+            rms_db: -63.0,
+            peak_db: -30.0,
+            updated_at_unix: 100,
+        };
+        db.save_auto_level_checked(&too_quiet, true).unwrap();
+        assert_eq!(db.load_auto_level(89).unwrap(), None);
+
+        // Partial measurements must never overwrite complete measurements, while complete upgrades partial.
+        let partial = AutoLevelStats {
+            track_id: 90,
+            integrated_lufs: -18.0,
+            rms_db: -21.0,
+            peak_db: -2.0,
+            updated_at_unix: 10,
+        };
+        let complete = AutoLevelStats {
+            track_id: 90,
+            integrated_lufs: -9.5,
+            rms_db: -12.5,
+            peak_db: -0.2,
+            updated_at_unix: 20,
+        };
+        let late_partial = AutoLevelStats {
+            track_id: 90,
+            integrated_lufs: -22.0,
+            rms_db: -25.0,
+            peak_db: -5.0,
+            updated_at_unix: 30,
+        };
+        db.save_auto_level_checked(&partial, false).unwrap();
+        assert_eq!(db.load_auto_level(90).unwrap(), Some(partial));
+        db.save_auto_level_checked(&complete, true).unwrap();
+        assert_eq!(db.load_auto_level(90).unwrap(), Some(complete));
+        db.save_auto_level_checked(&late_partial, false).unwrap();
+        assert_eq!(db.load_auto_level(90).unwrap(), Some(complete));
 
         // usize::MAX limit must clamp to i64::MAX without wrapping negative.
         db.record_track_play(1, 1000, 10).unwrap();
@@ -801,7 +902,7 @@ mod tests {
         let err = future_db.migrate().unwrap_err();
         assert!(matches!(
             err,
-            StorageError::UnsupportedSchemaVersion { found: 5, supported: 4 }
+            StorageError::UnsupportedSchemaVersion { found: 6, supported: 5 }
         ));
 
         let db = Database::open_in_memory().unwrap();

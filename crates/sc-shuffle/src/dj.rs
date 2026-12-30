@@ -315,6 +315,40 @@ fn transition_score(
     score
 }
 
+/// Greedily orders `tracks` in-place (preserving `tracks[0]` as anchor) for harmonic/BPM flow,
+/// genre continuity, and avoiding back-to-back same-artist plays.
+pub fn sort_tracks_for_dj(tracks: &mut Vec<Track>, archetype: DjArchetype) {
+    if tracks.len() <= 2 {
+        return;
+    }
+    let mut remaining = tracks.split_off(1);
+    let mut prev_profile = TrackMusicalProfile::from_track(&tracks[0]);
+    let mut profiles: std::collections::HashMap<u64, TrackMusicalProfile> =
+        std::collections::HashMap::with_capacity(remaining.len());
+    for tr in &remaining {
+        profiles.insert(tr.id, TrackMusicalProfile::from_track(tr));
+    }
+    while !remaining.is_empty() {
+        let mut best_pos = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for (pos, cand) in remaining.iter().enumerate() {
+            let s = profiles
+                .get(&cand.id)
+                .map(|p| transition_score(&prev_profile, p, archetype))
+                .unwrap_or(0.0);
+            if s > best_score {
+                best_score = s;
+                best_pos = pos;
+            }
+        }
+        let chosen = remaining.swap_remove(best_pos);
+        if let Some(p) = profiles.get(&chosen.id) {
+            prev_profile = p.clone();
+        }
+        tracks.push(chosen);
+    }
+}
+
 impl TrueShuffleQueue {
     /// Greedily optimizes upcoming tracks (after the pinned current track and FIFO Play-Next slots)
     /// for harmonic/BPM flow, genre continuity, and avoiding back-to-back same-artist plays.

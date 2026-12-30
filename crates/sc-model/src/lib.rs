@@ -14,9 +14,9 @@ pub use playlist::{
     extract_system_playlist_urn,
 };
 pub use settings::{
-    AppLanguage, AppSettings, BlocklistEntry, BlocklistKind, DrmPolicy, ListeningSummary,
-    QueueSnapshot, SavedMix, SavedMixSource, SavedMixSourceKind, ThemeMode, TopTrackStat,
-    TrackPlayStats,
+    AppLanguage, AppSettings, AutoLevelTarget, BlocklistEntry, BlocklistKind, DrmPolicy,
+    ListeningSummary, QueueSnapshot, SavedMix, SavedMixSource, SavedMixSourceKind, ThemeMode,
+    TopTrackStat, TrackPlayStats,
 };
 pub use track::{
     ParsedTrackTitle, ResolvedStream, StreamEncryption, StreamPreference, Track, TrackMedia,

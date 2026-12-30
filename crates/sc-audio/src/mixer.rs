@@ -6,7 +6,7 @@ use rtrb::{Consumer, Producer};
 use sc_model::{CrossfadeCurve, DeckId};
 
 use crate::dsp::{
-    AntiClickRamp, FiveBandEq, StereoReverb, clamp_finite, cubic_hermite,
+    AntiClickRamp, FiveBandEq, SafetyLimiter, StereoReverb, clamp_finite, cubic_hermite,
     evaluate_crossfade_gains, soft_clip,
 };
 
@@ -63,6 +63,12 @@ pub enum MixerCommand {
     SetDeckGain {
         deck: DeckId,
         gain: f32,
+    },
+    SetDeckAutoLevelGain {
+        deck: DeckId,
+        generation: u64,
+        gain: f32,
+        ramp_ms: u32,
     },
     SetPlaybackSpeed(f32),
     SetReverb {
@@ -131,7 +137,7 @@ const UNITY_FRAC_SLEW: f64 = 0.002;
 
 struct DeckSlot {
     consumer: Option<Consumer<f32>>,
-    gain_multiplier: f32,
+    auto_level_ramp: AntiClickRamp,
     env: AntiClickRamp,
     generation: u64,
     hist_l: [f32; 4],
@@ -150,7 +156,7 @@ impl DeckSlot {
     fn empty() -> Self {
         Self {
             consumer: None,
-            gain_multiplier: 1.0,
+            auto_level_ramp: AntiClickRamp::new(1.0),
             env: AntiClickRamp::new(0.0),
             generation: 0,
             hist_l: [0.0; 4],
@@ -219,7 +225,7 @@ impl DeckSlot {
                     (s1[0], s2[0])
                 };
                 chunk.commit_all();
-                (l * self.gain_multiplier, r * self.gain_multiplier, true)
+                (l, r, true)
             }
             Err(_) => {
                 if !cons.is_abandoned() {
@@ -450,6 +456,7 @@ pub struct DualDeckMixer {
     speed_ramp: AntiClickRamp,
     eq: FiveBandEq,
     reverb: StereoReverb,
+    limiter: SafetyLimiter,
     crossfade_active: bool,
     crossfade_curve: CrossfadeCurve,
     crossfade_cursor: u64,
@@ -500,6 +507,7 @@ impl DualDeckMixer {
             speed_ramp: AntiClickRamp::new(1.0),
             eq: FiveBandEq::new(sr),
             reverb: StereoReverb::new(sr),
+            limiter: SafetyLimiter::new(sr),
             crossfade_active: false,
             crossfade_curve: CrossfadeCurve::Smooth,
             crossfade_cursor: 0,
@@ -530,12 +538,14 @@ impl DualDeckMixer {
             ((self.duck_release_secs * self.sample_rate as f32).round() as usize).max(16);
         self.eq.set_sample_rate(self.sample_rate);
         self.reverb.set_sample_rate(self.sample_rate);
+        self.limiter.set_sample_rate(self.sample_rate);
     }
 
     #[inline]
     fn reset_dsp_states(&mut self) {
         self.reverb.clear();
         self.eq.reset_state();
+        self.limiter.reset();
     }
 
     #[inline]
@@ -577,7 +587,8 @@ impl DualDeckMixer {
                     self.retire_consumer(old);
                     let slot = self.slot_mut(deck);
                     slot.reset_varispeed();
-                    slot.gain_multiplier = clamp_finite(auto_level_gain, 0.1, 4.0, 1.0);
+                    slot.auto_level_ramp
+                        .set_immediate(clamp_finite(auto_level_gain, 0.1, 4.0, 1.0));
                     slot.generation = generation;
                     if make_active {
                         self.active_deck = deck;
@@ -834,7 +845,27 @@ impl DualDeckMixer {
                     self.eq.apply_raw(enabled, bands_db);
                 }
                 MixerCommand::SetDeckGain { deck, gain } => {
-                    self.slot_mut(deck).gain_multiplier = clamp_finite(gain, 0.1, 4.0, 1.0);
+                    self.slot_mut(deck)
+                        .auto_level_ramp
+                        .set_immediate(clamp_finite(gain, 0.1, 4.0, 1.0));
+                }
+                MixerCommand::SetDeckAutoLevelGain {
+                    deck,
+                    generation,
+                    gain,
+                    ramp_ms,
+                } => {
+                    let sr = self.sample_rate;
+                    let slot = self.slot_mut(deck);
+                    if generation == 0 || slot.generation == generation {
+                        let target = clamp_finite(gain, 0.1, 4.0, 1.0);
+                        let frames = ((sr as u64 * ramp_ms as u64) / 1000) as usize;
+                        if frames == 0 {
+                            slot.auto_level_ramp.set_immediate(target);
+                        } else {
+                            slot.auto_level_ramp.ramp_to(target, frames);
+                        }
+                    }
                 }
                 MixerCommand::SetPlaybackSpeed(speed) => {
                     let clean = clamp_finite(speed, 0.5, 1.75, 1.0);
@@ -1051,18 +1082,22 @@ impl DualDeckMixer {
         let (mut l, mut r) = if self.crossfade_active {
             let progress = (self.crossfade_cursor as f32 / self.crossfade_total.max(1) as f32).min(1.0);
             let (g_out, g_in) = evaluate_crossfade_gains(&self.crossfade_curve, progress);
-            let (out_l, out_r, in_l, in_r, in_consumed) = match self.active_deck {
+            let (out_l, out_r, out_ag, in_l, in_r, in_ag, in_consumed) = match self.active_deck {
                 DeckId::A => {
                     let (al, ar, _) = self.deck_a.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    let a_ag = self.deck_a.auto_level_ramp.next_value();
                     let (bl, br, bc) =
                         self.deck_b.pop_stereo_varispeed(speed, &mut batch.underruns);
-                    (al, ar, bl, br, bc)
+                    let b_ag = self.deck_b.auto_level_ramp.next_value();
+                    (al, ar, a_ag, bl, br, b_ag, bc)
                 }
                 DeckId::B => {
                     let (bl, br, _) = self.deck_b.pop_stereo_varispeed(speed, &mut batch.underruns);
+                    let b_ag = self.deck_b.auto_level_ramp.next_value();
                     let (al, ar, ac) =
                         self.deck_a.pop_stereo_varispeed(speed, &mut batch.underruns);
-                    (bl, br, al, ar, ac)
+                    let a_ag = self.deck_a.auto_level_ramp.next_value();
+                    (bl, br, b_ag, al, ar, a_ag, ac)
                 }
             };
             self.crossfade_cursor += 1;
@@ -1091,23 +1126,41 @@ impl DualDeckMixer {
                 batch.active_frames_delta = 0;
                 batch.active_deck_drained = Some(false);
             }
-            (out_l * g_out + in_l * g_in, out_r * g_out + in_r * g_in)
+            (
+                out_l * out_ag * g_out + in_l * in_ag * g_in,
+                out_r * out_ag * g_out + in_r * in_ag * g_in,
+            )
         } else {
-            let (mut al, mut ar, consumed, env_g, is_drained) = match self.active_deck {
+            let (mut al, mut ar, consumed, env_g, auto_g, is_drained) = match self.active_deck {
                 DeckId::A => {
                     let (x, y, c) = self.deck_a.pop_stereo_varispeed(speed, &mut batch.underruns);
-                    (x, y, c, self.deck_a.env.next_value(), self.deck_a.is_drained())
+                    (
+                        x,
+                        y,
+                        c,
+                        self.deck_a.env.next_value(),
+                        self.deck_a.auto_level_ramp.next_value(),
+                        self.deck_a.is_drained(),
+                    )
                 }
                 DeckId::B => {
                     let (x, y, c) = self.deck_b.pop_stereo_varispeed(speed, &mut batch.underruns);
-                    (x, y, c, self.deck_b.env.next_value(), self.deck_b.is_drained())
+                    (
+                        x,
+                        y,
+                        c,
+                        self.deck_b.env.next_value(),
+                        self.deck_b.auto_level_ramp.next_value(),
+                        self.deck_b.is_drained(),
+                    )
                 }
             };
             if self.playing && matches!(self.solo_fade, SoloFade::None) && !self.preempt_pending {
                 batch.active_deck_drained = Some(is_drained);
             }
-            al *= env_g;
-            ar *= env_g;
+            let combined_g = env_g * auto_g;
+            al *= combined_g;
+            ar *= combined_g;
             let mut finished_fade_out = false;
             match &mut self.solo_fade {
                 SoloFade::None => {}
@@ -1185,8 +1238,12 @@ impl DualDeckMixer {
         (l, r) = self.reverb.process_stereo(l, r);
         let music_gain = master * duck;
         batch.output_frames += 1;
-        let out_l = soft_clip((l * music_gain + voice_sample) * vol);
-        let out_r = soft_clip((r * music_gain + voice_sample) * vol);
+        let (lim_l, lim_r) = self.limiter.process_stereo(
+            (l * music_gain + voice_sample) * vol,
+            (r * music_gain + voice_sample) * vol,
+        );
+        let out_l = soft_clip(lim_l);
+        let out_r = soft_clip(lim_r);
         batch.observe_output(out_l, out_r);
         (out_l, out_r)
     }

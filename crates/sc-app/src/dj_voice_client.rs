@@ -2,8 +2,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -67,17 +66,28 @@ enum VoiceEvent {
 struct SharedVoiceState {
     status: Option<DjVoiceStatus>,
     last_error: Option<String>,
+    last_ready_detail: Option<String>,
+    last_was_downloading: bool,
+    last_utterance_error: Option<String>,
     latest_audio: Option<DjVoiceAudioClip>,
     exited: bool,
 }
 
+#[derive(Default)]
+struct VoiceMailbox {
+    pending_synth: Option<String>,
+    quit: bool,
+    closed: bool,
+}
+
 pub struct DjVoiceClient {
     child: Option<Child>,
-    stdin_tx: Option<SyncSender<String>>,
+    mailbox: Option<Arc<(Mutex<VoiceMailbox>, Condvar)>>,
     stdin_handle: Option<JoinHandle<()>>,
     reader_handle: Option<JoinHandle<()>>,
     state: Arc<Mutex<SharedVoiceState>>,
     exited: Arc<AtomicBool>,
+    has_been_ready: Arc<AtomicBool>,
     active_model: Option<DjVoiceModel>,
     next_id: u64,
     latest_wanted_id: Arc<AtomicU64>,
@@ -93,11 +103,12 @@ impl DjVoiceClient {
     pub fn new() -> Self {
         Self {
             child: None,
-            stdin_tx: None,
+            mailbox: None,
             stdin_handle: None,
             reader_handle: None,
             state: Arc::new(Mutex::new(SharedVoiceState::default())),
             exited: Arc::new(AtomicBool::new(true)),
+            has_been_ready: Arc::new(AtomicBool::new(false)),
             active_model: None,
             next_id: 1,
             latest_wanted_id: Arc::new(AtomicU64::new(0)),
@@ -106,6 +117,17 @@ impl DjVoiceClient {
 
     pub fn is_running(&self) -> bool {
         self.child.is_some() && !self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn has_been_ready(&self) -> bool {
+        self.has_been_ready.load(Ordering::Acquire)
+    }
+
+    pub fn take_utterance_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut g| g.last_utterance_error.take())
     }
 
     pub fn ensure_started(&mut self, cache_dir: &Path, model: DjVoiceModel) -> Result<(), String> {
@@ -192,24 +214,65 @@ impl DjVoiceClient {
                 });
         }
 
-        let (stdin_tx, stdin_handle) = if let Some(mut stdin_pipe) = stdin {
-            let (tx, rx) = mpsc::sync_channel::<String>(4);
+        let exited = Arc::new(AtomicBool::new(false));
+        let has_been_ready = Arc::new(AtomicBool::new(false));
+
+        let (mailbox, stdin_handle) = if let Some(mut stdin_pipe) = stdin {
+            let mb = Arc::new((Mutex::new(VoiceMailbox::default()), Condvar::new()));
+            let mb_t = Arc::clone(&mb);
+            let exited_stdin = Arc::clone(&exited);
             match std::thread::Builder::new()
                 .name("sc-dj-voice-stdin".to_string())
                 .spawn(move || {
-                    for line in rx {
-                        if writeln!(stdin_pipe, "{line}").is_err() || stdin_pipe.flush().is_err() {
+                    loop {
+                        let next_cmd = {
+                            let (lock, cvar) = &*mb_t;
+                            let Ok(mut m) = lock.lock() else {
+                                break;
+                            };
+                            while m.pending_synth.is_none() && !m.quit && !m.closed {
+                                match cvar.wait(m) {
+                                    Ok(guard) => m = guard,
+                                    Err(_) => return,
+                                }
+                            }
+                            if m.quit {
+                                m.closed = true;
+                                m.pending_synth = None;
+                                if let Ok(json) = serde_json::to_string(&VoiceCmd::Quit) {
+                                    let _ = writeln!(stdin_pipe, "{json}");
+                                    let _ = stdin_pipe.flush();
+                                }
+                                break;
+                            }
+                            if m.closed {
+                                break;
+                            }
+                            m.pending_synth.take()
+                        };
+                        if let Some(line) = next_cmd
+                            && (writeln!(stdin_pipe, "{line}").is_err()
+                                || stdin_pipe.flush().is_err())
+                        {
+                            let (lock, cvar) = &*mb_t;
+                            if let Ok(mut m) = lock.lock() {
+                                m.closed = true;
+                                m.pending_synth = None;
+                                cvar.notify_all();
+                            }
+                            exited_stdin.store(true, Ordering::Release);
                             break;
                         }
                     }
                 }) {
-                Ok(h) => (Some(tx), Some(h)),
+                Ok(h) => (Some(mb), Some(h)),
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     self.exited.store(true, Ordering::Release);
+                    self.has_been_ready.store(false, Ordering::Release);
                     self.child = None;
-                    self.stdin_tx = None;
+                    self.mailbox = None;
                     self.stdin_handle = None;
                     self.reader_handle = None;
                     self.active_model = None;
@@ -223,13 +286,16 @@ impl DjVoiceClient {
         let shared = Arc::new(Mutex::new(SharedVoiceState {
             status: Some(DjVoiceStatus::Starting),
             last_error: None,
+            last_ready_detail: None,
+            last_was_downloading: false,
+            last_utterance_error: None,
             latest_audio: None,
             exited: false,
         }));
-        let exited = Arc::new(AtomicBool::new(false));
         let wanted_id_t = Arc::clone(&self.latest_wanted_id);
         let shared_t = Arc::clone(&shared);
         let exited_t = Arc::clone(&exited);
+        let has_been_ready_t = Arc::clone(&has_been_ready);
 
         let reader_handle = if let Some(out) = stdout {
             match std::thread::Builder::new()
@@ -247,64 +313,7 @@ impl DjVoiceClient {
                         let Ok(ev) = serde_json::from_str::<VoiceEvent>(trimmed) else {
                             continue;
                         };
-                        match ev {
-                            VoiceEvent::Status {
-                                status,
-                                progress,
-                                detail,
-                            } => {
-                                let mapped = match status.as_str() {
-                                    "downloading" => DjVoiceStatus::Downloading {
-                                        progress: progress.min(100),
-                                        detail,
-                                    },
-                                    "loading" => DjVoiceStatus::Loading { detail },
-                                    "ready" => DjVoiceStatus::Ready { detail },
-                                    "starting" => DjVoiceStatus::Starting,
-                                    _ => continue,
-                                };
-                                if let Ok(mut g) = shared_t.lock() {
-                                    if matches!(mapped, DjVoiceStatus::Ready { .. }) {
-                                        g.last_error = None;
-                                    }
-                                    g.status = Some(mapped);
-                                }
-                            }
-                            VoiceEvent::Audio {
-                                id,
-                                sample_rate,
-                                pcm_i16_b64,
-                            } => {
-                                // Skip expensive base64 decoding for stale or cancelled utterances.
-                                if id != wanted_id_t.load(Ordering::Acquire) {
-                                    continue;
-                                }
-                                let mono_f32 = decode_i16_b64(&pcm_i16_b64);
-                                if !mono_f32.is_empty()
-                                    && id == wanted_id_t.load(Ordering::Acquire)
-                                    && let Ok(mut g) = shared_t.lock()
-                                {
-                                    g.latest_audio = Some(DjVoiceAudioClip {
-                                        id,
-                                        sample_rate,
-                                        mono_f32,
-                                    });
-                                }
-                            }
-                            VoiceEvent::Error { id, message } => {
-                                crate::diagnostics::error(
-                                    "dj-voice",
-                                    format!("id={id}: {message}"),
-                                );
-                                // Per-utterance errors (id != 0) leave the engine Ready.
-                                if id == 0
-                                    && let Ok(mut g) = shared_t.lock()
-                                {
-                                    g.last_error = Some(message.clone());
-                                    g.status = Some(DjVoiceStatus::Error(message));
-                                }
-                            }
-                        }
+                        handle_voice_event(ev, &wanted_id_t, &has_been_ready_t, &shared_t);
                     }
                     exited_t.store(true, Ordering::Release);
                     if let Ok(mut g) = shared_t.lock() {
@@ -313,16 +322,26 @@ impl DjVoiceClient {
                 }) {
                 Ok(h) => Some(h),
                 Err(err) => {
-                    drop(stdin_tx);
+                    if let Some(mb) = mailbox {
+                        let (lock, cvar) = &*mb;
+                        if let Ok(mut m) = lock.lock() {
+                            m.pending_synth = None;
+                            m.quit = true;
+                            m.closed = true;
+                            cvar.notify_all();
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = stdin_handle {
                         let _ = h.join();
                     }
                     exited.store(true, Ordering::Release);
+                    has_been_ready.store(false, Ordering::Release);
                     self.exited = exited;
+                    self.has_been_ready = has_been_ready;
                     self.child = None;
-                    self.stdin_tx = None;
+                    self.mailbox = None;
                     self.stdin_handle = None;
                     self.reader_handle = None;
                     self.active_model = None;
@@ -335,8 +354,9 @@ impl DjVoiceClient {
 
         self.state = shared;
         self.exited = exited;
+        self.has_been_ready = has_been_ready;
         self.child = Some(child);
-        self.stdin_tx = stdin_tx;
+        self.mailbox = mailbox;
         self.stdin_handle = stdin_handle;
         self.reader_handle = reader_handle;
         self.active_model = Some(model);
@@ -354,23 +374,26 @@ impl DjVoiceClient {
         };
         let json = serde_json::to_string(&cmd).ok()?;
         let prev_wanted = self.latest_wanted_id.swap(id, Ordering::AcqRel);
-        let Some(tx) = self.stdin_tx.as_ref() else {
+        let Some(mb) = self.mailbox.as_ref() else {
             self.latest_wanted_id.store(prev_wanted, Ordering::Release);
             return None;
         };
-        match tx.try_send(json) {
-            Ok(()) => Some(id),
-            Err(TrySendError::Full(_)) => {
-                self.latest_wanted_id.store(prev_wanted, Ordering::Release);
-                None
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.stdin_tx = None;
-                self.exited.store(true, Ordering::Release);
-                self.latest_wanted_id.store(prev_wanted, Ordering::Release);
-                None
-            }
+        let (lock, cvar) = &**mb;
+        let Ok(mut m) = lock.lock() else {
+            self.latest_wanted_id.store(prev_wanted, Ordering::Release);
+            return None;
+        };
+        if m.closed || m.quit {
+            drop(m);
+            self.mailbox = None;
+            self.exited.store(true, Ordering::Release);
+            self.latest_wanted_id.store(prev_wanted, Ordering::Release);
+            return None;
         }
+        // Coalesce any unsent preview so rapid voice switching plays the latest selection immediately.
+        m.pending_synth = Some(json);
+        cvar.notify_one();
+        Some(id)
     }
 
     pub fn cancel_pending(&mut self) {
@@ -457,11 +480,14 @@ impl DjVoiceClient {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(tx) = self.stdin_tx.take() {
-            if let Ok(json) = serde_json::to_string(&VoiceCmd::Quit) {
-                let _ = tx.try_send(json);
+        if let Some(mb) = self.mailbox.take() {
+            let (lock, cvar) = &*mb;
+            if let Ok(mut m) = lock.lock() {
+                m.pending_synth = None;
+                m.quit = true;
+                m.closed = true;
+                cvar.notify_all();
             }
-            drop(tx);
         }
         let child = self.child.take();
         let reader = self.reader_handle.take();
@@ -496,14 +522,120 @@ impl DjVoiceClient {
         }
         self.active_model = None;
         self.exited.store(true, Ordering::Release);
+        self.has_been_ready.store(false, Ordering::Release);
         let cancel_id = self.next_id;
         self.next_id += 1;
         self.latest_wanted_id.store(cancel_id, Ordering::Release);
         if let Ok(mut g) = self.state.lock() {
             g.status = None;
             g.last_error = None;
+            g.last_ready_detail = None;
+            g.last_was_downloading = false;
+            g.last_utterance_error = None;
             g.latest_audio = None;
             g.exited = true;
+        }
+    }
+}
+
+fn handle_voice_event(
+    ev: VoiceEvent,
+    wanted_id_t: &AtomicU64,
+    has_been_ready_t: &AtomicBool,
+    shared_t: &Mutex<SharedVoiceState>,
+) {
+    match ev {
+        VoiceEvent::Status {
+            status,
+            progress,
+            detail,
+        } => {
+            let mapped = match status.as_str() {
+                "downloading" => DjVoiceStatus::Downloading {
+                    progress: progress.min(100),
+                    detail,
+                },
+                "loading" => DjVoiceStatus::Loading { detail },
+                "ready" => DjVoiceStatus::Ready { detail },
+                "starting" => DjVoiceStatus::Starting,
+                _ => return,
+            };
+            if let Ok(mut g) = shared_t.lock() {
+                match &mapped {
+                    DjVoiceStatus::Ready { detail } => {
+                        g.last_error = None;
+                        g.last_ready_detail = Some(detail.clone());
+                        g.last_was_downloading = false;
+                        has_been_ready_t.store(true, Ordering::Release);
+                    }
+                    DjVoiceStatus::Downloading { .. } => {
+                        g.last_was_downloading = true;
+                    }
+                    DjVoiceStatus::Starting | DjVoiceStatus::Loading { .. } => {
+                        g.last_was_downloading = false;
+                    }
+                    _ => {}
+                }
+                g.status = Some(mapped);
+            }
+        }
+        VoiceEvent::Audio {
+            id,
+            sample_rate,
+            pcm_i16_b64,
+        } => {
+            let is_wanted = id == wanted_id_t.load(Ordering::Acquire);
+            if !is_wanted {
+                if let Ok(mut g) = shared_t.lock()
+                    && g.last_was_downloading
+                {
+                    let detail = g
+                        .last_ready_detail
+                        .clone()
+                        .unwrap_or_else(|| "Voice engine ready".to_string());
+                    g.last_was_downloading = false;
+                    g.status = Some(DjVoiceStatus::Ready { detail });
+                }
+                return;
+            }
+            let mono_f32 = decode_i16_b64(&pcm_i16_b64);
+            if let Ok(mut g) = shared_t.lock() {
+                if g.last_was_downloading {
+                    let detail = g
+                        .last_ready_detail
+                        .clone()
+                        .unwrap_or_else(|| "Voice engine ready".to_string());
+                    g.last_was_downloading = false;
+                    g.status = Some(DjVoiceStatus::Ready { detail });
+                }
+                if !mono_f32.is_empty() && id == wanted_id_t.load(Ordering::Acquire) {
+                    g.latest_audio = Some(DjVoiceAudioClip {
+                        id,
+                        sample_rate,
+                        mono_f32,
+                    });
+                }
+            }
+        }
+        VoiceEvent::Error { id, message } => {
+            crate::diagnostics::error("dj-voice", format!("id={id}: {message}"));
+            if let Ok(mut g) = shared_t.lock() {
+                if id == 0 {
+                    g.last_error = Some(message.clone());
+                    g.last_was_downloading = false;
+                    g.status = Some(DjVoiceStatus::Error(message));
+                } else {
+                    g.last_utterance_error = Some(message);
+                    if g.last_was_downloading {
+                        let detail = g
+                            .last_ready_detail
+                            .clone()
+                            .unwrap_or_else(|| "Voice engine ready".to_string());
+                        g.last_was_downloading = false;
+                        g.status = Some(DjVoiceStatus::Ready { detail });
+                    }
+                }
+            }
         }
     }
 }
@@ -599,12 +731,32 @@ mod tests {
     fn request_synthesis_and_shutdown_are_non_blocking_on_hung_child() {
         let mut child = spawn_hung_child();
         let mut stdin_pipe = child.stdin.take().expect("stdin pipe");
-        let (tx, rx) = mpsc::sync_channel::<String>(4);
+        let mb = Arc::new((Mutex::new(VoiceMailbox::default()), Condvar::new()));
+        let mb_t = Arc::clone(&mb);
         let stdin_handle = std::thread::Builder::new()
             .name("sc-dj-voice-stdin-test".to_string())
             .spawn(move || {
-                for line in rx {
-                    if writeln!(stdin_pipe, "{line}").is_err() || stdin_pipe.flush().is_err() {
+                loop {
+                    let next_cmd = {
+                        let (lock, cvar) = &*mb_t;
+                        let Ok(mut m) = lock.lock() else {
+                            break;
+                        };
+                        while m.pending_synth.is_none() && !m.quit && !m.closed {
+                            match cvar.wait(m) {
+                                Ok(guard) => m = guard,
+                                Err(_) => return,
+                            }
+                        }
+                        if m.quit || m.closed {
+                            break;
+                        }
+                        m.pending_synth.take()
+                    };
+                    if let Some(line) = next_cmd
+                        && (writeln!(stdin_pipe, "{line}").is_err()
+                            || stdin_pipe.flush().is_err())
+                    {
                         break;
                     }
                 }
@@ -613,28 +765,26 @@ mod tests {
 
         let mut client = DjVoiceClient::new();
         client.child = Some(child);
-        client.stdin_tx = Some(tx);
+        client.mailbox = Some(mb);
         client.stdin_handle = Some(stdin_handle);
         client.exited.store(false, Ordering::Release);
 
         let text = "x".repeat(2048);
         let started = Instant::now();
-        let mut dropped = 0usize;
+        let mut last_id = None;
         for _ in 0..500 {
-            if client.request_synthesis(&text, DjVoiceId::default()).is_none() {
-                dropped += 1;
-            }
+            last_id = client.request_synthesis(&text, DjVoiceId::default());
         }
+        assert!(
+            last_id.is_some(),
+            "expected live coalescing mailbox to accept rapid requests without dropping"
+        );
         client.shutdown();
         let elapsed = started.elapsed();
 
         assert!(
             elapsed < Duration::from_secs(2),
             "expected non-blocking synthesis+shutdown < 2s, got {elapsed:?}"
-        );
-        assert!(
-            dropped > 0,
-            "expected bounded channel to drop overflowing requests on hung child"
         );
         assert!(!client.is_running());
     }
@@ -702,16 +852,69 @@ mod tests {
     #[test]
     fn disconnected_stdin_marks_client_not_running() {
         let child = spawn_hung_child();
-        let (tx, rx) = mpsc::sync_channel::<String>(4);
-        drop(rx);
+        let mb = Arc::new((
+            Mutex::new(VoiceMailbox {
+                pending_synth: None,
+                quit: false,
+                closed: true,
+            }),
+            Condvar::new(),
+        ));
         let mut client = DjVoiceClient::new();
         client.child = Some(child);
-        client.stdin_tx = Some(tx);
+        client.mailbox = Some(mb);
         client.exited.store(false, Ordering::Release);
 
         assert!(client.is_running());
         assert!(client.request_synthesis("hello", DjVoiceId::default()).is_none());
         assert!(!client.is_running());
         client.shutdown();
+    }
+
+    #[test]
+    fn utterance_error_after_downloading_recovers_ready_status_and_reports_error() {
+        let client = DjVoiceClient::new();
+        handle_voice_event(
+            VoiceEvent::Status {
+                status: "ready".to_string(),
+                progress: 100,
+                detail: "Supertonic 3 ready".to_string(),
+            },
+            &client.latest_wanted_id,
+            &client.has_been_ready,
+            &client.state,
+        );
+        assert!(client.has_been_ready());
+        handle_voice_event(
+            VoiceEvent::Status {
+                status: "downloading".to_string(),
+                progress: 42,
+                detail: "Downloading Maya Ultra voice...".to_string(),
+            },
+            &client.latest_wanted_id,
+            &client.has_been_ready,
+            &client.state,
+        );
+        handle_voice_event(
+            VoiceEvent::Error {
+                id: 5,
+                message: "network timeout".to_string(),
+            },
+            &client.latest_wanted_id,
+            &client.has_been_ready,
+            &client.state,
+        );
+        let recovered = client.state.lock().unwrap().status.clone();
+        assert_eq!(
+            recovered,
+            Some(DjVoiceStatus::Ready {
+                detail: "Supertonic 3 ready".to_string()
+            })
+        );
+        assert_eq!(
+            client.take_utterance_error(),
+            Some("network timeout".to_string())
+        );
+        assert_eq!(client.take_utterance_error(), None);
     }
 }

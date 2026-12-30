@@ -21,3 +21,4 @@ tokio.workspace = true
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
 ort.workspace = true
+unicode-normalization = "0.1"

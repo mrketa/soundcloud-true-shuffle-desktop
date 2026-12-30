@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use rtrb::Producer;
@@ -19,7 +19,7 @@ use symphonia::core::probe::Hint;
 use tokio::sync::watch;
 
 use crate::AudioError;
-use crate::dsp::RunningLevelMeter;
+use crate::dsp::{RunningLevelMeter, compute_provisional_auto_level_gain};
 use crate::hls::{
     ChannelMediaSource, ContainerKind, HlsPlan, MAX_HLS_INIT_BYTES,
     fetch_and_parse_hls_cancellable, fetch_bytes_with_retry, fetch_segment_bytes_cancellable,
@@ -35,9 +35,278 @@ const MAX_CONSECUTIVE_DEMUX_ERRORS: u32 = 8;
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 8;
 const MAX_CONSECUTIVE_RESETS: u32 = 4;
 const MAX_HLS_INIT_CACHE_ENTRIES: usize = 8;
-const AUTO_LEVEL_MIN_SECS: u64 = 15;
+const AUTO_LEVEL_COMPLETE_MIN_BLOCKS: u64 = 20;
+const AUTO_LEVEL_PARTIAL_MIN_BLOCKS: u64 = 450;
+const AUTO_LEVEL_MIN_VALID_LUFS: f32 = -45.0;
+const AUTO_LEVEL_MAX_VALID_LUFS: f32 = 3.0;
+const LIVE_STAGING_TRIGGER_BLOCKS: u64 = 8;
+const LIVE_UPDATE_INTERVAL_BLOCKS: u64 = 10;
+const LIVE_DOWNSLOPE_RATIO: f32 = 0.92;
+const LIVE_INITIAL_RAMP_MS: u32 = 350;
+const LIVE_REFINE_RAMP_MS: u32 = 1500;
 const PROGRESSIVE_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
 const PROGRESSIVE_SNIFF_BYTES: usize = crate::mpeg_ts::TS_PACKET_SIZE * 3;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoLevelReport {
+    pub stats: AutoLevelStats,
+    pub is_complete: bool,
+}
+
+pub struct LiveAutoLevelConfig {
+    pub enabled: Arc<AtomicBool>,
+    pub target_lufs_bits: Arc<AtomicU32>,
+    pub is_uncached: bool,
+    pub prebuffer_secs: f32,
+    pub prebuffer_timeout: Duration,
+    /// Called on the decoder thread: `(stats, provisional_linear_gain, ramp_ms, is_gain_update)`.
+    pub on_live_update: Box<dyn Fn(AutoLevelStats, f32, u32, bool) + Send + 'static>,
+}
+
+#[inline]
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct LiveLevelTracker {
+    cfg: Option<LiveAutoLevelConfig>,
+    track_id: u64,
+    staging: Vec<f32>,
+    staged_frames: usize,
+    prebuffer_target_frames: usize,
+    staging_started: Option<Instant>,
+    flushed: bool,
+    locked_gain: Option<f32>,
+    last_live_blocks: u64,
+    last_target_lufs_bits: u32,
+    did_seek: bool,
+}
+
+impl LiveLevelTracker {
+    fn new(track_id: u64, output_sample_rate: u32, cfg: Option<LiveAutoLevelConfig>) -> Self {
+        let last_target_lufs_bits = cfg
+            .as_ref()
+            .map(|c| c.target_lufs_bits.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let (flushed, prebuffer_target_frames) = match &cfg {
+            Some(c) => {
+                let target = ((c.prebuffer_secs.max(0.0) * output_sample_rate as f32).round()
+                    as usize)
+                    .max(1);
+                let skip_stage = !c.is_uncached
+                    || !c.enabled.load(Ordering::Acquire)
+                    || c.prebuffer_secs <= 0.0;
+                (skip_stage, target)
+            }
+            None => (true, 0),
+        };
+        let staging = if flushed {
+            Vec::new()
+        } else {
+            Vec::with_capacity(prebuffer_target_frames.saturating_mul(2))
+        };
+        Self {
+            cfg,
+            track_id,
+            staging,
+            staged_frames: 0,
+            prebuffer_target_frames,
+            staging_started: None,
+            flushed,
+            locked_gain: None,
+            last_live_blocks: 0,
+            last_target_lufs_bits,
+            did_seek: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled(track_id: u64) -> Self {
+        Self::new(track_id, 48_000, None)
+    }
+
+    fn on_seek(&mut self) {
+        self.did_seek = true;
+        self.flushed = true;
+        self.staging.clear();
+        self.staging.shrink_to_fit();
+        self.staged_frames = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_staging(
+        &mut self,
+        meter: &RunningLevelMeter,
+        producer: &mut Producer<f32>,
+        resampled_frames: &mut u64,
+        frames_out: &AtomicU64,
+        stop_flag: &AtomicBool,
+        cmd_rx: &Receiver<DecoderCommand>,
+        pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+        on_seek_swap: &SeekSwapCallback,
+    ) -> PushStatus {
+        if self.flushed {
+            return PushStatus::Pushed;
+        }
+        let staged = std::mem::take(&mut self.staging);
+        self.staged_frames = 0;
+        self.flushed = true;
+        if staged.is_empty() {
+            return PushStatus::Pushed;
+        }
+        if let Some(cfg) = &self.cfg
+            && !self.did_seek
+            && !stop_flag.load(Ordering::Acquire)
+            && let Some(stats) = meter.snapshot(self.track_id, now_unix_secs())
+        {
+            let target_bits = cfg.target_lufs_bits.load(Ordering::Relaxed);
+            let target = f32::from_bits(target_bits);
+            self.last_target_lufs_bits = target_bits;
+            let gain = compute_provisional_auto_level_gain(&stats, target);
+            let enabled = cfg.enabled.load(Ordering::Acquire);
+            if enabled {
+                self.locked_gain = Some(gain);
+                self.last_live_blocks = meter.gated_blocks();
+            }
+            (cfg.on_live_update)(stats, gain, 0, enabled);
+        }
+        for pair in staged.chunks_exact(2) {
+            match push_single_frame(
+                producer,
+                pair[0],
+                pair[1],
+                stop_flag,
+                cmd_rx,
+                pending_seek_swap,
+                on_seek_swap,
+            ) {
+                PushStatus::Pushed => {
+                    *resampled_frames += 1;
+                    frames_out.store(*resampled_frames, Ordering::Relaxed);
+                }
+                other => return other,
+            }
+        }
+        PushStatus::Pushed
+    }
+
+    fn maybe_emit_live_update(&mut self, meter: &RunningLevelMeter) {
+        let blocks = meter.gated_blocks();
+        if blocks < self.last_live_blocks.saturating_add(LIVE_UPDATE_INTERVAL_BLOCKS) {
+            return;
+        }
+        let Some(cfg) = &self.cfg else {
+            return;
+        };
+        self.last_live_blocks = blocks;
+        let Some(stats) = meter.snapshot(self.track_id, now_unix_secs()) else {
+            return;
+        };
+        let target_bits = cfg.target_lufs_bits.load(Ordering::Relaxed);
+        let target = f32::from_bits(target_bits);
+        let candidate = compute_provisional_auto_level_gain(&stats, target);
+        let enabled = cfg.enabled.load(Ordering::Acquire);
+        if target_bits != self.last_target_lufs_bits {
+            self.last_target_lufs_bits = target_bits;
+            if self.locked_gain.is_some() {
+                self.locked_gain = Some(candidate);
+            }
+        }
+        if enabled && cfg.is_uncached && !self.did_seek {
+            match self.locked_gain {
+                None => {
+                    self.locked_gain = Some(candidate);
+                    (cfg.on_live_update)(stats, candidate, LIVE_INITIAL_RAMP_MS, true);
+                }
+                Some(prev) if candidate < prev * LIVE_DOWNSLOPE_RATIO => {
+                    self.locked_gain = Some(candidate);
+                    (cfg.on_live_update)(stats, candidate, LIVE_REFINE_RAMP_MS, true);
+                }
+                Some(prev) => {
+                    (cfg.on_live_update)(stats, prev, 0, false);
+                }
+            }
+        } else {
+            (cfg.on_live_update)(stats, candidate, 0, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_output_frame(
+        &mut self,
+        l: f32,
+        r: f32,
+        meter: &RunningLevelMeter,
+        producer: &mut Producer<f32>,
+        resampled_frames: &mut u64,
+        frames_out: &AtomicU64,
+        stop_flag: &AtomicBool,
+        cmd_rx: &Receiver<DecoderCommand>,
+        pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
+        on_seek_swap: &SeekSwapCallback,
+    ) -> PushStatus {
+        if !self.flushed {
+            if stop_flag.load(Ordering::Acquire) {
+                return PushStatus::StoppedOrAbandoned;
+            }
+            let started = *self.staging_started.get_or_insert_with(Instant::now);
+            self.staging.push(l);
+            self.staging.push(r);
+            self.staged_frames += 1;
+            let check_cmd = self.staged_frames & 31 == 0;
+            if check_cmd && let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    DecoderCommand::Stop => {
+                        stop_flag.store(true, Ordering::Release);
+                        return PushStatus::StoppedOrAbandoned;
+                    }
+                    DecoderCommand::Seek { target_secs, seq } if target_secs.is_finite() => {
+                        return PushStatus::Seek { target_secs, seq };
+                    }
+                    DecoderCommand::Seek { .. } => {}
+                }
+            }
+            let hit_frames = self.staged_frames >= self.prebuffer_target_frames;
+            let hit_blocks = meter.gated_blocks() >= LIVE_STAGING_TRIGGER_BLOCKS;
+            let hit_timeout = check_cmd
+                && self
+                    .cfg
+                    .as_ref()
+                    .is_some_and(|c| started.elapsed() >= c.prebuffer_timeout);
+            if hit_frames || hit_blocks || hit_timeout {
+                return self.flush_staging(
+                    meter,
+                    producer,
+                    resampled_frames,
+                    frames_out,
+                    stop_flag,
+                    cmd_rx,
+                    pending_seek_swap,
+                    on_seek_swap,
+                );
+            }
+            return PushStatus::Pushed;
+        }
+        let st = push_single_frame(
+            producer,
+            l,
+            r,
+            stop_flag,
+            cmd_rx,
+            pending_seek_swap,
+            on_seek_swap,
+        );
+        if st == PushStatus::Pushed {
+            *resampled_frames += 1;
+            frames_out.store(*resampled_frames, Ordering::Relaxed);
+            self.maybe_emit_live_update(meter);
+        }
+        st
+    }
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +448,35 @@ pub fn spawn_decoder_worker(
     on_seek_swap: SeekSwapCallback,
     on_auto_level: Option<Box<dyn FnOnce(AutoLevelStats) + Send + 'static>>,
 ) -> DecoderHandle {
+    let wrapped = on_auto_level
+        .map(|cb| Box::new(move |report: AutoLevelReport| cb(report.stats)) as _);
+    spawn_decoder_worker_with_live(
+        rt_handle,
+        http,
+        track_id,
+        source,
+        output_sample_rate,
+        ring_capacity_samples,
+        producer,
+        on_seek_swap,
+        wrapped,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_decoder_worker_with_live(
+    rt_handle: tokio::runtime::Handle,
+    http: Client,
+    track_id: u64,
+    source: AudioSource,
+    output_sample_rate: u32,
+    ring_capacity_samples: usize,
+    producer: Producer<f32>,
+    on_seek_swap: SeekSwapCallback,
+    on_auto_level: Option<Box<dyn FnOnce(AutoLevelReport) + Send + 'static>>,
+    live_auto_level: Option<LiveAutoLevelConfig>,
+) -> DecoderHandle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -194,7 +492,8 @@ pub fn spawn_decoder_worker(
     let frames_t = Arc::clone(&played_frames_hint);
 
     let join = std::thread::spawn(move || {
-        let mut meter = RunningLevelMeter::default();
+        let mut meter = RunningLevelMeter::new(output_sample_rate);
+        let mut tracker = LiveLevelTracker::new(track_id, output_sample_rate, live_auto_level);
         let res = match source {
             AudioSource::SyntheticPcm {
                 sample_rate,
@@ -210,6 +509,7 @@ pub fn spawn_decoder_worker(
                 &stop_t,
                 &frames_t,
                 &mut meter,
+                &mut tracker,
                 &on_seek_swap,
             ),
             AudioSource::Resolved(stream) => match stream.encryption {
@@ -227,6 +527,7 @@ pub fn spawn_decoder_worker(
                     &mut cancel_rx,
                     &frames_t,
                     &mut meter,
+                    &mut tracker,
                     &on_seek_swap,
                 ),
                 StreamEncryption::HlsPlain | StreamEncryption::HlsAes128 => run_hls(
@@ -243,24 +544,28 @@ pub fn spawn_decoder_worker(
                     &mut cancel_rx,
                     &frames_t,
                     &mut meter,
+                    &mut tracker,
                     &on_seek_swap,
                 ),
                 other => Err(AudioError::UnsupportedDrm(format!("{other:?}"))),
             },
         };
 
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let enough_audio = res.as_ref().is_ok_and(|r| {
-            r.eof_reached || r.decoded_frames >= output_sample_rate as u64 * AUTO_LEVEL_MIN_SECS
-        });
-        if enough_audio
+        let now_unix = now_unix_secs();
+        let gated_blocks = meter.gated_blocks();
+        let is_complete = !tracker.did_seek
+            && res.as_ref().is_ok_and(|r| r.eof_reached)
+            && gated_blocks >= AUTO_LEVEL_COMPLETE_MIN_BLOCKS;
+        let is_partial_ok = !tracker.did_seek
+            && res.is_ok()
+            && gated_blocks >= AUTO_LEVEL_PARTIAL_MIN_BLOCKS;
+        if (is_complete || is_partial_ok)
             && let Some(cb) = on_auto_level
-            && let Some(stats) = meter.finalize(track_id, now_unix)
+            && let Some(stats) = meter.snapshot(track_id, now_unix)
+            && (AUTO_LEVEL_MIN_VALID_LUFS..=AUTO_LEVEL_MAX_VALID_LUFS)
+                .contains(&stats.integrated_lufs)
         {
-            cb(stats);
+            cb(AutoLevelReport { stats, is_complete });
         }
         match &res {
             Ok(report) if report.eof_reached && !stop_t.load(Ordering::Acquire) => {
@@ -308,9 +613,11 @@ fn run_synthetic_pcm(
     stop_flag: &AtomicBool,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
+    tracker: &mut LiveLevelTracker,
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<DecodeReport, AudioError> {
     validate_sample_rate(source_sample_rate)?;
+    meter.configure_sample_rate(source_sample_rate);
     let total_frames = samples_stereo.len() / 2;
     let mut start_frame = 0usize;
     let mut decoded_frames = 0u64;
@@ -377,19 +684,26 @@ fn run_synthetic_pcm(
                         .map_err(|e| AudioError::Decode(e.to_string()))?;
                     pending_l.clear();
                     pending_r.clear();
-                    match push_stereo_slice(
-                        &mut producer,
-                        &out[0],
-                        &out[1],
-                        stop_flag,
-                        cmd_rx,
-                        &mut None,
-                        on_seek_swap,
-                    ) {
-                        PushStatus::Pushed => {
-                            resampled_frames += out[0].len() as u64;
-                            frames_out.store(resampled_frames, Ordering::Relaxed);
+                    let mut st = PushStatus::Pushed;
+                    for (&ol, &or) in out[0].iter().zip(out[1].iter()) {
+                        st = tracker.push_output_frame(
+                            ol,
+                            or,
+                            meter,
+                            &mut producer,
+                            &mut resampled_frames,
+                            frames_out,
+                            stop_flag,
+                            cmd_rx,
+                            &mut None,
+                            on_seek_swap,
+                        );
+                        if st != PushStatus::Pushed {
+                            break;
                         }
+                    }
+                    match st {
+                        PushStatus::Pushed => {}
                         PushStatus::Seek { target_secs, .. } => {
                             seek_req = Some(target_secs);
                             break;
@@ -407,19 +721,19 @@ fn run_synthetic_pcm(
                 } else {
                     1.0
                 };
-                match push_single_frame(
-                    &mut producer,
+                match tracker.push_output_frame(
                     l * gain,
                     r * gain,
+                    meter,
+                    &mut producer,
+                    &mut resampled_frames,
+                    frames_out,
                     stop_flag,
                     cmd_rx,
                     &mut None,
                     on_seek_swap,
                 ) {
-                    PushStatus::Pushed => {
-                        resampled_frames += 1;
-                        frames_out.store(resampled_frames, Ordering::Relaxed);
-                    }
+                    PushStatus::Pushed => {}
                     PushStatus::Seek { target_secs, .. } => {
                         seek_req = Some(target_secs);
                         break;
@@ -437,6 +751,7 @@ fn run_synthetic_pcm(
                 stopped_or_abandoned = true;
                 break;
             }
+            tracker.on_seek();
             let clamped = secs.max(0.0);
             let target_frame = (clamped * source_sample_rate as f64).round() as usize;
             start_frame = target_frame.min(total_frames);
@@ -472,19 +787,19 @@ fn run_synthetic_pcm(
                     } else {
                         1.0
                     };
-                    match push_single_frame(
-                        &mut producer,
+                    match tracker.push_output_frame(
                         out[0][k] * g,
                         out[1][k] * g,
+                        meter,
+                        &mut producer,
+                        &mut resampled_frames,
+                        frames_out,
                         stop_flag,
                         cmd_rx,
                         &mut None,
                         on_seek_swap,
                     ) {
-                        PushStatus::Pushed => {
-                            resampled_frames += 1;
-                            frames_out.store(resampled_frames, Ordering::Relaxed);
-                        }
+                        PushStatus::Pushed => {}
                         PushStatus::Seek { target_secs, .. } => {
                             seek_req = Some(target_secs);
                             break;
@@ -502,6 +817,7 @@ fn run_synthetic_pcm(
                 stopped_or_abandoned = true;
                 break;
             }
+            tracker.on_seek();
             let clamped = secs.max(0.0);
             let target_frame = (clamped * source_sample_rate as f64).round() as usize;
             start_frame = target_frame.min(total_frames);
@@ -511,6 +827,36 @@ fn run_synthetic_pcm(
             drop(old_producer);
             resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
             continue;
+        }
+        if !stopped_or_abandoned && !stop_flag.load(Ordering::Acquire) {
+            match tracker.flush_staging(
+                meter,
+                &mut producer,
+                &mut resampled_frames,
+                frames_out,
+                stop_flag,
+                cmd_rx,
+                &mut None,
+                on_seek_swap,
+            ) {
+                PushStatus::Pushed => {}
+                PushStatus::Seek { target_secs, .. } => {
+                    if !stop_flag.load(Ordering::Acquire) {
+                        tracker.on_seek();
+                        let clamped = target_secs.max(0.0);
+                        let target_frame = (clamped * source_sample_rate as f64).round() as usize;
+                        start_frame = target_frame.min(total_frames);
+                        let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
+                        let old_producer = std::mem::replace(&mut producer, new_p);
+                        on_seek_swap(new_c);
+                        drop(old_producer);
+                        resampled_frames = (clamped * output_sample_rate as f64).round() as u64;
+                        continue;
+                    }
+                    stopped_or_abandoned = true;
+                }
+                PushStatus::StoppedOrAbandoned => stopped_or_abandoned = true,
+            }
         }
         break;
     }
@@ -542,6 +888,7 @@ fn run_progressive(
     global_cancel: &mut watch::Receiver<bool>,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
+    tracker: &mut LiveLevelTracker,
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<DecodeReport, AudioError> {
     let mut skip_in_secs = 0.0_f64;
@@ -567,6 +914,7 @@ fn run_progressive(
         match drain_pending_cmd(cmd_rx, stop_flag) {
             PendingCmd::Stop => break,
             PendingCmd::Seek { target_secs, seq } => {
+                tracker.on_seek();
                 iter_seek_seq = iter_seek_seq.max(seq);
                 skip_in_secs = target_secs.max(0.0);
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
@@ -744,6 +1092,7 @@ fn run_progressive(
             iter_seek_seq,
             frames_out,
             meter,
+            tracker,
             skip_in_secs,
             &mut pending_seek_swap,
             &mut held_old_producer,
@@ -761,6 +1110,7 @@ fn run_progressive(
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
+                tracker.on_seek();
                 iter_seek_seq = iter_seek_seq.max(seq);
                 skip_in_secs = target_secs.max(0.0);
                 let (new_p, new_c) = rtrb::RingBuffer::new(ring_capacity_samples);
@@ -810,6 +1160,7 @@ fn run_hls(
     global_cancel: &mut watch::Receiver<bool>,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
+    tracker: &mut LiveLevelTracker,
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<DecodeReport, AudioError> {
     let plan: HlsPlan =
@@ -844,6 +1195,7 @@ fn run_hls(
         match drain_pending_cmd(cmd_rx, stop_flag) {
             PendingCmd::Stop => break,
             PendingCmd::Seek { target_secs, seq } => {
+                tracker.on_seek();
                 iter_seek_seq = iter_seek_seq.max(seq);
                 let (next_seg, offset_secs) = plan.seek_target(target_secs);
                 start_seg = next_seg;
@@ -1024,6 +1376,7 @@ fn run_hls(
             iter_seek_seq,
             frames_out,
             meter,
+            tracker,
             skip_in_seg_secs,
             &mut pending_seek_swap,
             &mut held_old_producer,
@@ -1039,6 +1392,7 @@ fn run_hls(
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
+                tracker.on_seek();
                 iter_seek_seq = iter_seek_seq.max(seq);
                 let (next_seg, offset_secs) = plan.seek_target(target_secs);
                 start_seg = next_seg;
@@ -1291,6 +1645,7 @@ fn decode_media_inner(
     iter_seek_seq: u64,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
+    tracker: &mut LiveLevelTracker,
     initial_skip_secs: f64,
     pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
     held_old_producer: &mut Option<Producer<f32>>,
@@ -1351,6 +1706,7 @@ fn decode_media_inner(
         .sample_rate
         .ok_or_else(|| AudioError::Decode("missing sample rate".to_string()))?;
     validate_sample_rate(source_sr)?;
+    meter.configure_sample_rate(source_sr);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Decode(e.to_string()))?;
@@ -1569,6 +1925,7 @@ fn decode_media_inner(
             cmd_rx,
             frames_out,
             meter,
+            tracker,
             pending_seek_swap,
             on_seek_swap,
         )? {
@@ -1605,6 +1962,27 @@ fn decode_media_inner(
             cmd_rx,
             &mut resampled_frames,
             frames_out,
+            meter,
+            tracker,
+            pending_seek_swap,
+            on_seek_swap,
+        ) {
+            PushStatus::Pushed => {}
+            PushStatus::Seek { target_secs, seq } => {
+                return Ok(InnerOutcome::Seek { target_secs, seq });
+            }
+            PushStatus::StoppedOrAbandoned => stopped_or_abandoned = true,
+        }
+    }
+
+    if !stopped_or_abandoned && !stop_flag.load(Ordering::Acquire) {
+        match tracker.flush_staging(
+            meter,
+            producer,
+            &mut resampled_frames,
+            frames_out,
+            stop_flag,
+            cmd_rx,
             pending_seek_swap,
             on_seek_swap,
         ) {
@@ -1651,6 +2029,7 @@ fn process_decoded_chunk(
     cmd_rx: &Receiver<DecoderCommand>,
     frames_out: &AtomicU64,
     meter: &mut RunningLevelMeter,
+    tracker: &mut LiveLevelTracker,
     pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
     on_seek_swap: &SeekSwapCallback,
 ) -> Result<PushStatus, AudioError> {
@@ -1685,37 +2064,39 @@ fn process_decoded_chunk(
                     .map_err(|e| AudioError::Decode(e.to_string()))?;
                 pending_l.clear();
                 pending_r.clear();
-                match push_stereo_slice(
-                    producer,
-                    &out[0],
-                    &out[1],
-                    stop_flag,
-                    cmd_rx,
-                    pending_seek_swap,
-                    on_seek_swap,
-                ) {
-                    PushStatus::Pushed => {
-                        *resampled_frames += out[0].len() as u64;
-                        frames_out.store(*resampled_frames, Ordering::Relaxed);
+                for (&ol, &or) in out[0].iter().zip(out[1].iter()) {
+                    let st = tracker.push_output_frame(
+                        ol,
+                        or,
+                        meter,
+                        producer,
+                        resampled_frames,
+                        frames_out,
+                        stop_flag,
+                        cmd_rx,
+                        pending_seek_swap,
+                        on_seek_swap,
+                    );
+                    if st != PushStatus::Pushed {
+                        return Ok(st);
                     }
-                    other => return Ok(other),
                 }
             }
         } else {
-            match push_single_frame(
-                producer,
+            let st = tracker.push_output_frame(
                 l,
                 r,
+                meter,
+                producer,
+                resampled_frames,
+                frames_out,
                 stop_flag,
                 cmd_rx,
                 pending_seek_swap,
                 on_seek_swap,
-            ) {
-                PushStatus::Pushed => {
-                    *resampled_frames += 1;
-                    frames_out.store(*resampled_frames, Ordering::Relaxed);
-                }
-                other => return Ok(other),
+            );
+            if st != PushStatus::Pushed {
+                return Ok(st);
             }
         }
     }
@@ -1734,6 +2115,8 @@ fn flush_resampler_with_eof_fade(
     cmd_rx: &Receiver<DecoderCommand>,
     resampled_frames: &mut u64,
     frames_out: &AtomicU64,
+    meter: &RunningLevelMeter,
+    tracker: &mut LiveLevelTracker,
     pending_seek_swap: &mut Option<rtrb::Consumer<f32>>,
     on_seek_swap: &SeekSwapCallback,
 ) -> PushStatus {
@@ -1756,20 +2139,20 @@ fn flush_resampler_with_eof_fade(
             } else {
                 1.0
             };
-            match push_single_frame(
-                producer,
+            let st = tracker.push_output_frame(
                 out[0][k] * g,
                 out[1][k] * g,
+                meter,
+                producer,
+                resampled_frames,
+                frames_out,
                 stop_flag,
                 cmd_rx,
                 pending_seek_swap,
                 on_seek_swap,
-            ) {
-                PushStatus::Pushed => {
-                    *resampled_frames += 1;
-                    frames_out.store(*resampled_frames, Ordering::Relaxed);
-                }
-                other => return other,
+            );
+            if st != PushStatus::Pushed {
+                return st;
             }
         }
     }
@@ -1838,6 +2221,7 @@ fn downmix_to_stereo(frame: &[f32]) -> (f32, f32) {
     }
 }
 
+#[allow(dead_code)]
 fn push_stereo_slice(
     producer: &mut Producer<f32>,
     left: &[f32],
@@ -2261,6 +2645,7 @@ mod tests {
             0,
             &frames_out,
             &mut meter,
+            &mut LiveLevelTracker::disabled(99),
             0.0,
             &mut None,
             &mut None,
@@ -2331,6 +2716,7 @@ mod tests {
             0,
             &frames_out2,
             &mut meter2,
+            &mut LiveLevelTracker::disabled(100),
             0.0,
             &mut None,
             &mut None,
@@ -2372,6 +2758,7 @@ mod tests {
                 0,
                 &frames_out,
                 &mut meter,
+                &mut LiveLevelTracker::disabled(7),
                 0.0,
                 &mut None,
                 &mut None,
@@ -2434,6 +2821,7 @@ mod tests {
                 0,
                 &frames_out,
                 &mut meter,
+                &mut LiveLevelTracker::disabled(8),
                 0.0,
                 &mut None,
                 &mut None,
@@ -2528,6 +2916,7 @@ mod tests {
             0,
             &frames_out,
             &mut meter,
+            &mut LiveLevelTracker::disabled(42),
             0.0,
             &mut None,
             &mut None,
@@ -2713,5 +3102,308 @@ mod tests {
             "expected deferred on_seek_swap to fire only after audio frames were pushed, got {slots_on_swap}"
         );
         handle.signal_stop();
+    }
+
+    #[test]
+    fn uncached_loud_progressive_wav_levels_before_first_sample() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let wav = make_wav_bytes(48_000, 48_000 * 2);
+        let (addr, _srv) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let wav = wav.clone();
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 512];
+                        let _ = sock.read(&mut req_buf).await;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&wav).await;
+                    });
+                }
+            });
+            (addr, task)
+        });
+
+        let cap = 48_000 * 2 * 4;
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let (cb_tx, cb_rx) = std::sync::mpsc::channel::<(f32, u32, bool)>();
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let gate_cb = Arc::clone(&gate_open);
+        let sent_first = Arc::new(AtomicBool::new(false));
+        let sent_first_cb = Arc::clone(&sent_first);
+
+        let handle = spawn_decoder_worker_with_live(
+            rt.handle().clone(),
+            http,
+            501,
+            AudioSource::Resolved(ResolvedStream {
+                url: format!("http://{addr}/loud.wav"),
+                encryption: StreamEncryption::Progressive,
+                protocol: "progressive".to_string(),
+                mime_type: "audio/wav".to_string(),
+                preset: String::new(),
+                expires_at_ms: None,
+                priority: 0,
+            }),
+            48_000,
+            cap,
+            prod,
+            Box::new(|_| {}),
+            None,
+            Some(LiveAutoLevelConfig {
+                enabled: Arc::new(AtomicBool::new(true)),
+                target_lufs_bits: Arc::new(AtomicU32::new((-14.0_f32).to_bits())),
+                is_uncached: true,
+                prebuffer_secs: 1.5,
+                prebuffer_timeout: Duration::from_secs(5),
+                on_live_update: Box::new(move |_stats, gain, ramp_ms, send_gain| {
+                    if !sent_first_cb.swap(true, Ordering::AcqRel) {
+                        let _ = cb_tx.send((gain, ramp_ms, send_gain));
+                        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                        while !gate_cb.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }),
+            }),
+        );
+
+        let (gain, ramp_ms, send_gain) = cb_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected pre-play live auto-level callback");
+        assert_eq!(ramp_ms, 0, "first pre-play gain must snap before sample 0");
+        assert!(send_gain, "expected gain update on uncached loud track");
+        assert!(gain < 0.85, "expected loud WAV to be attenuated, got gain={gain}");
+        assert_eq!(
+            cons.slots(),
+            0,
+            "ring buffer must still be empty when pre-play auto-level callback fires"
+        );
+        gate_open.store(true, Ordering::Release);
+
+        let mut total_samples = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while (!handle.is_eof() || cons.slots() > 0) && std::time::Instant::now() < deadline {
+            while cons.pop().is_ok() {
+                total_samples += 1;
+            }
+            if !handle.is_eof() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(handle.is_eof());
+        assert_eq!(total_samples, 48_000 * 2 * 2, "expected full 2.0s WAV flushed");
+    }
+
+    #[test]
+    fn uncached_quiet_intro_loud_drop_quiet_outro_only_refines_downward() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let sr = 48_000usize;
+        let mut pcm = Vec::with_capacity((sr * 15 / 2) * 2);
+        let push_tone = |out: &mut Vec<f32>, frames: usize, amp: f32| {
+            for i in 0..frames {
+                let s = amp * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin();
+                out.push(s);
+                out.push(s);
+            }
+        };
+        push_tone(&mut pcm, sr * 3 / 2, 0.05); // 1.5s quiet intro
+        push_tone(&mut pcm, sr * 3, 0.80); // 3.0s loud drop
+        push_tone(&mut pcm, sr * 3, 0.05); // 3.0s quiet outro
+
+        let cap = sr * 2 * 2;
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let updates = Arc::new(Mutex::new(Vec::<(f32, u32)>::new()));
+        let updates_cb = Arc::clone(&updates);
+
+        let handle = spawn_decoder_worker_with_live(
+            rt.handle().clone(),
+            Client::new(),
+            502,
+            AudioSource::SyntheticPcm {
+                sample_rate: 48_000,
+                samples_stereo: pcm,
+            },
+            48_000,
+            cap,
+            prod,
+            Box::new(|_| {}),
+            None,
+            Some(LiveAutoLevelConfig {
+                enabled: Arc::new(AtomicBool::new(true)),
+                target_lufs_bits: Arc::new(AtomicU32::new((-14.0_f32).to_bits())),
+                is_uncached: true,
+                prebuffer_secs: 1.5,
+                prebuffer_timeout: Duration::from_secs(5),
+                on_live_update: Box::new(move |_stats, gain, ramp_ms, send_gain| {
+                    if send_gain {
+                        updates_cb.lock().unwrap().push((gain, ramp_ms));
+                    }
+                }),
+            }),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!handle.is_eof() || cons.slots() > 0) && std::time::Instant::now() < deadline {
+            while cons.pop().is_ok() {}
+            if !handle.is_eof() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(handle.is_eof());
+        let recorded = updates.lock().unwrap().clone();
+        assert!(
+            recorded.len() >= 2,
+            "expected initial + downward refinement updates, got {recorded:?}"
+        );
+        let (g0, r0) = recorded[0];
+        assert_eq!(r0, 0);
+        assert!(g0 >= 1.0 && g0 <= 1.27, "expected quiet intro near unity/capped boost, got {g0}");
+        assert!(
+            recorded.iter().any(|&(g, r)| r == 1500 && g < 0.6),
+            "expected 1500ms downward refinement on loud drop, got {recorded:?}"
+        );
+        for w in recorded.windows(2) {
+            assert!(
+                w[1].0 <= w[0].0 + 1e-6,
+                "live auto-level must never pump upward: {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_uncached_wav_flushes_all_frames_on_eof() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let frames = 24_000usize; // 0.5 s < 1.5 s prebuffer
+        let cap = 48_000 * 2 * 2;
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let handle = spawn_decoder_worker_with_live(
+            rt.handle().clone(),
+            Client::new(),
+            503,
+            AudioSource::SyntheticPcm {
+                sample_rate: 48_000,
+                samples_stereo: vec![0.25; frames * 2],
+            },
+            48_000,
+            cap,
+            prod,
+            Box::new(|_| {}),
+            None,
+            Some(LiveAutoLevelConfig {
+                enabled: Arc::new(AtomicBool::new(true)),
+                target_lufs_bits: Arc::new(AtomicU32::new((-14.0_f32).to_bits())),
+                is_uncached: true,
+                prebuffer_secs: 1.5,
+                prebuffer_timeout: Duration::from_secs(5),
+                on_live_update: Box::new(|_, _, _, _| {}),
+            }),
+        );
+
+        let mut total_samples = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while (!handle.is_eof() || cons.slots() > 0) && std::time::Instant::now() < deadline {
+            while cons.pop().is_ok() {
+                total_samples += 1;
+            }
+            if !handle.is_eof() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(handle.is_eof());
+        assert_eq!(total_samples, frames * 2, "expected all 0.5s frames flushed on EOF");
+    }
+
+    #[test]
+    fn seeked_playback_does_not_emit_auto_level_cache() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cap = 16_384usize;
+        let (prod, cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let emitted = Arc::new(AtomicBool::new(false));
+        let emitted_cb = Arc::clone(&emitted);
+        let swap_slot = Arc::new(Mutex::new(None::<rtrb::Consumer<f32>>));
+        let swap_cb = Arc::clone(&swap_slot);
+
+        let sr = 48_000usize;
+        let mut pcm = Vec::with_capacity(sr * 5 * 2);
+        for i in 0..(sr * 5) {
+            let s = 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin();
+            pcm.push(s);
+            pcm.push(s);
+        }
+        let handle = spawn_decoder_worker_with_live(
+            rt.handle().clone(),
+            Client::new(),
+            504,
+            AudioSource::SyntheticPcm {
+                sample_rate: 48_000,
+                samples_stereo: pcm,
+            },
+            48_000,
+            cap,
+            prod,
+            Box::new(move |new_c| {
+                *swap_cb.lock().unwrap() = Some(new_c);
+            }),
+            Some(Box::new(move |_report| {
+                emitted_cb.store(true, Ordering::Release);
+            })),
+            None,
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cons.slots() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cons.slots() > 0);
+        assert!(handle.request_seek(1.0));
+
+        let swap_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut active_cons = loop {
+            if let Some(c) = swap_slot.lock().unwrap().take() {
+                break c;
+            }
+            assert!(std::time::Instant::now() < swap_deadline, "expected seek swap");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(cons);
+        let eof_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!handle.is_eof() || active_cons.slots() > 0)
+            && std::time::Instant::now() < eof_deadline
+        {
+            while active_cons.pop().is_ok() {}
+            if !handle.is_eof() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(handle.is_eof());
+        assert!(
+            !emitted.load(Ordering::Acquire),
+            "seeked playback must never emit auto-level cache entry"
+        );
     }
 }
