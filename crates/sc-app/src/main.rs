@@ -11,6 +11,7 @@ mod drm_deck;
 mod eq_editor;
 mod i18n;
 mod icons;
+mod memory;
 mod metadata;
 mod theme;
 mod updater;
@@ -22,6 +23,9 @@ use sc_platform::{PlatformEvent, PlatformHandle, SingleInstanceOutcome};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::app::App;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(not(target_os = "macos"))]
 static PLATFORM_HANDLE_CELL: OnceLock<Mutex<Option<PlatformHandle>>> = OnceLock::new();
@@ -89,13 +93,14 @@ fn main() -> iced::Result {
         ),
     );
 
+    let settings = sc_storage::AppStorage::open_default()
+        .ok()
+        .and_then(|st| st.db.load_settings().ok())
+        .unwrap_or_default();
+    memory::configure_renderer_env(&settings);
+
     #[cfg(not(target_os = "macos"))]
     {
-        let settings = sc_storage::AppStorage::open_default()
-            .ok()
-            .and_then(|st| st.db.load_settings().ok())
-            .unwrap_or_default();
-
         match sc_platform::start_platform(
             &instance_guard,
             settings.global_hotkeys_enabled,
@@ -119,6 +124,7 @@ fn main() -> iced::Result {
     }
 
     let result = iced::daemon(App::boot, App::update, App::view)
+        .executor::<memory::LowRamTokioExecutor>()
         .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())

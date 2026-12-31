@@ -13,6 +13,7 @@ base64.workspace = true
 hex.workspace = true
 iced.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+mimalloc.workspace = true
 reqwest.workspace = true
 sc-api.workspace = true
 sc-audio.workspace = true
