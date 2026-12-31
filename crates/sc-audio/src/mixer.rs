@@ -94,6 +94,7 @@ pub struct MixerSharedTelemetry {
     pub voice_playing: AtomicBool,
     pub crossfade_active: AtomicBool,
     pub crossfade_progress_bits: AtomicU32,
+    pub crossfade_in_frames: AtomicU64,
     pub active_frames_played: AtomicU64,
     pub active_deck_drained: AtomicBool,
     pub underruns: AtomicU64,
@@ -117,6 +118,7 @@ impl MixerSharedTelemetry {
             voice_playing: AtomicBool::new(false),
             crossfade_active: AtomicBool::new(false),
             crossfade_progress_bits: AtomicU32::new(0.0_f32.to_bits()),
+            crossfade_in_frames: AtomicU64::new(0),
             active_frames_played: AtomicU64::new(0),
             active_deck_drained: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
@@ -399,6 +401,7 @@ struct RenderBatch {
     active_frames_reset: Option<u64>,
     active_deck_drained: Option<bool>,
     crossfade_progress_bits: Option<u32>,
+    crossfade_in_frames: Option<u64>,
     peak_left: f32,
     peak_right: f32,
     sum_sq_left: f64,
@@ -697,11 +700,14 @@ impl DualDeckMixer {
                         self.solo_fade = SoloFade::None;
                         self.preempt_pending = false;
                         self.telemetry
-                            .crossfade_active
-                            .store(true, Ordering::Relaxed);
+                            .crossfade_in_frames
+                            .store(0, Ordering::Relaxed);
                         self.telemetry
                             .crossfade_progress_bits
                             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+                        self.telemetry
+                            .crossfade_active
+                            .store(true, Ordering::Release);
                     } else {
                         self.telemetry
                             .standby_rejected
@@ -991,6 +997,11 @@ impl DualDeckMixer {
                 .crossfade_progress_bits
                 .store(bits, Ordering::Relaxed);
         }
+        if let Some(cf_in) = batch.crossfade_in_frames {
+            self.telemetry
+                .crossfade_in_frames
+                .store(cf_in, Ordering::Relaxed);
+        }
         if !self.playing && self.voice_consumer.is_none() {
             let zero = 0.0_f32.to_bits();
             self.telemetry.peak_left_bits.store(zero, Ordering::Relaxed);
@@ -1122,6 +1133,7 @@ impl DualDeckMixer {
             );
             self.crossfade_cursor += 1;
             self.crossfade_in_frames += in_consumed;
+            batch.crossfade_in_frames = Some(self.crossfade_in_frames);
             batch.crossfade_progress_bits = Some(progress.to_bits());
             if self.crossfade_cursor >= self.crossfade_total {
                 self.transition_dsp.finish_crossfade();
@@ -1134,18 +1146,23 @@ impl DualDeckMixer {
                 if self.playing {
                     self.master_ramp.ramp_to(1.0, self.micro_fade_frames);
                 }
+                // Publish incoming frame count BEFORE clearing crossfade_active / incrementing
+                // crossfades_completed so concurrent telemetry reads hand off seamlessly.
+                self.telemetry
+                    .active_frames_played
+                    .store(self.crossfade_in_frames, Ordering::Release);
+                batch.active_frames_reset = Some(self.crossfade_in_frames);
+                batch.active_frames_delta = 0;
+                batch.active_deck_drained = Some(false);
                 self.telemetry
                     .active_deck
                     .store(deck_code(new_active), Ordering::Relaxed);
                 self.telemetry
                     .crossfade_active
-                    .store(false, Ordering::Relaxed);
+                    .store(false, Ordering::Release);
                 self.telemetry
                     .crossfades_completed
-                    .fetch_add(1, Ordering::Relaxed);
-                batch.active_frames_reset = Some(self.crossfade_in_frames);
-                batch.active_frames_delta = 0;
-                batch.active_deck_drained = Some(false);
+                    .fetch_add(1, Ordering::Release);
             }
             (mix_l, mix_r)
         } else {
@@ -2003,5 +2020,89 @@ mod tests {
         let mut after = vec![0.0_f32; 512 * 2];
         mixer.render_stereo_f32(&mut after);
         assert!(after.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn crossfade_telemetry_reports_live_incoming_position_and_hands_off_seamlessly() {
+        let sr = 48_000_u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(16);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(16);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer =
+            DualDeckMixer::new(sr, 2, 1.0, false, cmd_rx, garbage_tx, Arc::clone(&telemetry));
+
+        let (mut pa, ca) = RingBuffer::<f32>::new(sr as usize * 4);
+        let (mut pb, cb) = RingBuffer::<f32>::new(sr as usize * 4);
+        for _ in 0..(sr as usize * 2) {
+            pa.push(0.25).unwrap();
+            pa.push(0.25).unwrap();
+            pb.push(0.1).unwrap();
+            pb.push(0.1).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: ca,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::B,
+                consumer: cb,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: 2,
+            })
+            .unwrap();
+
+        // Advance Deck A by 1.0 s (48,000 frames) so outgoing pos is far ahead of incoming Deck B.
+        let mut pre = vec![0.0_f32; sr as usize * 2];
+        mixer.render_stereo_f32(&mut pre);
+        assert!(telemetry.active_frames_played.load(Ordering::Relaxed) >= sr as u64 - 16);
+
+        // Start a 0.5 s (24,000 frame) crossfade.
+        cmd_tx
+            .push(MixerCommand::StartCrossfade {
+                duration_secs: 0.5,
+                curve: CrossfadeCurve::Smooth,
+                fx: TransitionDspFx::GainOnly,
+            })
+            .unwrap();
+        let mut block1 = vec![0.0_f32; 6_000 * 2];
+        mixer.render_stereo_f32(&mut block1);
+        let tel1 = crate::EngineTelemetry::from_shared(&telemetry, sr);
+        assert!(tel1.crossfade_active);
+        assert!(
+            tel1.crossfade_in_position_secs > 0.05,
+            "expected live incoming position > 0.05s, got {}",
+            tel1.crossfade_in_position_secs
+        );
+
+        let mut block2 = vec![0.0_f32; 6_000 * 2];
+        mixer.render_stereo_f32(&mut block2);
+        let tel2 = crate::EngineTelemetry::from_shared(&telemetry, sr);
+        assert!(tel2.crossfade_active);
+        assert!(
+            tel2.crossfade_in_position_secs > tel1.crossfade_in_position_secs,
+            "expected monotonic incoming position: {} -> {}",
+            tel1.crossfade_in_position_secs,
+            tel2.crossfade_in_position_secs
+        );
+
+        // Finish remaining 12,000 frames of crossfade.
+        let mut block3 = vec![0.0_f32; 12_000 * 2];
+        mixer.render_stereo_f32(&mut block3);
+        let tel3 = crate::EngineTelemetry::from_shared(&telemetry, sr);
+        assert!(!tel3.crossfade_active);
+        assert_eq!(tel3.crossfades_completed, 1);
+        assert!(
+            tel3.active_position_secs >= tel2.crossfade_in_position_secs
+                && tel3.active_position_secs < 1.0,
+            "expected seamless handoff to Deck B position, got {}",
+            tel3.active_position_secs
+        );
     }
 }

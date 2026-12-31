@@ -7831,10 +7831,10 @@ impl App {
     fn active_position_secs(&self) -> f64 {
         match self.active_backend {
             ActiveBackend::DrmWebView => self.drm_telemetry.position_secs.max(0.0),
-            ActiveBackend::Native => self
-                .engine
-                .as_ref()
-                .map_or(0.0, |e| self.current_position_secs(e.telemetry().active_position_secs)),
+            ActiveBackend::Native => self.engine.as_ref().map_or(0.0, |e| {
+                let tel = e.telemetry();
+                self.native_position_secs(&tel)
+            }),
         }
     }
 
@@ -10434,7 +10434,7 @@ impl App {
 
         let load_pending =
             is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline);
-        let pos_secs = self.current_position_secs(tel.active_position_secs);
+        let pos_secs = self.native_position_secs(&tel);
         if tel.sample_rate > 0 {
             if let Some(prev_rate) = self.last_audio_sample_rate
                 && prev_rate != tel.sample_rate
@@ -11724,6 +11724,25 @@ impl App {
         self.set_playback_notice(Some(notice));
         self.push_platform_now_playing(true);
         Task::none()
+    }
+
+    fn native_position_secs(&self, tel: &sc_audio::EngineTelemetry) -> f64 {
+        if is_native_load_pending(self.active_stream_loading_gen, self.pending_load_baseline) {
+            return 0.0;
+        }
+        if let Some(baseline) = self.swap_baseline_xfades {
+            if tel.crossfades_completed > baseline {
+                return tel.active_position_secs.max(0.0);
+            }
+            if tel.crossfade_active {
+                return tel.crossfade_in_position_secs.max(0.0);
+            }
+            return self.seek_base_secs.max(0.0);
+        }
+        if self.swap_baseline_preempts.is_some() {
+            return self.seek_base_secs.max(0.0);
+        }
+        self.current_position_secs(tel.active_position_secs)
     }
 
     fn current_position_secs(&self, engine_pos: f64) -> f64 {
@@ -29586,5 +29605,53 @@ mod tests {
         assert!(!app.mix_save_row_open);
         assert!(app.closing_playback_notice.is_none());
         assert!(!app.has_active_animations());
+    }
+
+    #[test]
+    fn native_position_secs_advances_live_during_crossfade_and_handoff() {
+        let mut app = test_app();
+        app.swap_baseline_xfades = Some(2);
+        app.seek_base_secs = 0.0;
+
+        let mut tel = sc_audio::EngineTelemetry {
+            active_deck: sc_model::DeckId::A,
+            playing: true,
+            voice_playing: false,
+            crossfade_active: false,
+            crossfade_progress: 0.0,
+            crossfade_in_position_secs: 0.0,
+            active_position_secs: 185.0,
+            active_deck_drained: false,
+            underruns: 0,
+            output_frames: 0,
+            stream_errors: 0,
+            crossfades_completed: 2,
+            preempt_swaps: 0,
+            standby_rejected: 0,
+            load_seq: 0,
+            sample_rate: 48_000,
+            peak_left: 0.0,
+            peak_right: 0.0,
+            rms_left: 0.0,
+            rms_right: 0.0,
+        };
+
+        // Pre-drain: mixer hasn't started crossfade yet, stay at 0.0 instead of outgoing 185.0.
+        assert_eq!(app.native_position_secs(&tel), 0.0);
+
+        // Mid-crossfade: report incoming deck's live position.
+        tel.crossfade_active = true;
+        tel.crossfade_in_position_secs = 3.25;
+        assert!((app.native_position_secs(&tel) - 3.25).abs() < 1e-6);
+
+        // Post-completion before Tick clears swap_baseline_xfades: hand off directly to active_position_secs.
+        tel.crossfade_active = false;
+        tel.crossfades_completed = 3;
+        tel.active_position_secs = 6.1;
+        assert!((app.native_position_secs(&tel) - 6.1).abs() < 1e-6);
+
+        // Pending native load still takes precedence and clamps to 0.0.
+        app.active_stream_loading_gen = Some(42);
+        assert_eq!(app.native_position_secs(&tel), 0.0);
     }
 }

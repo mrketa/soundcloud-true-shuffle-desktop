@@ -118,6 +118,7 @@ pub struct EngineTelemetry {
     pub voice_playing: bool,
     pub crossfade_active: bool,
     pub crossfade_progress: f32,
+    pub crossfade_in_position_secs: f64,
     pub active_position_secs: f64,
     pub active_deck_drained: bool,
     pub underruns: u64,
@@ -136,7 +137,10 @@ pub struct EngineTelemetry {
 
 impl EngineTelemetry {
     pub fn from_shared(shared: &MixerSharedTelemetry, sample_rate: u32) -> Self {
+        let crossfades_completed = shared.crossfades_completed.load(Ordering::Acquire);
+        let crossfade_active = shared.crossfade_active.load(Ordering::Acquire);
         let frames = shared.active_frames_played.load(Ordering::Relaxed);
+        let cf_in_frames = shared.crossfade_in_frames.load(Ordering::Relaxed);
         let sr = sample_rate.max(1);
         let active_deck = if shared.active_deck.load(Ordering::Relaxed) == 0 {
             DeckId::A
@@ -179,16 +183,17 @@ impl EngineTelemetry {
             active_deck,
             playing,
             voice_playing,
-            crossfade_active: shared.crossfade_active.load(Ordering::Relaxed),
+            crossfade_active,
             crossfade_progress: f32::from_bits(
                 shared.crossfade_progress_bits.load(Ordering::Relaxed),
             ),
+            crossfade_in_position_secs: cf_in_frames as f64 / sr as f64,
             active_position_secs: frames as f64 / sr as f64,
             active_deck_drained: shared.active_deck_drained.load(Ordering::Relaxed),
             underruns: shared.underruns.load(Ordering::Relaxed),
             output_frames: shared.output_frames.load(Ordering::Relaxed),
             stream_errors: shared.stream_errors.load(Ordering::Relaxed),
-            crossfades_completed: shared.crossfades_completed.load(Ordering::Relaxed),
+            crossfades_completed,
             preempt_swaps: shared.preempt_swaps.load(Ordering::Relaxed),
             standby_rejected: shared.standby_rejected.load(Ordering::Relaxed),
             load_seq: shared.load_seq.load(Ordering::Relaxed),
