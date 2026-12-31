@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use iced::widget::image::Handle;
 
-const MAX_IN_MEMORY_ARTWORK: usize = 400;
-const HARD_MAX_IN_MEMORY_ARTWORK: usize = 600;
+const MAX_IN_MEMORY_ARTWORK: usize = 120;
+const HARD_MAX_IN_MEMORY_ARTWORK: usize = 180;
 const MAX_FAILED_CACHE_ENTRIES: usize = 512;
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 
@@ -290,6 +290,21 @@ impl ArtworkMemoryCache {
         self.handles.insert(url.to_string(), handle);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn clear_for_tray(&mut self) {
+        self.handles.clear();
+        self.handles.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+        self.in_flight.clear();
+        self.in_flight.shrink_to_fit();
+        self.failed_at.clear();
+        self.failed_at.shrink_to_fit();
+        self.dominant_colors
+            .retain(|url, _| self.current_track_pinned.contains(url));
+        self.dominant_colors.shrink_to_fit();
+    }
+
     fn touch_order(&mut self, url: &str) {
         if let Some(pos) = self.order.iter().position(|u| u == url) {
             self.order.remove(pos);
@@ -488,5 +503,41 @@ mod tests {
         let (color_large, thumb_large) = decode_artwork_and_color(&png_bytes, false);
         assert_eq!(color_large, Some(color));
         assert!(thumb_large.is_none());
+    }
+
+    #[test]
+    fn clear_for_tray_drops_caches_keeps_current_track_color_and_allows_refetch() {
+        let mut cache = ArtworkMemoryCache::with_capacity(8);
+        let cur_url = "https://i1.sndcdn.com/artworks-current-t500x500.jpg";
+        let other_url = "https://i1.sndcdn.com/artworks-other-t200x200.jpg";
+        let inflight_url = "https://i1.sndcdn.com/artworks-inflight-t200x200.jpg";
+        let failed_url = "https://i1.sndcdn.com/artworks-failed-t200x200.jpg";
+
+        let mut cur_pins = HashSet::new();
+        cur_pins.insert(cur_url.to_string());
+        cache.set_current_track_pinned(cur_pins);
+
+        assert!(cache.should_fetch(cur_url));
+        cache.mark_finished_with_color(cur_url, Some(fake_jpeg()), Some([10, 20, 30]));
+        assert!(cache.should_fetch(other_url));
+        cache.mark_finished_with_color(other_url, Some(fake_jpeg()), Some([40, 50, 60]));
+        assert!(cache.should_fetch(inflight_url));
+        assert!(!cache.should_fetch(inflight_url));
+        assert!(cache.should_fetch(failed_url));
+        cache.mark_finished(failed_url, None);
+        assert!(!cache.should_fetch(failed_url));
+
+        cache.clear_for_tray();
+
+        assert!(cache.handles.is_empty());
+        assert!(cache.order.is_empty());
+        assert!(cache.in_flight.is_empty());
+        assert!(cache.failed_at.is_empty());
+        assert_eq!(cache.dominant_color(cur_url), Some([10, 20, 30]));
+        assert_eq!(cache.dominant_color(other_url), None);
+        assert!(cache.should_fetch(cur_url));
+        assert!(cache.should_fetch(other_url));
+        assert!(cache.should_fetch(inflight_url));
+        assert!(cache.should_fetch(failed_url));
     }
 }

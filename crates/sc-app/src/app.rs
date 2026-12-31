@@ -6327,6 +6327,7 @@ impl App {
                         self.script_palette_owner = None;
                     }
                     self.pending_script_cmds.clear();
+                    self.clear_script_state_if_inactive();
                 } else {
                     self.push_script_state_and_event(None);
                     self.last_script_ui_refresh = Instant::now() - SCRIPT_UI_REFRESH_INTERVAL;
@@ -7512,6 +7513,9 @@ impl App {
     }
 
     fn maybe_update_companion_artwork_for_url(&mut self, url: &str, data: &[u8]) {
+        if !self.script_subsystem_active() {
+            return;
+        }
         let Some(track) = self.current_track.as_ref() else {
             return;
         };
@@ -7552,6 +7556,9 @@ impl App {
     }
 
     fn refresh_companion_artwork_from_disk(&mut self) {
+        if !self.script_subsystem_active() {
+            return;
+        }
         let Some(track) = self.current_track.as_ref() else {
             self.companion_artwork_is_large = false;
             let mut guard = self
@@ -7850,7 +7857,41 @@ impl App {
         }
     }
 
+    fn script_subsystem_active(&self) -> bool {
+        self.settings.scripts_enabled
+            || self.settings.script_api_server_enabled
+            || self.companion_server.is_some()
+    }
+
+    fn clear_script_state_if_inactive(&mut self) {
+        if self.script_subsystem_active() {
+            return;
+        }
+        *self
+            .script_shared_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = ScriptStateSnapshot::default();
+        *self
+            .companion_artwork
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.companion_artwork_is_large = false;
+        {
+            let mut guard = self
+                .script_search_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+        self.pending_script_cmds.clear();
+        self.pending_script_cmds.shrink_to_fit();
+    }
+
     fn push_script_state_and_event(&mut self, event: Option<ScriptEvent>) {
+        if !self.script_subsystem_active() {
+            return;
+        }
         let snap = self.build_script_state_snapshot();
         {
             let mut guard = self
@@ -7960,6 +8001,7 @@ impl App {
             theme::set_palette_override(None);
             self.script_palette_owner = None;
         }
+        self.clear_script_state_if_inactive();
     }
 
     fn execute_script_command(&mut self, source: &str, cmd: ScriptCommand) -> Task<Message> {
@@ -27013,5 +27055,105 @@ mod tests {
             app.settings.global_hotkey_bindings.get(HotkeyAction::PlayPause),
             Some("Ctrl+Alt+P")
         );
+    }
+
+    #[test]
+    fn script_snapshot_skipped_when_inactive_and_cleared_on_disable() {
+        let mut app = test_app();
+        app.settings.scripts_enabled = false;
+        app.settings.script_api_server_enabled = false;
+        let track = test_track(42, 180_000);
+        let mut track_with_art = track.clone();
+        track_with_art.artwork_url = Some("https://i1.sndcdn.com/artworks-42-large.jpg".to_string());
+        app.current_track = Some(track_with_art.clone());
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![track_with_art],
+            Some(42),
+        );
+
+        // Inactive: push_script_state_and_event and companion artwork updates are no-ops.
+        app.push_script_state_and_event(None);
+        {
+            let snap = app.script_shared_state.read().unwrap();
+            assert!(snap.current_track.is_none());
+            assert!(snap.queue.is_empty());
+            assert!(snap.eq_presets.is_empty());
+            assert!(snap.theme.is_empty());
+        }
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0];
+        app.maybe_update_companion_artwork_for_url(
+            "https://i1.sndcdn.com/artworks-42-t500x500.jpg",
+            &jpeg,
+        );
+        assert!(app.companion_artwork.read().unwrap().is_none());
+        assert!(!app.companion_artwork_is_large);
+
+        // Pre-seeding via script_api_server_enabled still populates script_shared_state.
+        app.settings.script_api_server_enabled = true;
+        app.push_script_state_and_event(None);
+        assert_eq!(
+            app.script_shared_state
+                .read()
+                .unwrap()
+                .current_track
+                .as_ref()
+                .map(|t| t.id),
+            Some(42)
+        );
+        app.maybe_update_companion_artwork_for_url(
+            "https://i1.sndcdn.com/artworks-42-t500x500.jpg",
+            &jpeg,
+        );
+        assert!(app.companion_artwork.read().unwrap().is_some());
+        assert!(app.companion_artwork_is_large);
+        app.script_search_cache
+            .lock()
+            .unwrap()
+            .push_back(track.clone());
+        app.pending_script_cmds
+            .push_back(("test".to_string(), ScriptCommand::Play));
+
+        // Still active: clear_script_state_if_inactive does nothing.
+        app.clear_script_state_if_inactive();
+        assert!(app.script_shared_state.read().unwrap().current_track.is_some());
+        assert!(app.companion_artwork.read().unwrap().is_some());
+        assert_eq!(app.script_search_cache.lock().unwrap().len(), 1);
+        assert_eq!(app.pending_script_cmds.len(), 1);
+
+        // Turning off companion API clears everything when scripts_enabled is also false.
+        app.settings.script_api_server_enabled = false;
+        app.stop_companion_server();
+        {
+            let snap = app.script_shared_state.read().unwrap();
+            assert!(snap.current_track.is_none());
+            assert!(snap.queue.is_empty());
+            assert!(snap.eq_presets.is_empty());
+            assert!(snap.theme.is_empty());
+        }
+        assert!(app.companion_artwork.read().unwrap().is_none());
+        assert!(!app.companion_artwork_is_large);
+        assert!(app.script_search_cache.lock().unwrap().is_empty());
+        assert!(app.pending_script_cmds.is_empty());
+
+        // Enabling scripts populates snapshot; ToggleScriptsEngine off clears it again.
+        app.settings.scripts_enabled = true;
+        app.push_script_state_and_event(None);
+        assert!(app.script_shared_state.read().unwrap().current_track.is_some());
+        app.maybe_update_companion_artwork_for_url(
+            "https://i1.sndcdn.com/artworks-42-t500x500.jpg",
+            &jpeg,
+        );
+        app.script_search_cache.lock().unwrap().push_back(track);
+        app.pending_script_cmds
+            .push_back(("test".to_string(), ScriptCommand::Pause));
+        let _ = app.update(Message::ToggleScriptsEngine);
+        assert!(!app.settings.scripts_enabled);
+        assert!(app.script_shared_state.read().unwrap().current_track.is_none());
+        assert!(app.companion_artwork.read().unwrap().is_none());
+        assert!(!app.companion_artwork_is_large);
+        assert!(app.script_search_cache.lock().unwrap().is_empty());
+        assert!(app.pending_script_cmds.is_empty());
     }
 }

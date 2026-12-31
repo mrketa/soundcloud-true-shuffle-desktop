@@ -64,6 +64,16 @@ impl EnrichmentCache {
     pub fn remove(&mut self, key: &str) {
         self.entries.retain(|(k, _)| k != key);
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn trim_for_tray(&mut self, keep_prefix: Option<&str>) {
+        if let Some(prefix) = keep_prefix.filter(|p| !p.is_empty()) {
+            self.entries.retain(|(k, _)| k.starts_with(prefix));
+        } else {
+            self.entries.clear();
+        }
+        self.entries.shrink_to_fit();
+    }
 }
 
 /// Parses LRC-formatted synced lyrics into sorted `(time_secs, text)` entries.
@@ -680,5 +690,49 @@ bad line
 
         cache.remove(&key);
         assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn enrichment_cache_trim_for_tray_retains_prefix_or_clears() {
+        let mut cache = EnrichmentCache::default();
+        let keep_lyrics = EnrichmentCache::cache_key("Alpha", "Song One", true);
+        let keep_plain = EnrichmentCache::cache_key("Alpha", "Song One", false);
+        let drop_key = EnrichmentCache::cache_key("Beta", "Song Two", true);
+        for (key, artist, title) in [
+            (keep_lyrics.clone(), "Alpha", "Song One"),
+            (keep_plain.clone(), "Alpha", "Song One"),
+            (drop_key.clone(), "Beta", "Song Two"),
+        ] {
+            cache.insert(
+                key,
+                ScriptTrackEnrichment {
+                    query_artist: artist.to_string(),
+                    query_title: title.to_string(),
+                    sources: vec!["itunes".to_string()],
+                    ..Default::default()
+                },
+            );
+        }
+
+        cache.trim_for_tray(Some("alpha|song one|"));
+        assert!(cache.get(&keep_lyrics).is_some());
+        assert!(cache.get(&keep_plain).is_some());
+        assert!(cache.get(&drop_key).is_none());
+
+        cache.trim_for_tray(Some(""));
+        assert!(cache.entries.is_empty());
+
+        cache.insert(
+            keep_lyrics.clone(),
+            ScriptTrackEnrichment {
+                query_artist: "Alpha".to_string(),
+                query_title: "Song One".to_string(),
+                sources: vec!["itunes".to_string()],
+                ..Default::default()
+            },
+        );
+        cache.trim_for_tray(None);
+        assert!(cache.get(&keep_lyrics).is_none());
+        assert!(cache.entries.is_empty());
     }
 }
