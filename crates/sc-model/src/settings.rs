@@ -449,6 +449,8 @@ pub struct AppSettings {
     pub custom_eq_presets: Vec<SavedEqPreset>,
     #[serde(default = "default_true")]
     pub tray_on_close: bool,
+    #[serde(default)]
+    pub low_ram_software_renderer: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
     #[serde(default)]
@@ -599,6 +601,7 @@ impl Default for AppSettings {
             eq: EqSettings::default(),
             custom_eq_presets: Vec::new(),
             tray_on_close: true,
+            low_ram_software_renderer: false,
             global_hotkeys_enabled: true,
             global_hotkey_bindings: GlobalHotkeyBindings::default(),
             repeat_mode: RepeatMode::All,
@@ -1081,5 +1084,18 @@ mod tests {
             roundtrip.global_hotkey_bindings,
             cleaned.global_hotkey_bindings
         );
+    }
+
+    #[test]
+    fn low_ram_software_renderer_defaults_false_and_roundtrips_true() {
+        let decoded_missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!decoded_missing.low_ram_software_renderer);
+
+        let mut settings = AppSettings::default();
+        assert!(!settings.low_ram_software_renderer);
+        settings.low_ram_software_renderer = true;
+        let json = serde_json::to_string(&settings).unwrap();
+        let roundtrip: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(roundtrip.low_ram_software_renderer);
     }
 }

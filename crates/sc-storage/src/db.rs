@@ -104,16 +104,21 @@ impl Database {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 8388608; PRAGMA wal_autocheckpoint = 1000; PRAGMA cache_size = -4000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA journal_size_limit = 8388608; PRAGMA wal_autocheckpoint = 1000; PRAGMA cache_size = -1500;",
         )?;
         let mut db = Self { conn };
         db.migrate()?;
         Ok(db)
     }
 
+    pub fn shrink_memory(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+
     pub fn checkpoint(&self) -> Result<(), StorageError> {
         self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize; PRAGMA shrink_memory;")?;
         Ok(())
     }
 
@@ -920,5 +925,37 @@ mod tests {
         let mixes = db.load_saved_mixes().unwrap();
         assert_eq!(mixes.len(), 32);
         assert!(mixes.iter().any(|m| m.id == skewed.id && m.name == "Skewed Clock Mix"));
+    }
+
+    #[test]
+    fn file_backed_db_sets_cache_size_and_shrinks_memory() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sc_storage_cache_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        let db_path = dir.join("test.sqlite");
+
+        let db = Database::open(&db_path).unwrap();
+        let cache_size: i64 = db
+            .conn()
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -1500);
+        db.shrink_memory().unwrap();
+        db.checkpoint().unwrap();
     }
 }
