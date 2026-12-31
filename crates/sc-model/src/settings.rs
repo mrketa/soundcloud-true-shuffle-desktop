@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{
     CrossfadeCurve, CrossfadePreset, DjArchetype, DjTalkFrequency, DjVoiceId, DjVoiceModel,
-    EqSettings, SavedEqPreset,
+    EqSettings, MixTransitionStyle, SavedEqPreset,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -437,6 +437,8 @@ pub struct AppSettings {
         deserialize_with = "crate::audio::deserialize_crossfade_curve_or_default"
     )]
     pub crossfade_curve: CrossfadeCurve,
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
+    pub mix_transition: MixTransitionStyle,
     #[serde(default)]
     pub custom_crossfade_presets: Vec<CrossfadePreset>,
     #[serde(default = "default_true")]
@@ -595,6 +597,7 @@ impl Default for AppSettings {
             crossfade_enabled: true,
             crossfade_duration_secs: 4.0,
             crossfade_curve: CrossfadeCurve::Smooth,
+            mix_transition: MixTransitionStyle::Auto,
             custom_crossfade_presets: Vec::new(),
             auto_level_enabled: true,
             auto_level_target: AutoLevelTarget::Normal,
@@ -1097,5 +1100,27 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let roundtrip: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(roundtrip.low_ram_software_renderer);
+    }
+
+    #[test]
+    fn mix_transition_defaults_on_missing_or_unknown_and_roundtrips_all_variants() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.mix_transition, MixTransitionStyle::Auto);
+
+        let unknown: AppSettings =
+            serde_json::from_str(r#"{"mix_transition": "QuantumWarp"}"#).unwrap();
+        assert_eq!(unknown.mix_transition, MixTransitionStyle::Auto);
+
+        let null_val: AppSettings = serde_json::from_str(r#"{"mix_transition": null}"#).unwrap();
+        assert_eq!(null_val.mix_transition, MixTransitionStyle::Auto);
+
+        assert_eq!(MixTransitionStyle::all().len(), 11);
+        for &style in MixTransitionStyle::all() {
+            let mut s = AppSettings::default();
+            s.mix_transition = style;
+            let json = serde_json::to_string(&s).unwrap();
+            let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded.mix_transition, style);
+        }
     }
 }

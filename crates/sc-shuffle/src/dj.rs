@@ -1,4 +1,4 @@
-use sc_model::{DjArchetype, Track};
+use sc_model::{DjArchetype, MixTransitionStyle, Track};
 
 use crate::TrueShuffleQueue;
 
@@ -315,6 +315,209 @@ fn transition_score(
     score
 }
 
+#[derive(Debug, Clone)]
+pub struct AutoTransitionContext<'a> {
+    pub outgoing: &'a Track,
+    pub incoming: &'a Track,
+    pub dj_radio_active: bool,
+    pub dj_chapter_changed: bool,
+    pub dj_archetype: Option<DjArchetype>,
+    pub dj_chapter_kind_key: Option<&'a str>,
+    pub dj_voice_announcing: bool,
+}
+
+fn genre_has_any(profile: &TrackMusicalProfile, keywords: &[&str]) -> bool {
+    profile
+        .genre
+        .as_deref()
+        .is_some_and(|g| keywords.iter().any(|kw| g.contains(kw)))
+}
+
+fn is_electronic_club(profile: &TrackMusicalProfile) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "techno",
+        "hardtekk",
+        "tekk",
+        "frenchcore",
+        "hardstyle",
+        "hardcore",
+        "uptempo",
+        "gabber",
+        "house",
+        "trance",
+        "dnb",
+        "drum & bass",
+        "drum and bass",
+        "edm",
+        "dubstep",
+        "electro",
+        "club",
+        "rave",
+        "psytrance",
+    ];
+    genre_has_any(profile, KEYWORDS)
+}
+
+fn is_hardcore_rave(profile: &TrackMusicalProfile) -> bool {
+    genre_has_any(profile, &["hardcore", "frenchcore", "uptempo", "gabber"])
+}
+
+fn is_chill_genre(profile: &TrackMusicalProfile) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "chill", "ambient", "lo-fi", "lofi", "acoustic", "indie", "r&b", "rnb", "soul", "jazz",
+    ];
+    genre_has_any(profile, KEYWORDS)
+}
+
+fn is_urban_or_rock(profile: &TrackMusicalProfile) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "hip-hop", "hip hop", "rap", "trap", "phonk", "drill", "rock", "metal",
+    ];
+    genre_has_any(profile, KEYWORDS)
+}
+
+fn is_hard_urban_or_metal(profile: &TrackMusicalProfile) -> bool {
+    genre_has_any(profile, &["phonk", "trap", "drill", "metal"])
+}
+
+/// Selects a concrete `MixTransitionStyle` for `Auto` mode based on track profiles
+/// and active True DJ radio context. Never returns `Auto` or `None`.
+pub fn pick_auto_mix_transition(ctx: &AutoTransitionContext<'_>) -> MixTransitionStyle {
+    let out_p = TrackMusicalProfile::from_track(ctx.outgoing);
+    let in_p = TrackMusicalProfile::from_track(ctx.incoming);
+    let seed = ctx.outgoing.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ctx.incoming.id;
+
+    // Rule 1: DJ voice announcing (avoid Slam so voice stays clear).
+    if ctx.dj_voice_announcing {
+        let high_energy = ctx.dj_archetype == Some(DjArchetype::PeakEnergy)
+            || ctx.dj_chapter_kind_key == Some("heavy")
+            || is_electronic_club(&in_p)
+            || is_electronic_club(&out_p);
+        return if high_energy {
+            if seed % 2 == 0 {
+                MixTransitionStyle::Rise
+            } else {
+                MixTransitionStyle::Blend
+            }
+        } else if seed % 2 == 0 {
+            MixTransitionStyle::Afterglow
+        } else {
+            MixTransitionStyle::Dissolve
+        };
+    }
+
+    // Rule 2: Active DJ radio chapter transitions.
+    if ctx.dj_radio_active && ctx.dj_chapter_changed {
+        if ctx.dj_archetype == Some(DjArchetype::PeakEnergy)
+            || ctx.dj_chapter_kind_key == Some("heavy")
+        {
+            return MixTransitionStyle::Surge;
+        }
+        if ctx.dj_chapter_kind_key == Some("throwbacks") {
+            return MixTransitionStyle::Afterglow;
+        }
+        if ctx.dj_archetype == Some(DjArchetype::Warmup) {
+            return MixTransitionStyle::Melt;
+        }
+        if let Some(key) = ctx.dj_chapter_kind_key {
+            if matches!(key, "discovery" | "feed") || key.starts_with("prompt:") {
+                return if seed % 2 == 0 {
+                    MixTransitionStyle::Wave
+                } else {
+                    MixTransitionStyle::Dissolve
+                };
+            }
+            if key.starts_with("genre:") || key.starts_with("artist:") {
+                return if is_electronic_club(&in_p) {
+                    MixTransitionStyle::Blend
+                } else {
+                    MixTransitionStyle::Rise
+                };
+            }
+        }
+    }
+
+    // Rule 3: Electronic / club / rave genres.
+    if is_electronic_club(&out_p) || is_electronic_club(&in_p) {
+        let bpm_close = match (out_p.bpm, in_p.bpm) {
+            (Some(bpm_out), Some(bpm_in)) => (bpm_in - bpm_out).abs() <= 10.0,
+            _ => false,
+        };
+        let key_close = match (out_p.key, in_p.key) {
+            (Some(k_out), Some(k_in)) => harmonic_distance(k_out, k_in) <= 1,
+            _ => false,
+        };
+        if bpm_close || key_close {
+            return MixTransitionStyle::Blend;
+        }
+        if let (Some(bpm_out), Some(bpm_in)) = (out_p.bpm, in_p.bpm)
+            && bpm_in > bpm_out + 12.0
+        {
+            return MixTransitionStyle::Surge;
+        }
+        if is_hardcore_rave(&out_p) || is_hardcore_rave(&in_p) {
+            return match seed % 3 {
+                0 => MixTransitionStyle::Slam,
+                1 => MixTransitionStyle::Surge,
+                _ => MixTransitionStyle::Blend,
+            };
+        }
+        return match seed % 3 {
+            0 => MixTransitionStyle::Blend,
+            1 => MixTransitionStyle::Surge,
+            _ => MixTransitionStyle::Rise,
+        };
+    }
+
+    // Rule 4: Chill / ambient / lo-fi / acoustic / indie / R&B / soul / jazz.
+    if is_chill_genre(&out_p) || is_chill_genre(&in_p) {
+        let same_genre = out_p.genre.is_some() && out_p.genre == in_p.genre;
+        let slow_bpm = out_p.bpm.is_some_and(|b| b <= 105.0) || in_p.bpm.is_some_and(|b| b <= 105.0);
+        return if same_genre || slow_bpm {
+            if seed % 2 == 0 {
+                MixTransitionStyle::Melt
+            } else {
+                MixTransitionStyle::Afterglow
+            }
+        } else {
+            MixTransitionStyle::Dissolve
+        };
+    }
+
+    // Rule 5: Hip-hop / rap / trap / phonk / drill / rock / metal.
+    if is_urban_or_rock(&out_p) || is_urban_or_rock(&in_p) {
+        return if is_hard_urban_or_metal(&out_p) || is_hard_urban_or_metal(&in_p) {
+            if seed % 2 == 0 {
+                MixTransitionStyle::Slam
+            } else {
+                MixTransitionStyle::Rise
+            }
+        } else if seed % 2 == 0 {
+            MixTransitionStyle::Wave
+        } else {
+            MixTransitionStyle::Fade
+        };
+    }
+
+    // Rule 6: Fallback / unknown metadata.
+    if ctx.dj_radio_active {
+        match ctx.dj_archetype {
+            Some(DjArchetype::PeakEnergy) => MixTransitionStyle::Surge,
+            Some(DjArchetype::Warmup) => MixTransitionStyle::Melt,
+            Some(DjArchetype::DeepFlow) => MixTransitionStyle::Blend,
+            Some(DjArchetype::Discovery) | None => MixTransitionStyle::Wave,
+        }
+    } else {
+        const FALLBACKS: [MixTransitionStyle; 4] = [
+            MixTransitionStyle::Fade,
+            MixTransitionStyle::Wave,
+            MixTransitionStyle::Blend,
+            MixTransitionStyle::Dissolve,
+        ];
+        FALLBACKS[(seed as usize) % 4]
+    }
+}
+
 /// Greedily orders `tracks` in-place (preserving `tracks[0]` as anchor) for harmonic/BPM flow,
 /// genre continuity, and avoiding back-to-back same-artist plays.
 pub fn sort_tracks_for_dj(tracks: &mut Vec<Track>, archetype: DjArchetype) {
@@ -509,5 +712,246 @@ mod tests {
         let pos_4 = q.order().iter().position(|&id| id == 4).unwrap();
         let pos_5 = q.order().iter().position(|&id| id == 5).unwrap();
         assert_eq!((pos_4 as isize - pos_5 as isize).abs(), 1);
+    }
+
+    fn base_ctx<'a>(outgoing: &'a Track, incoming: &'a Track) -> AutoTransitionContext<'a> {
+        AutoTransitionContext {
+            outgoing,
+            incoming,
+            dj_radio_active: false,
+            dj_chapter_changed: false,
+            dj_archetype: None,
+            dj_chapter_kind_key: None,
+            dj_voice_announcing: false,
+        }
+    }
+
+    #[test]
+    fn pick_auto_rule1_dj_voice_never_slams_and_respects_energy() {
+        let hard_out = mk(10, "Rave (8A)", "ArtistA", "Hardcore");
+        let hard_in = mk(11, "Kick (9A)", "ArtistB", "Hardcore");
+        let mut ctx = base_ctx(&hard_out, &hard_in);
+        ctx.dj_voice_announcing = true;
+        let picked = pick_auto_mix_transition(&ctx);
+        assert!(matches!(
+            picked,
+            MixTransitionStyle::Rise | MixTransitionStyle::Blend
+        ));
+        assert_ne!(picked, MixTransitionStyle::Slam);
+
+        let chill_out = mk(10, "Calm", "ArtistA", "Ambient");
+        let chill_in = mk(11, "Soft", "ArtistB", "Jazz");
+        let mut ctx_chill = base_ctx(&chill_out, &chill_in);
+        ctx_chill.dj_voice_announcing = true;
+        let picked_chill = pick_auto_mix_transition(&ctx_chill);
+        assert!(matches!(
+            picked_chill,
+            MixTransitionStyle::Afterglow | MixTransitionStyle::Dissolve
+        ));
+
+        let mut ctx_peak = base_ctx(&chill_out, &chill_in);
+        ctx_peak.dj_voice_announcing = true;
+        ctx_peak.dj_archetype = Some(DjArchetype::PeakEnergy);
+        assert!(matches!(
+            pick_auto_mix_transition(&ctx_peak),
+            MixTransitionStyle::Rise | MixTransitionStyle::Blend
+        ));
+    }
+
+    #[test]
+    fn pick_auto_rule2_dj_radio_chapter_changes() {
+        let t1 = mk(1, "One", "A", "");
+        let t2 = mk(2, "Two", "B", "");
+
+        let mut peak = base_ctx(&t1, &t2);
+        peak.dj_radio_active = true;
+        peak.dj_chapter_changed = true;
+        peak.dj_archetype = Some(DjArchetype::PeakEnergy);
+        assert_eq!(pick_auto_mix_transition(&peak), MixTransitionStyle::Surge);
+
+        let mut heavy = base_ctx(&t1, &t2);
+        heavy.dj_radio_active = true;
+        heavy.dj_chapter_changed = true;
+        heavy.dj_chapter_kind_key = Some("heavy");
+        assert_eq!(pick_auto_mix_transition(&heavy), MixTransitionStyle::Surge);
+
+        let mut throwbacks = base_ctx(&t1, &t2);
+        throwbacks.dj_radio_active = true;
+        throwbacks.dj_chapter_changed = true;
+        throwbacks.dj_chapter_kind_key = Some("throwbacks");
+        assert_eq!(
+            pick_auto_mix_transition(&throwbacks),
+            MixTransitionStyle::Afterglow
+        );
+
+        let mut warmup = base_ctx(&t1, &t2);
+        warmup.dj_radio_active = true;
+        warmup.dj_chapter_changed = true;
+        warmup.dj_archetype = Some(DjArchetype::Warmup);
+        assert_eq!(pick_auto_mix_transition(&warmup), MixTransitionStyle::Melt);
+
+        for key in ["discovery", "feed", "prompt:late-night"] {
+            let mut disc = base_ctx(&t1, &t2);
+            disc.dj_radio_active = true;
+            disc.dj_chapter_changed = true;
+            disc.dj_chapter_kind_key = Some(key);
+            assert!(matches!(
+                pick_auto_mix_transition(&disc),
+                MixTransitionStyle::Wave | MixTransitionStyle::Dissolve
+            ));
+        }
+
+        let elec_in = mk(3, "Club", "C", "Techno");
+        let mut genre_elec = base_ctx(&t1, &elec_in);
+        genre_elec.dj_radio_active = true;
+        genre_elec.dj_chapter_changed = true;
+        genre_elec.dj_chapter_kind_key = Some("genre:techno");
+        assert_eq!(
+            pick_auto_mix_transition(&genre_elec),
+            MixTransitionStyle::Blend
+        );
+
+        let mut artist_non_elec = base_ctx(&t1, &t2);
+        artist_non_elec.dj_radio_active = true;
+        artist_non_elec.dj_chapter_changed = true;
+        artist_non_elec.dj_chapter_kind_key = Some("artist:42");
+        assert_eq!(
+            pick_auto_mix_transition(&artist_non_elec),
+            MixTransitionStyle::Rise
+        );
+    }
+
+    #[test]
+    fn pick_auto_rule3_electronic_bpm_harmonic_jump_and_hardcore() {
+        let bpm1 = mk(1, "Track 128 BPM", "A", "House");
+        let bpm2 = mk(2, "Track 132 BPM", "B", "Techno");
+        assert_eq!(
+            pick_auto_mix_transition(&base_ctx(&bpm1, &bpm2)),
+            MixTransitionStyle::Blend
+        );
+
+        let key1 = mk(3, "Track (8A)", "A", "Trance");
+        let key2 = mk(4, "Track (9A)", "B", "Trance");
+        assert_eq!(
+            pick_auto_mix_transition(&base_ctx(&key1, &key2)),
+            MixTransitionStyle::Blend
+        );
+
+        let jump_out = mk(5, "Warm 120 BPM", "A", "House");
+        let jump_in = mk(6, "Fast 140 BPM", "B", "DnB");
+        assert_eq!(
+            pick_auto_mix_transition(&base_ctx(&jump_out, &jump_in)),
+            MixTransitionStyle::Surge
+        );
+
+        let hc1 = mk(7, "Kick", "A", "Frenchcore");
+        let hc2 = mk(8, "Bass", "B", "Uptempo");
+        assert!(matches!(
+            pick_auto_mix_transition(&base_ctx(&hc1, &hc2)),
+            MixTransitionStyle::Slam | MixTransitionStyle::Surge | MixTransitionStyle::Blend
+        ));
+
+        let elec1 = mk(9, "Synth", "A", "EDM");
+        let elec2 = mk(10, "Drop", "B", "Dubstep");
+        assert!(matches!(
+            pick_auto_mix_transition(&base_ctx(&elec1, &elec2)),
+            MixTransitionStyle::Blend | MixTransitionStyle::Surge | MixTransitionStyle::Rise
+        ));
+    }
+
+    #[test]
+    fn pick_auto_rule4_chill_and_rule5_hiphop_phonk() {
+        let c1 = mk(1, "Misty", "A", "Lo-Fi");
+        let c2 = mk(2, "Rain", "B", "Lo-Fi");
+        assert!(matches!(
+            pick_auto_mix_transition(&base_ctx(&c1, &c2)),
+            MixTransitionStyle::Melt | MixTransitionStyle::Afterglow
+        ));
+
+        let c_slow = mk(3, "Slow 90 BPM", "A", "Ambient");
+        let c_diff = mk(4, "Drift", "B", "Jazz");
+        assert!(matches!(
+            pick_auto_mix_transition(&base_ctx(&c_slow, &c_diff)),
+            MixTransitionStyle::Melt | MixTransitionStyle::Afterglow
+        ));
+
+        let c_indie = mk(5, "Sun", "A", "Indie");
+        let c_soul = mk(6, "Moon", "B", "Soul");
+        assert_eq!(
+            pick_auto_mix_transition(&base_ctx(&c_indie, &c_soul)),
+            MixTransitionStyle::Dissolve
+        );
+
+        let p1 = mk(7, "Drift", "A", "Phonk");
+        let p2 = mk(8, "808", "B", "Trap");
+        assert!(matches!(
+            pick_auto_mix_transition(&base_ctx(&p1, &p2)),
+            MixTransitionStyle::Slam | MixTransitionStyle::Rise
+        ));
+
+        let r1 = mk(9, "Bars", "A", "Hip-Hop");
+        let r2 = mk(10, "Flow", "B", "Rap");
+        assert!(matches!(
+            pick_auto_mix_transition(&base_ctx(&r1, &r2)),
+            MixTransitionStyle::Wave | MixTransitionStyle::Fade
+        ));
+    }
+
+    #[test]
+    fn pick_auto_rule6_fallback_and_never_returns_auto_or_none() {
+        let u1 = mk(1, "Mystery", "A", "");
+        let u2 = mk(2, "Unknown", "B", "");
+
+        for (arch, expected) in [
+            (Some(DjArchetype::PeakEnergy), MixTransitionStyle::Surge),
+            (Some(DjArchetype::Warmup), MixTransitionStyle::Melt),
+            (Some(DjArchetype::DeepFlow), MixTransitionStyle::Blend),
+            (Some(DjArchetype::Discovery), MixTransitionStyle::Wave),
+            (None, MixTransitionStyle::Wave),
+        ] {
+            let mut ctx = base_ctx(&u1, &u2);
+            ctx.dj_radio_active = true;
+            ctx.dj_archetype = arch;
+            assert_eq!(pick_auto_mix_transition(&ctx), expected);
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for id in 0..32u64 {
+            let a = mk(id, "A", "X", "");
+            let b = mk(100, "B", "Y", "");
+            let picked = pick_auto_mix_transition(&base_ctx(&a, &b));
+            assert_ne!(picked, MixTransitionStyle::Auto);
+            assert_ne!(picked, MixTransitionStyle::None);
+            assert!(matches!(
+                picked,
+                MixTransitionStyle::Fade
+                    | MixTransitionStyle::Wave
+                    | MixTransitionStyle::Blend
+                    | MixTransitionStyle::Dissolve
+            ));
+            seen.insert(picked);
+        }
+        assert_eq!(seen.len(), 4);
+
+        // Exhaustive check across varied combinations: never Auto or None.
+        let genres = ["", "Techno", "Hardcore", "Lo-Fi", "Jazz", "Phonk", "Rap", "Metal"];
+        for (i, g1) in genres.iter().enumerate() {
+            for (j, g2) in genres.iter().enumerate() {
+                let a = mk((i as u64) + 100, "Track 124 BPM (8A)", "A", g1);
+                let b = mk((j as u64) + 200, "Track 140 BPM (9A)", "B", g2);
+                for voice in [false, true] {
+                    for radio in [false, true] {
+                        let mut ctx = base_ctx(&a, &b);
+                        ctx.dj_voice_announcing = voice;
+                        ctx.dj_radio_active = radio;
+                        ctx.dj_chapter_changed = radio;
+                        let picked = pick_auto_mix_transition(&ctx);
+                        assert_ne!(picked, MixTransitionStyle::Auto);
+                        assert_ne!(picked, MixTransitionStyle::None);
+                        assert!(picked.is_enabled_style());
+                    }
+                }
+            }
+        }
     }
 }

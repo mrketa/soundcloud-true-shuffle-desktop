@@ -1,5 +1,159 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TransitionDspFx {
+    #[default]
+    GainOnly,
+    BassSwap,
+    HighPassRise,
+    HighPassSurge,
+    LowPassMelt,
+    ReverbAfterglow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum MixTransitionStyle {
+    #[default]
+    Auto,
+    Fade,
+    Rise,
+    Blend,
+    Wave,
+    Melt,
+    Slam,
+    Dissolve,
+    Surge,
+    Afterglow,
+    None,
+}
+
+impl MixTransitionStyle {
+    pub const fn all() -> &'static [MixTransitionStyle] {
+        &[
+            Self::Auto,
+            Self::Fade,
+            Self::Rise,
+            Self::Blend,
+            Self::Wave,
+            Self::Melt,
+            Self::Slam,
+            Self::Dissolve,
+            Self::Surge,
+            Self::Afterglow,
+            Self::None,
+        ]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fade => "Fade",
+            Self::Rise => "Rise",
+            Self::Blend => "Blend",
+            Self::Wave => "Wave",
+            Self::Melt => "Melt",
+            Self::Slam => "Slam",
+            Self::Dissolve => "Dissolve",
+            Self::Surge => "Surge",
+            Self::Afterglow => "Afterglow",
+            Self::None => "No transition",
+        }
+    }
+
+    pub const fn is_enabled_style(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn dsp_fx(self) -> TransitionDspFx {
+        match self {
+            Self::Blend => TransitionDspFx::BassSwap,
+            Self::Rise => TransitionDspFx::HighPassRise,
+            Self::Surge => TransitionDspFx::HighPassSurge,
+            Self::Melt => TransitionDspFx::LowPassMelt,
+            Self::Afterglow => TransitionDspFx::ReverbAfterglow,
+            Self::Auto | Self::Fade | Self::Wave | Self::Slam | Self::Dissolve | Self::None => {
+                TransitionDspFx::GainOnly
+            }
+        }
+    }
+
+    pub fn default_curve(self) -> CrossfadeCurve {
+        match self {
+            Self::Auto | Self::Fade | Self::None => CrossfadeCurve::Smooth,
+            Self::Blend => CrossfadeCurve::Dj,
+            Self::Rise => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.35, 0.05),
+                out_p2: (0.75, 0.85),
+                in_p1: (0.20, 0.02),
+                in_p2: (0.55, 0.92),
+            },
+            Self::Wave => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.25, 0.35),
+                out_p2: (0.65, 0.95),
+                in_p1: (0.35, 0.05),
+                in_p2: (0.75, 0.65),
+            },
+            Self::Melt => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.45, 0.05),
+                out_p2: (0.65, 0.95),
+                in_p1: (0.35, 0.05),
+                in_p2: (0.55, 0.95),
+            },
+            Self::Slam => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.78, 0.02),
+                out_p2: (0.94, 0.35),
+                in_p1: (0.04, 0.65),
+                in_p2: (0.16, 0.98),
+            },
+            Self::Dissolve => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.15, 0.35),
+                out_p2: (0.55, 0.98),
+                in_p1: (0.45, 0.02),
+                in_p2: (0.85, 0.70),
+            },
+            Self::Surge => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.55, 0.05),
+                out_p2: (0.88, 0.30),
+                in_p1: (0.15, 0.10),
+                in_p2: (0.45, 0.98),
+            },
+            Self::Afterglow => CrossfadeCurve::CustomBezier {
+                linked: false,
+                out_p1: (0.18, 0.45),
+                out_p2: (0.50, 0.98),
+                in_p1: (0.25, 0.08),
+                in_p2: (0.65, 0.95),
+            },
+        }
+    }
+
+    pub fn effective_duration_secs(self, base_secs: f32) -> f32 {
+        let base = if base_secs.is_finite() {
+            base_secs.clamp(0.5, 15.0)
+        } else {
+            4.0
+        };
+        match self {
+            Self::None => 0.0,
+            Self::Slam => base.min(1.1).clamp(0.35, 1.1),
+            Self::Fade | Self::Auto => base,
+            Self::Rise => (base * 1.15).clamp(2.0, 12.0),
+            Self::Wave => (base * 1.2).clamp(2.5, 12.0),
+            Self::Surge => (base * 1.3).clamp(3.0, 12.0),
+            Self::Dissolve => (base * 1.35).clamp(3.0, 14.0),
+            Self::Melt => (base * 1.4).clamp(3.5, 14.0),
+            Self::Afterglow => (base * 1.45).clamp(3.5, 14.0),
+            Self::Blend => (base * 1.5).clamp(4.0, 14.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeckId {
     A,
@@ -601,5 +755,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mix_transition_style_metadata_curves_and_durations() {
+        let all = MixTransitionStyle::all();
+        assert_eq!(all.len(), 11);
+        assert_eq!(MixTransitionStyle::default(), MixTransitionStyle::Auto);
+
+        let mut labels = std::collections::HashSet::new();
+        for &style in all {
+            assert!(labels.insert(style.label()), "duplicate label for {style:?}");
+            assert_eq!(style.is_enabled_style(), style != MixTransitionStyle::None);
+            let dur = style.effective_duration_secs(4.0);
+            assert!(dur.is_finite());
+            if style == MixTransitionStyle::None {
+                assert_eq!(dur, 0.0);
+            } else {
+                assert!(dur > 0.0);
+            }
+            let _ = style.default_curve();
+        }
+
+        assert_eq!(MixTransitionStyle::None.label(), "No transition");
+        assert_eq!(MixTransitionStyle::Blend.dsp_fx(), TransitionDspFx::BassSwap);
+        assert_eq!(MixTransitionStyle::Rise.dsp_fx(), TransitionDspFx::HighPassRise);
+        assert_eq!(MixTransitionStyle::Surge.dsp_fx(), TransitionDspFx::HighPassSurge);
+        assert_eq!(MixTransitionStyle::Melt.dsp_fx(), TransitionDspFx::LowPassMelt);
+        assert_eq!(MixTransitionStyle::Afterglow.dsp_fx(), TransitionDspFx::ReverbAfterglow);
+        assert_eq!(MixTransitionStyle::Fade.dsp_fx(), TransitionDspFx::GainOnly);
+
+        assert_eq!(MixTransitionStyle::Blend.default_curve(), CrossfadeCurve::Dj);
+        assert_eq!(MixTransitionStyle::Fade.default_curve(), CrossfadeCurve::Smooth);
+        assert!((MixTransitionStyle::Slam.effective_duration_secs(6.0) - 1.1).abs() < 1e-6);
+        assert!((MixTransitionStyle::Slam.effective_duration_secs(0.1) - 0.5).abs() < 1e-6);
+        assert!((MixTransitionStyle::Fade.effective_duration_secs(f32::NAN) - 4.0).abs() < 1e-6);
     }
 }

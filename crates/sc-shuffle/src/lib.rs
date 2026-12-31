@@ -5,8 +5,8 @@ pub mod dj_voice;
 use std::collections::{HashMap, HashSet};
 
 pub use dj::{
-    CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm, parse_camelot_key,
-    sort_tracks_for_dj,
+    AutoTransitionContext, CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm,
+    parse_camelot_key, pick_auto_mix_transition, sort_tracks_for_dj,
 };
 pub use dj_radio::{DjChapterKind, DjChapterPlan, DjPromptIntent, DjRadioLibrary, DjRadioSession};
 pub use dj_voice::{
