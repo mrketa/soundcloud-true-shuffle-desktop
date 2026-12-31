@@ -1145,10 +1145,30 @@ pub fn btn_nav_history(theme: &Theme, enabled: bool, status: button::Status) -> 
     }
 }
 
+#[inline]
+pub fn with_alpha(c: Color, alpha: f32) -> Color {
+    Color {
+        a: c.a * alpha.clamp(0.0, 1.0),
+        ..c
+    }
+}
+
+pub fn popover_backdrop_alpha(alpha: f32, max_dim: f32) -> container::Style {
+    let a = alpha.clamp(0.0, 1.0);
+    container::Style {
+        background: Some(Color::from_rgba(0.0, 0.0, 0.0, max_dim.clamp(0.0, 1.0) * a).into()),
+        ..Default::default()
+    }
+}
+
 pub fn hairline_divider(theme: &Theme) -> container::Style {
+    hairline_divider_alpha(theme, 1.0)
+}
+
+pub fn hairline_divider_alpha(theme: &Theme, alpha: f32) -> container::Style {
     let p = palette_of(theme);
     container::Style {
-        background: Some(p.overlay(0.08).into()),
+        background: Some(with_alpha(p.overlay(0.08), alpha).into()),
         ..Default::default()
     }
 }
@@ -1374,7 +1394,12 @@ pub fn btn_subtle_pill(theme: &Theme, active: bool, status: button::Status) -> b
     }
 }
 
-pub fn btn_mix_pill(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+pub fn btn_mix_pill_alpha(
+    theme: &Theme,
+    active: bool,
+    status: button::Status,
+    alpha: f32,
+) -> button::Style {
     let p = palette_of(theme);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let pressed = matches!(status, button::Status::Pressed);
@@ -1399,27 +1424,27 @@ pub fn btn_mix_pill(theme: &Theme, active: bool, status: button::Status) -> butt
             (fill, rgb(0x121212))
         }
     } else if p.is_light {
-        let alpha = if pressed {
+        let a = if pressed {
             0.17
         } else if hovered {
             0.13
         } else {
             0.07
         };
-        (Color::from_rgba(0.0, 0.0, 0.0, alpha), p.text_primary)
+        (Color::from_rgba(0.0, 0.0, 0.0, a), p.text_primary)
     } else {
-        let alpha = if pressed {
+        let a = if pressed {
             0.22
         } else if hovered {
             0.17
         } else {
             0.10
         };
-        (Color::from_rgba(1.0, 1.0, 1.0, alpha), p.text_primary)
+        (Color::from_rgba(1.0, 1.0, 1.0, a), p.text_primary)
     };
     button::Style {
-        background: Some(bg.into()),
-        text_color,
+        background: Some(with_alpha(bg, alpha).into()),
+        text_color: with_alpha(text_color, alpha),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -1554,6 +1579,15 @@ pub fn btn_hotkey_cap(
 }
 
 pub fn btn_ghost(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    btn_ghost_alpha(theme, active, status, 1.0)
+}
+
+pub fn btn_ghost_alpha(
+    theme: &Theme,
+    active: bool,
+    status: button::Status,
+    alpha: f32,
+) -> button::Style {
     let p = palette_of(theme);
     let (bg, border_color, border_w, text_color) = if active {
         match status {
@@ -1569,10 +1603,10 @@ pub fn btn_ghost(theme: &Theme, active: bool, status: button::Status) -> button:
         }
     };
     button::Style {
-        background: Some(bg.into()),
-        text_color,
+        background: Some(with_alpha(bg, alpha).into()),
+        text_color: with_alpha(text_color, alpha),
         border: Border {
-            color: border_color,
+            color: with_alpha(border_color, alpha),
             width: border_w,
             radius: 6.0.into(),
         },
@@ -2346,7 +2380,7 @@ pub fn btn_dj_send(
     }
 }
 
-pub fn onboarding_backdrop(theme: &Theme) -> container::Style {
+pub fn onboarding_backdrop_alpha(theme: &Theme, alpha: f32) -> container::Style {
     let p = palette_of(theme);
     let bg = if layout_of(theme) == ThemeLayout::LiquidGlass {
         Color::from_rgba8(4, 8, 16, 0.48)
@@ -2356,12 +2390,12 @@ pub fn onboarding_backdrop(theme: &Theme) -> container::Style {
         Color::from_rgba8(4, 6, 12, 0.68)
     };
     container::Style {
-        background: Some(bg.into()),
+        background: Some(with_alpha(bg, alpha).into()),
         ..Default::default()
     }
 }
 
-pub fn onboarding_modal_surface(theme: &Theme) -> container::Style {
+pub fn onboarding_modal_surface_alpha(theme: &Theme, alpha: f32) -> container::Style {
     let p = palette_of(theme);
     let (bg, border_color, radius) = if layout_of(theme) == ThemeLayout::LiquidGlass {
         (
@@ -2373,15 +2407,20 @@ pub fn onboarding_modal_surface(theme: &Theme) -> container::Style {
         (p.bg_island, p.border_strong, 12.0)
     };
     container::Style {
-        background: Some(bg.into()),
+        background: Some(with_alpha(bg, alpha).into()),
         border: Border {
-            color: border_color,
+            color: with_alpha(border_color, alpha),
             width: 1.0,
             radius: radius.into(),
         },
-        text_color: Some(p.text_primary),
+        text_color: Some(with_alpha(p.text_primary, alpha)),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.22 } else { 0.48 }),
+            color: Color::from_rgba(
+                0.0,
+                0.0,
+                0.0,
+                (if p.is_light { 0.22 } else { 0.48 }) * alpha.clamp(0.0, 1.0),
+            ),
             offset: iced::Vector::new(0.0, 12.0),
             blur_radius: 32.0,
         },
@@ -2423,6 +2462,14 @@ pub fn btn_onboarding_card(
 }
 
 pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    toggler_style_alpha(theme, status, 1.0)
+}
+
+pub fn toggler_style_alpha(
+    theme: &Theme,
+    status: toggler::Status,
+    alpha: f32,
+) -> toggler::Style {
     let p = palette_of(theme);
     let (background, foreground, border_w, border_color) = match status {
         toggler::Status::Active { is_toggled: true } => {
@@ -2451,10 +2498,10 @@ pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
         }
     };
     toggler::Style {
-        background: background.into(),
+        background: with_alpha(background, alpha).into(),
         background_border_width: border_w,
-        background_border_color: border_color,
-        foreground: foreground.into(),
+        background_border_color: with_alpha(border_color, alpha),
+        foreground: with_alpha(foreground, alpha).into(),
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
         text_color: None,
@@ -2671,25 +2718,24 @@ pub fn btn_icon_toggle(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-pub fn context_menu_surface(theme: &Theme) -> container::Style {
+pub fn context_menu_surface_alpha(theme: &Theme, alpha: f32, radius: f32) -> container::Style {
     let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let bg = if p.is_glass {
+        Color { r: 0.07, g: 0.11, b: 0.20, a: 0.92 }
+    } else {
+        p.bg_elevated
+    };
     container::Style {
-        background: Some(
-            if p.is_glass {
-                Color { r: 0.07, g: 0.11, b: 0.20, a: 0.92 }
-            } else {
-                p.bg_elevated
-            }
-            .into(),
-        ),
+        background: Some(with_alpha(bg, a).into()),
         border: Border {
-            color: p.border_strong,
+            color: with_alpha(p.border_strong, a),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: radius.into(),
         },
-        text_color: Some(p.text_primary),
+        text_color: Some(with_alpha(p.text_primary, a)),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.18 } else { 0.48 }),
+            color: Color::from_rgba(0.0, 0.0, 0.0, (if p.is_light { 0.18 } else { 0.48 }) * a),
             offset: iced::Vector::new(0.0, 10.0),
             blur_radius: 28.0,
         },
@@ -2697,10 +2743,11 @@ pub fn context_menu_surface(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn btn_context_menu_item(
+pub fn btn_context_menu_item_alpha(
     theme: &Theme,
     danger: bool,
     status: button::Status,
+    alpha: f32,
 ) -> button::Style {
     let p = palette_of(theme);
     let (bg, text_color) = if danger {
@@ -2719,8 +2766,8 @@ pub fn btn_context_menu_item(
         (bg, p.text_primary)
     };
     button::Style {
-        background: Some(bg.into()),
-        text_color,
+        background: Some(with_alpha(bg, alpha).into()),
+        text_color: with_alpha(text_color, alpha),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -2732,25 +2779,24 @@ pub fn btn_context_menu_item(
 }
 
 
-pub fn toast_surface(theme: &Theme) -> container::Style {
+pub fn toast_surface_alpha(theme: &Theme, alpha: f32) -> container::Style {
     let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let bg = if p.is_glass {
+        Color { r: 0.08, g: 0.12, b: 0.22, a: 0.92 }
+    } else {
+        p.bg_elevated
+    };
     container::Style {
-        background: Some(
-            if p.is_glass {
-                Color { r: 0.08, g: 0.12, b: 0.22, a: 0.92 }
-            } else {
-                p.bg_elevated
-            }
-            .into(),
-        ),
+        background: Some(with_alpha(bg, a).into()),
         border: Border {
-            color: p.border_strong,
+            color: with_alpha(p.border_strong, a),
             width: 1.0,
             radius: 999.0.into(),
         },
-        text_color: Some(p.text_primary),
+        text_color: Some(with_alpha(p.text_primary, a)),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.16 } else { 0.44 }),
+            color: Color::from_rgba(0.0, 0.0, 0.0, (if p.is_light { 0.16 } else { 0.44 }) * a),
             offset: iced::Vector::new(0.0, 8.0),
             blur_radius: 22.0,
         },
@@ -2776,26 +2822,31 @@ pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> 
     }
 }
 
-pub fn fullscreen_ambient_surface(theme: &Theme, dominant: Option<[u8; 3]>) -> container::Style {
+pub fn fullscreen_ambient_surface_alpha(
+    theme: &Theme,
+    dominant: Option<[u8; 3]>,
+    alpha: f32,
+) -> container::Style {
     let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
     let (bg, top_tint) = if let Some(rgb_dom) = dominant {
         let dom = clamped_ambient_dom(rgb_dom, p.is_light);
         let bg_t = if p.is_light { 0.11 } else { 0.16 };
         let top_t = if p.is_light { 0.22 } else { 0.30 };
         (
-            mix_color(p.bg_base, dom, bg_t, 1.0),
-            mix_color(p.bg_base, dom, top_t, 1.0),
+            mix_color(p.bg_base, dom, bg_t, a),
+            mix_color(p.bg_base, dom, top_t, a),
         )
     } else {
-        (p.bg_base, p.bg_island)
+        (with_alpha(p.bg_base, a), with_alpha(p.bg_island, a))
     };
     let grad = Linear::new(Radians(std::f32::consts::PI))
         .add_stop(0.0, top_tint)
         .add_stop(0.62, bg)
-        .add_stop(1.0, p.bg_base);
+        .add_stop(1.0, with_alpha(p.bg_base, a));
     container::Style {
         background: Some(grad.into()),
-        text_color: Some(p.text_primary),
+        text_color: Some(with_alpha(p.text_primary, a)),
         ..Default::default()
     }
 }
@@ -3020,7 +3071,7 @@ mod tests {
             relative_luminance(dark_clamped)
         );
         let dark_theme = build_theme(ThemeMode::TrueShuffleDark);
-        let fs_dark = fullscreen_ambient_surface(&dark_theme, Some([255, 255, 255]));
+        let fs_dark = fullscreen_ambient_surface_alpha(&dark_theme, Some([255, 255, 255]), 1.0);
         if let Some(Background::Gradient(Gradient::Linear(g))) = fs_dark.background {
             let first = g.stops[0].expect("top tint stop").color;
             assert!(

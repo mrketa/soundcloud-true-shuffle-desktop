@@ -44,7 +44,7 @@ use sc_shuffle::{
 };
 use sc_storage::AppStorage;
 
-use crate::anim::{EasedValue, ease_out_back, ease_out_cubic};
+use crate::anim::{EaseCurve, EasedValue, ease_out_back, ease_out_cubic};
 use crate::artwork::{
     ArtworkMemoryCache, DecodedThumbRgba, artwork_fallback_urls, decode_artwork_and_color,
     is_valid_image_bytes, large_artwork_url, thumbnail_url,
@@ -1488,6 +1488,19 @@ pub struct App {
     volume_anim: EasedValue,
     toast_anim: EasedValue,
     dj_chat_anim: EasedValue,
+    mix_popover_anim: EasedValue,
+    output_device_anim: EasedValue,
+    profile_menu_anim: EasedValue,
+    error_popover_anim: EasedValue,
+    context_menu_anim: EasedValue,
+    closing_context_menu: Option<ContextMenuState>,
+    fullscreen_anim: EasedValue,
+    onboarding_anim: EasedValue,
+    onboarding_step_anim: EasedValue,
+    list_filter_anim: EasedValue,
+    queue_tab_anim: EasedValue,
+    xfade_save_anim: EasedValue,
+    eq_save_anim: EasedValue,
     app_started_at: Instant,
     anim_now: Instant,
 
@@ -1846,15 +1859,32 @@ impl App {
             update_checking: false,
             update_stage: UpdateStage::Idle,
             update_download_progress: Arc::new(AtomicU8::new(0)),
-            dock_anim: EasedValue::new(0.0, 220),
-            sidebar_anim: EasedValue::new(initial_sidebar, 180),
-            right_panel_anim: EasedValue::new(1.0, 200),
-            view_enter_anim: EasedValue::new(1.0, 180),
+            dock_anim: EasedValue::with_curve(0.0, 220, EaseCurve::QuintOut),
+            sidebar_anim: EasedValue::with_curve(initial_sidebar, 190, EaseCurve::QuintOut),
+            right_panel_anim: EasedValue::with_curve(1.0, 210, EaseCurve::QuintOut),
+            view_enter_anim: EasedValue::with_curve(1.0, 190, EaseCurve::QuintOut),
             waveform_reveal_anim: EasedValue::new(1.0, 220),
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(initial_vol, 140),
-            toast_anim: EasedValue::new(0.0, 160),
-            dj_chat_anim: EasedValue::new(0.0, 180),
+            toast_anim: EasedValue::with_curve(0.0, 180, EaseCurve::QuintOut),
+            dj_chat_anim: EasedValue::with_curve(0.0, 190, EaseCurve::SpringBack),
+            mix_popover_anim: EasedValue::with_curve(0.0, 185, EaseCurve::SpringBack),
+            output_device_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
+            profile_menu_anim: EasedValue::with_curve(0.0, 165, EaseCurve::SpringBack),
+            error_popover_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
+            context_menu_anim: EasedValue::with_curve(0.0, 140, EaseCurve::SpringBack),
+            closing_context_menu: None,
+            fullscreen_anim: EasedValue::with_curve(0.0, 240, EaseCurve::QuintOut),
+            onboarding_anim: EasedValue::with_curve(
+                if onboarding_open { 1.0 } else { 0.0 },
+                230,
+                EaseCurve::QuintOut,
+            ),
+            onboarding_step_anim: EasedValue::with_curve(1.0, 175, EaseCurve::QuintOut),
+            list_filter_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
+            queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
+            xfade_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
+            eq_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             app_started_at: Instant::now(),
             anim_now: Instant::now(),
             script_manager,
@@ -1988,6 +2018,104 @@ impl App {
         self.dj_chat_anim.set_target(if open { 1.0 } else { 0.0 });
     }
 
+    fn set_mix_popover_open(&mut self, open: bool) {
+        self.mix_popover_open = open;
+        self.mix_popover_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_output_device_popover_open(&mut self, open: bool) {
+        self.output_device_popover_open = open;
+        self.output_device_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_profile_menu_open(&mut self, open: bool) {
+        self.profile_menu_open = open;
+        self.profile_menu_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_error_popover_open(&mut self, open: bool) {
+        self.error_popover_open = open;
+        self.error_popover_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn open_context_menu(&mut self, cm: ContextMenuState) {
+        self.closing_context_menu = None;
+        self.context_menu = Some(cm);
+        self.context_menu_anim.reset_and_animate(0.0, 1.0);
+    }
+
+    fn close_context_menu(&mut self) {
+        if let Some(cm) = self.context_menu.take() {
+            self.closing_context_menu = Some(cm);
+            self.context_menu_anim.set_target(0.0);
+        }
+    }
+
+    fn set_fullscreen_now_playing(&mut self, open: bool) {
+        self.fullscreen_now_playing = open;
+        self.fullscreen_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_onboarding_open(&mut self, open: bool) {
+        self.onboarding_open = open;
+        self.onboarding_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_list_filter_open(&mut self, open: bool) {
+        self.list_filter_open = open;
+        self.list_filter_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_xfade_save_open(&mut self, open: bool) {
+        self.xfade_save_open = open;
+        self.xfade_save_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_eq_save_open(&mut self, open: bool) {
+        self.eq_save_open = open;
+        self.eq_save_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    #[cfg(test)]
+    fn close_all_popouts(&mut self) {
+        self.set_mix_popover_open(false);
+        self.set_output_device_popover_open(false);
+        self.set_profile_menu_open(false);
+        self.set_error_popover_open(false);
+        self.set_dj_chat_open(false);
+        self.close_context_menu();
+    }
+
+    fn snap_all_popouts_closed(&mut self) {
+        self.mix_popover_open = false;
+        self.mix_popover_anim.snap(0.0);
+        self.output_device_popover_open = false;
+        self.output_device_anim.snap(0.0);
+        self.profile_menu_open = false;
+        self.profile_menu_anim.snap(0.0);
+        self.error_popover_open = false;
+        self.error_popover_anim.snap(0.0);
+        self.dj_chat_open = false;
+        self.dj_chat_anim.snap(0.0);
+        self.context_menu = None;
+        self.closing_context_menu = None;
+        self.context_menu_anim.snap(0.0);
+        self.fullscreen_now_playing = false;
+        self.fullscreen_anim.snap(0.0);
+        self.onboarding_open = false;
+        self.onboarding_anim.snap(0.0);
+        self.list_filter_open = false;
+        self.list_filter_anim.snap(0.0);
+        self.toast = None;
+        self.toast_anim.snap(0.0);
+        self.onboarding_step_anim.snap(1.0);
+        self.queue_tab_anim.snap(1.0);
+        self.xfade_save_open = false;
+        self.xfade_save_anim.snap(0.0);
+        self.eq_save_open = false;
+        self.eq_save_anim.snap(0.0);
+    }
+
     fn is_dj_typing(&self) -> bool {
         self.dj_discovery_fetching
             || self.dj_prompt_fetching.is_some()
@@ -2023,6 +2151,18 @@ impl App {
             || self.volume_anim.is_active()
             || self.toast_anim.is_active()
             || self.dj_chat_anim.is_active()
+            || self.mix_popover_anim.is_active()
+            || self.output_device_anim.is_active()
+            || self.profile_menu_anim.is_active()
+            || self.error_popover_anim.is_active()
+            || self.context_menu_anim.is_active()
+            || self.fullscreen_anim.is_active()
+            || self.onboarding_anim.is_active()
+            || self.onboarding_step_anim.is_active()
+            || self.list_filter_anim.is_active()
+            || self.queue_tab_anim.is_active()
+            || self.xfade_save_anim.is_active()
+            || self.eq_save_anim.is_active()
             || ((self.dj_chat_open || self.dj_chat_anim.value() > 0.03)
                 && (self.has_animating_dj_bubbles()
                     || self.is_dj_typing()
@@ -2103,7 +2243,27 @@ impl App {
                 self.playhead_anim.tick(now);
                 self.volume_anim.tick(now);
                 self.toast_anim.tick(now);
+                if self.toast.as_ref().is_some_and(|(_, deadline)| now >= *deadline)
+                    && self.toast_anim.value() <= 0.02
+                {
+                    self.toast = None;
+                }
                 self.dj_chat_anim.tick(now);
+                self.mix_popover_anim.tick(now);
+                self.output_device_anim.tick(now);
+                self.profile_menu_anim.tick(now);
+                self.error_popover_anim.tick(now);
+                self.context_menu_anim.tick(now);
+                if self.context_menu.is_none() && self.context_menu_anim.value() <= 0.02 {
+                    self.closing_context_menu = None;
+                }
+                self.fullscreen_anim.tick(now);
+                self.onboarding_anim.tick(now);
+                self.onboarding_step_anim.tick(now);
+                self.list_filter_anim.tick(now);
+                self.queue_tab_anim.tick(now);
+                self.xfade_save_anim.tick(now);
+                self.eq_save_anim.tick(now);
                 Task::none()
             }
             Message::MainWindowOpened(id) => {
@@ -2113,8 +2273,8 @@ impl App {
                 }
                 self.main_scroll_y = 0.0;
                 self.queue_scroll_y = 0.0;
-                self.context_menu = None;
-                self.error_popover_open = false;
+                self.close_context_menu();
+                self.set_error_popover_open(false);
                 self.is_maximized = false;
                 self.is_fullscreen = false;
                 Task::batch([
@@ -2157,9 +2317,7 @@ impl App {
                         if let Ok(mut g) = MAIN_WINDOW_ID.lock() {
                             *g = None;
                         }
-                        self.context_menu = None;
-                        self.error_popover_open = false;
-                        self.mix_popover_open = false;
+                        self.snap_all_popouts_closed();
                         self.main_scroll_y = 0.0;
                         self.queue_scroll_y = 0.0;
                         if self.mini_window.is_none() {
@@ -2190,8 +2348,8 @@ impl App {
             }
             Message::WindowResized(id, size) => {
                 if Some(id) == self.main_window {
-                    self.context_menu = None;
-                    self.error_popover_open = false;
+                    self.close_context_menu();
+                    self.set_error_popover_open(false);
                     self.window_size = size;
                     self.main_viewport_h = (size.height - 230.0).max(200.0);
                     self.queue_viewport_h = (size.height - 290.0).max(200.0);
@@ -2402,7 +2560,7 @@ impl App {
             }
             Message::Tick => self.handle_tick(),
             Message::SignInPressed => {
-                self.profile_menu_open = false;
+                self.set_profile_menu_open(false);
                 crate::diagnostics::record_breadcrumb("sign-in requested");
                 self.sign_in_in_flight = true;
                 self.onboarding_auth_error = None;
@@ -2468,7 +2626,7 @@ impl App {
                 }
             },
             Message::SignOutPressed => {
-                self.profile_menu_open = false;
+                self.set_profile_menu_open(false);
                 crate::diagnostics::info("auth", "user signed out");
                 crate::diagnostics::record_breadcrumb("sign-out");
                 let _ = sc_auth::CredentialStore::clear(&KeyringCredentialStore::default());
@@ -2478,7 +2636,7 @@ impl App {
                 Task::none()
             }
             Message::OpenActionWindow(url, title) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.status_line = "Opening SoundCloud window...".to_string();
                 Task::perform(
                     async move {
@@ -2592,16 +2750,16 @@ impl App {
                 }
             }
             Message::ToggleProfileMenu => {
-                self.context_menu = None;
-                self.error_popover_open = false;
-                self.output_device_popover_open = false;
-                self.mix_popover_open = false;
+                self.close_context_menu();
+                self.set_error_popover_open(false);
+                self.set_output_device_popover_open(false);
+                self.set_mix_popover_open(false);
                 self.set_dj_chat_open(false);
-                self.profile_menu_open = !self.profile_menu_open;
+                self.set_profile_menu_open(!self.profile_menu_open);
                 Task::none()
             }
             Message::CloseProfileMenu => {
-                self.profile_menu_open = false;
+                self.set_profile_menu_open(false);
                 Task::none()
             }
             Message::SettingsSearchChanged(q) => {
@@ -2780,7 +2938,7 @@ impl App {
                 Task::none()
             }
             Message::PlayPlaylistById(pid, force_shuffle) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 if let Some(pl) = self.loaded_playlists.get(&pid) {
                     let tracks = pl.tracks.clone();
                     let title = pl.title.clone();
@@ -2840,29 +2998,29 @@ impl App {
             }
             Message::OpenContextMenu(target) => {
                 self.cancel_queue_drag();
-                self.error_popover_open = false;
-                self.profile_menu_open = false;
-                self.output_device_popover_open = false;
-                self.mix_popover_open = false;
+                self.set_error_popover_open(false);
+                self.set_profile_menu_open(false);
+                self.set_output_device_popover_open(false);
+                self.set_mix_popover_open(false);
                 self.set_dj_chat_open(false);
-                self.context_menu = Some(ContextMenuState {
+                self.open_context_menu(ContextMenuState {
                     target,
                     pos: load_cursor_pos(),
                 });
                 Task::none()
             }
             Message::CloseContextMenu => {
-                self.context_menu = None;
+                self.close_context_menu();
                 Task::none()
             }
             Message::CopyToClipboard(val) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.status_line = "Copied link to clipboard".to_string();
                 self.show_toast("Copied link");
                 iced::clipboard::write(val)
             }
             Message::MergePlaylistPressed(pid) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 if let Some(pl) = self.loaded_playlists.get(&pid) {
                     let title = pl.title.clone();
                     let tracks = pl.tracks.clone();
@@ -2904,8 +3062,8 @@ impl App {
                 Task::none()
             }
             Message::FocusOmnibar => {
-                self.context_menu = None;
-                self.fullscreen_now_playing = false;
+                self.close_context_menu();
+                self.set_fullscreen_now_playing(false);
                 if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic
                     && self.settings.sidebar_collapsed
                 {
@@ -2916,8 +3074,8 @@ impl App {
                 iced::widget::operation::focus(omnibar_id())
             }
             Message::ToggleListFilter => {
-                self.context_menu = None;
-                self.fullscreen_now_playing = false;
+                self.close_context_menu();
+                self.set_fullscreen_now_playing(false);
                 if matches!(
                     self.active_nav,
                     ActiveNav::DjRadio
@@ -2927,7 +3085,7 @@ impl App {
                 ) {
                     return iced::widget::operation::focus(omnibar_id());
                 }
-                self.list_filter_open = !self.list_filter_open;
+                self.set_list_filter_open(!self.list_filter_open);
                 if self.list_filter_open {
                     iced::widget::operation::focus(list_filter_id())
                 } else {
@@ -2965,9 +3123,12 @@ impl App {
                 self.queue_visible_artwork_fetches()
             }
             Message::OpenNowPlayingPanel => {
-                self.context_menu = None;
-                self.profile_menu_open = false;
-                self.queue_tab = QueueTab::NowPlaying;
+                self.close_context_menu();
+                self.set_profile_menu_open(false);
+                if self.queue_tab != QueueTab::NowPlaying {
+                    self.queue_tab = QueueTab::NowPlaying;
+                    self.queue_tab_anim.reset_and_animate(0.0, 1.0);
+                }
                 self.last_queue_art_window = None;
                 if !self.show_queue {
                     self.show_queue = true;
@@ -2976,7 +3137,7 @@ impl App {
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::ToggleXfadeSaveRow => {
-                self.xfade_save_open = !self.xfade_save_open;
+                self.set_xfade_save_open(!self.xfade_save_open);
                 if !self.xfade_save_open {
                     self.xfade_preset_name.clear();
                 }
@@ -3010,7 +3171,7 @@ impl App {
                     return Task::none();
                 }
                 self.list_filter.clear();
-                self.list_filter_open = false;
+                self.set_list_filter_open(false);
                 self.track_sort = TrackSort::Default;
                 self.main_order_cache.borrow_mut().take();
                 self.last_main_art_window = None;
@@ -3026,7 +3187,7 @@ impl App {
                     } else {
                         format!("https://{q}")
                     };
-                    self.profile_menu_open = false;
+                    self.set_profile_menu_open(false);
                     if self.active_nav != ActiveNav::PasteUrl {
                         self.nav_back_stack.push(self.active_nav.clone());
                         if self.nav_back_stack.len() > 32 {
@@ -3052,7 +3213,7 @@ impl App {
                     ])
                 } else {
                     self.search_query = q.clone();
-                    self.profile_menu_open = false;
+                    self.set_profile_menu_open(false);
                     if self.active_nav != ActiveNav::Search {
                         self.nav_back_stack.push(self.active_nav.clone());
                         if self.nav_back_stack.len() > 32 {
@@ -3140,7 +3301,7 @@ impl App {
                 Task::none()
             }
             Message::PlayFromActiveSource(start_id, force_shuffle) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.deactivate_dj_radio();
                 self.cancel_dj_voice_overlay();
                 let (source_id, label, tracks) = self.current_source_snapshot();
@@ -3213,7 +3374,7 @@ impl App {
                 ])
             }
             Message::PlayTrackInQueue(idx) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.cancel_dj_voice_overlay();
                 self.consecutive_playback_errors = 0;
                 if let Some(track) = self.queue.jump_to(idx).cloned() {
@@ -3226,7 +3387,7 @@ impl App {
                 Task::none()
             }
             Message::PlayNextTrack(track) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 if self.queue.is_blocked(&track) {
                     let msg = self.tr().toast_track_blocked;
                     self.status_line = msg.to_string();
@@ -3696,7 +3857,7 @@ impl App {
                     }
                     let auto_advance = self.settings.drm_policy == DrmPolicy::SkipInShuffle;
                     self.current_track = None;
-                    self.fullscreen_now_playing = false;
+                    self.set_fullscreen_now_playing(false);
                     return self.handle_track_playback_failure(
                         track.clone(),
                         PlaybackNotice::DrmProtected(track),
@@ -3851,10 +4012,10 @@ impl App {
             }
             Message::ToggleFullscreenNowPlaying => {
                 if self.current_track.is_none() {
-                    self.fullscreen_now_playing = false;
+                    self.set_fullscreen_now_playing(false);
                     return Task::none();
                 }
-                self.fullscreen_now_playing = !self.fullscreen_now_playing;
+                self.set_fullscreen_now_playing(!self.fullscreen_now_playing);
                 self.lyrics_last_active_idx = None;
                 if self.fullscreen_now_playing {
                     return Task::batch([
@@ -3865,7 +4026,7 @@ impl App {
                 Task::none()
             }
             Message::CloseFullscreenNowPlaying => {
-                self.fullscreen_now_playing = false;
+                self.set_fullscreen_now_playing(false);
                 Task::none()
             }
             Message::ToggleFullscreenLyrics => {
@@ -3877,7 +4038,7 @@ impl App {
                 Task::none()
             }
             Message::QueueDragStart(idx) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 let Some(track_id) = self.queue.track_at(idx).map(|t| t.id) else {
                     self.cancel_queue_drag();
                     return Task::none();
@@ -3922,7 +4083,7 @@ impl App {
                 Task::none()
             }
             Message::BlockTrack(track) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.cancel_queue_drag();
                 if track.id == 0 {
                     return Task::none();
@@ -3969,7 +4130,7 @@ impl App {
                 artist_id,
                 artist_name,
             } => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.cancel_queue_drag();
                 if artist_id == 0 {
                     return Task::none();
@@ -4143,7 +4304,7 @@ impl App {
                 Task::none()
             }
             Message::LoadSavedMix(mix_id) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.deactivate_dj_radio();
                 self.cancel_queue_drag();
                 let Some(mix) = self.saved_mixes.iter().find(|m| m.id == mix_id).cloned() else {
@@ -4258,7 +4419,7 @@ impl App {
                         self.active_backend = ActiveBackend::Native;
                         self.current_track = None;
                         self.current_waveform = default_waveform();
-                        self.fullscreen_now_playing = false;
+                        self.set_fullscreen_now_playing(false);
                         self.reset_lyrics_state();
                         self.playback_notice = None;
                         self.track_listen_accum_secs = 0.0;
@@ -4329,18 +4490,18 @@ impl App {
                 Task::none()
             }
             Message::ToggleMixPopover => {
-                self.mix_popover_open = !self.mix_popover_open;
+                self.set_mix_popover_open(!self.mix_popover_open);
                 if self.mix_popover_open {
-                    self.output_device_popover_open = false;
-                    self.profile_menu_open = false;
-                    self.error_popover_open = false;
-                    self.context_menu = None;
+                    self.set_output_device_popover_open(false);
+                    self.set_profile_menu_open(false);
+                    self.set_error_popover_open(false);
+                    self.close_context_menu();
                     self.set_dj_chat_open(false);
                 }
                 Task::none()
             }
             Message::CloseMixPopover => {
-                self.mix_popover_open = false;
+                self.set_mix_popover_open(false);
                 Task::none()
             }
             Message::ToggleMixAllSongs => {
@@ -4372,7 +4533,7 @@ impl App {
                 Task::none()
             }
             Message::OpenStudioFromMixPopover => {
-                self.mix_popover_open = false;
+                self.set_mix_popover_open(false);
                 self.navigate_to(ActiveNav::Studio, true)
             }
             Message::CrossfadeDurationChanged(secs) => {
@@ -4458,7 +4619,7 @@ impl App {
                     });
                 }
                 self.xfade_preset_name.clear();
-                self.xfade_save_open = false;
+                self.set_xfade_save_open(false);
                 self.status_line = format!("Saved crossfade preset '{name}'");
                 self.show_toast(format!("Saved preset '{name}'"));
                 self.persist_settings();
@@ -4481,7 +4642,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleEqSaveRow => {
-                self.eq_save_open = !self.eq_save_open;
+                self.set_eq_save_open(!self.eq_save_open);
                 if !self.eq_save_open {
                     self.eq_preset_name.clear();
                 } else if self
@@ -4560,7 +4721,7 @@ impl App {
                 }
                 self.settings.eq.preset_name = name.clone();
                 self.eq_preset_name.clear();
-                self.eq_save_open = false;
+                self.set_eq_save_open(false);
                 self.status_line = format!("Saved EQ preset '{name}'");
                 self.show_toast(format!("Saved EQ '{name}'"));
                 self.persist_settings();
@@ -4690,11 +4851,11 @@ impl App {
                 self.start_or_switch_dj_radio(None, is_active)
             }
             Message::ToggleDjChat => {
-                self.context_menu = None;
-                self.error_popover_open = false;
-                self.profile_menu_open = false;
-                self.output_device_popover_open = false;
-                self.mix_popover_open = false;
+                self.close_context_menu();
+                self.set_error_popover_open(false);
+                self.set_profile_menu_open(false);
+                self.set_output_device_popover_open(false);
+                self.set_mix_popover_open(false);
                 let open = !self.dj_chat_open;
                 self.set_dj_chat_open(open);
                 if open {
@@ -5198,7 +5359,7 @@ impl App {
                 track_id,
                 play_next,
             } => {
-                self.context_menu = None;
+                self.close_context_menu();
                 if let Some(track) = self.find_known_track(track_id) {
                     if play_next {
                         return self.update(Message::PlayNextTrack(track));
@@ -5268,7 +5429,7 @@ impl App {
                 }
             }
             Message::ToggleSidebar => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
                 self.sidebar_anim
                     .set_target(if self.settings.sidebar_collapsed {
@@ -5280,15 +5441,18 @@ impl App {
                 Task::none()
             }
             Message::ToggleQueuePanel => {
-                self.context_menu = None;
-                self.profile_menu_open = false;
+                self.close_context_menu();
+                self.set_profile_menu_open(false);
                 self.cancel_queue_drag();
                 if self.show_queue && self.queue_tab == QueueTab::Queue {
                     self.show_queue = false;
                     self.right_panel_anim.set_target(0.0);
                 } else {
                     self.show_queue = true;
-                    self.queue_tab = QueueTab::Queue;
+                    if self.queue_tab != QueueTab::Queue {
+                        self.queue_tab = QueueTab::Queue;
+                        self.queue_tab_anim.reset_and_animate(0.0, 1.0);
+                    }
                     self.queue_scroll_y = 0.0;
                     self.right_panel_anim.set_target(1.0);
                 }
@@ -5298,8 +5462,8 @@ impl App {
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::ToggleLyricsPanel => {
-                self.context_menu = None;
-                self.profile_menu_open = false;
+                self.close_context_menu();
+                self.set_profile_menu_open(false);
                 self.cancel_queue_drag();
                 if self.show_queue && self.queue_tab == QueueTab::Lyrics {
                     self.show_queue = false;
@@ -5310,7 +5474,10 @@ impl App {
                     return Task::none();
                 }
                 self.show_queue = true;
-                self.queue_tab = QueueTab::Lyrics;
+                if self.queue_tab != QueueTab::Lyrics {
+                    self.queue_tab = QueueTab::Lyrics;
+                    self.queue_tab_anim.reset_and_animate(0.0, 1.0);
+                }
                 self.queue_scroll_y = 0.0;
                 self.lyrics_last_active_idx = None;
                 self.right_panel_anim.set_target(1.0);
@@ -5324,7 +5491,10 @@ impl App {
             }
             Message::SetQueueTab(tab) => {
                 self.cancel_queue_drag();
-                self.queue_tab = tab;
+                if self.queue_tab != tab {
+                    self.queue_tab = tab;
+                    self.queue_tab_anim.reset_and_animate(0.0, 1.0);
+                }
                 self.last_queue_art_window = None;
                 self.queue_scroll_y = 0.0;
                 self.lyrics_last_active_idx = None;
@@ -5377,7 +5547,7 @@ impl App {
                 ])
             }
             Message::PlayHistoryTrack(track) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.deactivate_dj_radio();
                 if self.queue.is_blocked(&track) {
                     let msg = self.tr().toast_track_blocked;
@@ -5406,7 +5576,7 @@ impl App {
                 ])
             }
             Message::MoveQueueItem(from, to) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 if self.queue.move_slot(from, to) {
                     self.invalidate_standby();
                     self.persist_queue();
@@ -5418,7 +5588,7 @@ impl App {
                 Task::none()
             }
             Message::RemoveQueueItem(idx) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.cancel_queue_drag();
                 self.queue.remove_at(idx);
                 self.invalidate_standby();
@@ -5430,7 +5600,7 @@ impl App {
                 ])
             }
             Message::MainListScrolled(vp) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.main_scroll_y = vp.absolute_offset().y;
                 self.main_viewport_h = vp.bounds().height.max(120.0);
                 let len = self.displayed_main_tracks().len();
@@ -5453,7 +5623,7 @@ impl App {
                 self.queue_visible_artwork_fetches()
             }
             Message::QueueListScrolled(vp) => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.queue_scroll_y = vp.absolute_offset().y;
                 self.queue_viewport_h = vp.bounds().height.max(120.0);
                 if !self.show_queue || self.queue_tab != QueueTab::Queue {
@@ -5639,12 +5809,12 @@ impl App {
                 if id == 0 {
                     return Task::none();
                 }
-                self.context_menu = None;
-                self.error_popover_open = false;
-                self.profile_menu_open = false;
-                self.output_device_popover_open = false;
-                self.mix_popover_open = false;
-                self.fullscreen_now_playing = false;
+                self.close_context_menu();
+                self.set_error_popover_open(false);
+                self.set_profile_menu_open(false);
+                self.set_output_device_popover_open(false);
+                self.set_mix_popover_open(false);
+                self.set_fullscreen_now_playing(false);
                 self.set_dj_chat_open(false);
                 let nav_task = self.navigate_to(ActiveNav::Artist { id, name }, true);
                 if self.loaded_artists.contains_key(&id) {
@@ -5717,11 +5887,11 @@ impl App {
                 Task::none()
             }
             Message::StartTrackRadio(seed) => {
-                self.context_menu = None;
-                self.error_popover_open = false;
-                self.profile_menu_open = false;
-                self.output_device_popover_open = false;
-                self.mix_popover_open = false;
+                self.close_context_menu();
+                self.set_error_popover_open(false);
+                self.set_profile_menu_open(false);
+                self.set_output_device_popover_open(false);
+                self.set_mix_popover_open(false);
                 let msg = self.tr().toast_radio_loading;
                 self.show_toast(msg);
                 let seed_id = seed.id;
@@ -5797,19 +5967,19 @@ impl App {
                 Task::none()
             }
             Message::ToggleOutputDevicePopover => {
-                self.context_menu = None;
-                self.error_popover_open = false;
-                self.profile_menu_open = false;
-                self.mix_popover_open = false;
+                self.close_context_menu();
+                self.set_error_popover_open(false);
+                self.set_profile_menu_open(false);
+                self.set_mix_popover_open(false);
                 self.set_dj_chat_open(false);
-                self.output_device_popover_open = !self.output_device_popover_open;
+                self.set_output_device_popover_open(!self.output_device_popover_open);
                 if self.output_device_popover_open {
                     self.output_devices = sc_audio::list_output_devices();
                 }
                 Task::none()
             }
             Message::CloseOutputDevicePopover => {
-                self.output_device_popover_open = false;
+                self.set_output_device_popover_open(false);
                 Task::none()
             }
             Message::ToggleAutostart => {
@@ -5881,7 +6051,7 @@ impl App {
                             let _ = engine.pause();
                         }
                         self.current_track = None;
-                        self.fullscreen_now_playing = false;
+                        self.set_fullscreen_now_playing(false);
                         self.status_line = "DRM WebView playback disabled".to_string();
                         self.push_platform_now_playing(true);
                     }
@@ -5909,7 +6079,7 @@ impl App {
                 Task::none()
             }
             Message::SelectOutputDevice(dev) => {
-                self.output_device_popover_open = false;
+                self.set_output_device_popover_open(false);
                 crate::diagnostics::record_breadcrumb(format!(
                     "select output device: {}",
                     dev.as_deref().unwrap_or("system default")
@@ -6018,22 +6188,22 @@ impl App {
                     return Task::none();
                 }
                 if self.output_device_popover_open {
-                    self.output_device_popover_open = false;
+                    self.set_output_device_popover_open(false);
                     return Task::none();
                 }
                 if self.mix_popover_open {
-                    self.mix_popover_open = false;
+                    self.set_mix_popover_open(false);
                     return Task::none();
                 }
                 if self.context_menu.take().is_some() {
                     return Task::none();
                 }
                 if self.error_popover_open {
-                    self.error_popover_open = false;
+                    self.set_error_popover_open(false);
                     return Task::none();
                 }
                 if self.profile_menu_open {
-                    self.profile_menu_open = false;
+                    self.set_profile_menu_open(false);
                     return Task::none();
                 }
                 if self.dj_chat_open {
@@ -6046,16 +6216,16 @@ impl App {
                 }
                 if self.onboarding_open {
                     if self.settings.onboarding_completed {
-                        self.onboarding_open = false;
+                        self.set_onboarding_open(false);
                     }
                     return Task::none();
                 }
                 if self.fullscreen_now_playing {
-                    self.fullscreen_now_playing = false;
+                    self.set_fullscreen_now_playing(false);
                     return Task::none();
                 }
                 if self.list_filter_open || !self.list_filter.is_empty() {
-                    self.list_filter_open = false;
+                    self.set_list_filter_open(false);
                     self.list_filter.clear();
                     self.main_order_cache.borrow_mut().take();
                     self.last_main_art_window = None;
@@ -6317,7 +6487,7 @@ impl App {
                 Task::none()
             }
             Message::OpenExternalUrl(url) => {
-                self.profile_menu_open = false;
+                self.set_profile_menu_open(false);
                 if let Err(err) = sc_platform::open_external_url(&url) {
                     crate::diagnostics::warn("platform", format!("open_external_url failed: {err}"));
                     self.status_line = format!("Could not open URL: {err}");
@@ -6357,21 +6527,21 @@ impl App {
                 iced::clipboard::write(report)
             }
             Message::ToggleErrorPopover => {
-                self.context_menu = None;
-                self.profile_menu_open = false;
-                self.output_device_popover_open = false;
-                self.mix_popover_open = false;
+                self.close_context_menu();
+                self.set_profile_menu_open(false);
+                self.set_output_device_popover_open(false);
+                self.set_mix_popover_open(false);
                 self.set_dj_chat_open(false);
-                self.error_popover_open = !self.error_popover_open;
+                self.set_error_popover_open(!self.error_popover_open);
                 Task::none()
             }
             Message::CloseErrorPopover => {
-                self.error_popover_open = false;
+                self.set_error_popover_open(false);
                 Task::none()
             }
             Message::AcknowledgeErrors => {
                 self.acknowledged_error_count = crate::diagnostics::error_count();
-                self.error_popover_open = false;
+                self.set_error_popover_open(false);
                 if matches!(self.playback_notice, Some(PlaybackNotice::StreamError { .. })) {
                     self.playback_notice = None;
                 }
@@ -6379,37 +6549,46 @@ impl App {
             }
             Message::IgnoreOverlayClick => Task::none(),
             Message::OpenOnboarding => {
-                self.profile_menu_open = false;
+                self.set_profile_menu_open(false);
                 self.set_dj_chat_open(false);
-                self.onboarding_open = true;
+                self.set_onboarding_open(true);
                 self.onboarding_step = OnboardingStep::Appearance;
                 self.onboarding_auth_error = None;
                 Task::none()
             }
             Message::OnboardingSetStep(step) => {
-                self.onboarding_step = step;
+                if self.onboarding_step != step {
+                    self.onboarding_step = step;
+                    self.onboarding_step_anim.reset_and_animate(0.0, 1.0);
+                }
                 Task::none()
             }
             Message::OnboardingNext => {
                 match self.onboarding_step {
                     OnboardingStep::Appearance => {
                         self.onboarding_step = OnboardingStep::DjVoice;
+                        self.onboarding_step_anim.reset_and_animate(0.0, 1.0);
                         Task::none()
                     }
                     OnboardingStep::DjVoice => {
                         self.onboarding_step = OnboardingStep::Account;
+                        self.onboarding_step_anim.reset_and_animate(0.0, 1.0);
                         Task::none()
                     }
                     OnboardingStep::Account => self.update(Message::OnboardingFinish),
                 }
             }
             Message::OnboardingBack => {
-                self.onboarding_step = match self.onboarding_step {
+                let next_step = match self.onboarding_step {
                     OnboardingStep::Account => OnboardingStep::DjVoice,
                     OnboardingStep::DjVoice | OnboardingStep::Appearance => {
                         OnboardingStep::Appearance
                     }
                 };
+                if self.onboarding_step != next_step {
+                    self.onboarding_step = next_step;
+                    self.onboarding_step_anim.reset_and_animate(0.0, 1.0);
+                }
                 Task::none()
             }
             Message::OnboardingSelectDjModel(model) => {
@@ -6434,7 +6613,7 @@ impl App {
             }
             Message::OnboardingFinish => {
                 self.settings.onboarding_completed = true;
-                self.onboarding_open = false;
+                self.set_onboarding_open(false);
                 self.onboarding_auth_error = None;
                 self.persist_settings();
                 Task::none()
@@ -6587,7 +6766,7 @@ impl App {
                 action_id,
                 track_id,
             } => {
-                self.context_menu = None;
+                self.close_context_menu();
                 self.script_manager
                     .trigger_action(script_id, action_id, track_id);
                 Task::none()
@@ -7048,8 +7227,8 @@ impl App {
         self.loaded_playlist_order.clear();
         self.loaded_artists.clear();
         self.loaded_artist_order.clear();
-        self.output_device_popover_open = false;
-        self.mix_popover_open = false;
+        self.set_output_device_popover_open(false);
+        self.set_mix_popover_open(false);
         self.stop_hotkey_recording();
         self.script_loading_playlists.clear();
         self.pending_mix_playlists.clear();
@@ -7062,7 +7241,7 @@ impl App {
         self.apply_blocklist_to_queue();
         self.current_track = None;
         self.current_waveform = default_waveform();
-        self.fullscreen_now_playing = false;
+        self.set_fullscreen_now_playing(false);
         self.reset_lyrics_state();
         self.engine_loaded_track_id = None;
         self.pending_reload_seek_secs = None;
@@ -7080,14 +7259,14 @@ impl App {
         self.clear_swap_baselines();
         self.playback_generation = self.alloc_generation();
         self.playback_notice = None;
-        self.context_menu = None;
+        self.close_context_menu();
         self.list_filter.clear();
-        self.list_filter_open = false;
+        self.set_list_filter_open(false);
         self.queue_search.clear();
         self.active_nav = ActiveNav::Likes;
         self.nav_back_stack.clear();
         self.nav_forward_stack.clear();
-        self.profile_menu_open = false;
+        self.set_profile_menu_open(false);
         self.settings_search.clear();
         self.last_smtc_push = None;
         self.dock_anim.set_target(0.0);
@@ -8063,6 +8242,7 @@ impl App {
         if self.main_window.is_some() || self.mini_window.is_some() {
             return;
         }
+        self.snap_all_popouts_closed();
         self.artwork_cache.clear_for_tray();
         self.last_main_art_window = None;
         self.last_queue_art_window = None;
@@ -9253,8 +9433,10 @@ impl App {
         if let Some((_, deadline)) = self.toast
             && Instant::now() >= deadline
         {
-            self.toast = None;
             self.toast_anim.set_target(0.0);
+            if !self.toast_anim.is_active() || self.toast_anim.value() <= 0.02 {
+                self.toast = None;
+            }
         }
         if self
             .settings_dirty_at
@@ -11445,7 +11627,7 @@ impl App {
             self.invalidate_standby();
             self.playback_generation = self.alloc_generation();
             self.current_track = None;
-            self.fullscreen_now_playing = false;
+            self.set_fullscreen_now_playing(false);
             self.track_listen_accum_secs = 0.0;
             self.track_listen_last_sample = None;
             self.refresh_companion_artwork_from_disk();
@@ -12515,8 +12697,10 @@ impl App {
             .height(Length::Fill)
             .style(move |_| theme::obsidian_shell_window(mode, frameless_max));
 
-        let fullscreen_overlay = (self.fullscreen_now_playing && self.current_track.is_some())
-            .then(|| self.view_fullscreen_now_playing());
+        let fullscreen_overlay = ((self.fullscreen_now_playing
+            || self.fullscreen_anim.value() > 0.02)
+            && self.current_track.is_some())
+        .then(|| self.view_fullscreen_now_playing());
         let onboarding_overlay = self.view_onboarding();
         let error_popover = self.view_error_popover();
         let profile_menu = self.view_profile_menu();
@@ -12673,16 +12857,17 @@ impl App {
         let has_bottom_dock =
             theme::theme_layout(self.settings.theme) != theme::ThemeLayout::AppleMusic
                 && dock_t > 0.01;
-        let bottom_pad = (if has_bottom_dock { 112.0 } else { 22.0 }) + (1.0 - toast_t) * 10.0;
+        let bottom_pad = ((if has_bottom_dock { 112.0 } else { 22.0 }) - (1.0 - toast_t) * 10.0).max(6.0);
+        let toast_alpha = toast_t.clamp(0.0, 1.0);
         let toast_card = container(
             text(msg.as_str())
                 .size(12)
                 .font(FONT_MEDIUM)
-                .color(p.text_primary)
+                .color(theme::with_alpha(p.text_primary, toast_alpha))
                 .wrapping(text::Wrapping::None),
         )
         .padding([8, 14])
-        .style(theme::toast_surface);
+        .style(move |th| theme::toast_surface_alpha(th, toast_alpha));
 
         Some(
             container(toast_card)
@@ -12701,7 +12886,17 @@ impl App {
     }
 
     fn view_context_menu(&self) -> Option<Element<'_, Message>> {
-        let cm = self.context_menu.as_ref()?;
+        let open_t = self.context_menu_anim.value();
+        let is_open = self.context_menu.is_some();
+        if !is_open && open_t <= 0.02 {
+            return None;
+        }
+        let cm = self
+            .context_menu
+            .as_ref()
+            .or(self.closing_context_menu.as_ref())?;
+        let alpha = open_t.clamp(0.0, 1.0);
+        let slide_y = (1.0 - open_t) * 10.0;
         let p = theme::palette(self.settings.theme);
         let menu_w = 252.0_f32;
         let item_h = 32.0_f32;
@@ -12712,44 +12907,45 @@ impl App {
         let mut divs_count = 0usize;
         let mut menu_col = column![].spacing(0).width(Length::Fill);
 
-        fn push_divider<'a>(
-            col: iced::widget::Column<'a, Message>,
-            divs: &mut usize,
-        ) -> iced::widget::Column<'a, Message> {
+        let push_divider = |col: iced::widget::Column<'static, Message>,
+                            divs: &mut usize|
+         -> iced::widget::Column<'static, Message> {
             *divs += 1;
             col.push(
                 container(
                     container(Space::new().height(1).width(Length::Fill))
-                        .style(theme::hairline_divider),
+                        .style(move |th| theme::hairline_divider_alpha(th, alpha)),
                 )
                 .padding([4, 8])
                 .width(Length::Fill),
             )
-        }
+        };
 
-        fn make_item<'a>(
-            p: theme::ThemePalette,
-            item_h: f32,
-            icon: Element<'a, Message>,
-            label: impl Into<String>,
-            msg: Option<Message>,
-            danger: bool,
-        ) -> Element<'a, Message> {
+        let make_item = |p: theme::ThemePalette,
+                         item_h: f32,
+                         icon: Element<'static, Message>,
+                         label: &str,
+                         msg: Option<Message>,
+                         danger: bool|
+         -> Element<'static, Message> {
             let enabled = msg.is_some();
-            let text_col = if danger {
-                p.danger
-            } else if enabled {
-                p.text_primary
-            } else {
-                p.text_muted
-            };
+            let text_col = theme::with_alpha(
+                if danger {
+                    p.danger
+                } else if enabled {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                },
+                alpha,
+            );
             button(
                 row![
                     container(icon)
                         .width(Length::Fixed(16.0))
                         .align_x(Alignment::Center),
                     container(
-                        text(label.into())
+                        text(label.to_string())
                             .size(12)
                             .font(FONT_MEDIUM)
                             .color(text_col)
@@ -12763,35 +12959,40 @@ impl App {
                 .align_y(Alignment::Center),
             )
             .on_press_maybe(msg)
-            .style(move |t, s| theme::btn_context_menu_item(t, danger, s))
+            .style(move |t, s| theme::btn_context_menu_item_alpha(t, danger, s, alpha))
             .padding([0, 10])
             .height(Length::Fixed(item_h))
             .width(Length::Fill)
             .into()
-        }
-
-        let t_icon = |kind: IconKind, color: iced::Color| -> Element<'_, Message> {
-            canvas(TransportIcon { kind, color })
-                .width(Length::Fixed(13.0))
-                .height(Length::Fixed(13.0))
-                .into()
-        };
-        let u_icon = |kind: UiIconKind, color: iced::Color| -> Element<'_, Message> {
-            canvas(UiIcon { kind, color })
-                .width(Length::Fixed(13.0))
-                .height(Length::Fixed(13.0))
-                .into()
         };
 
-        fn push_script_actions<'a>(
-            mut col: iced::widget::Column<'a, Message>,
-            p: theme::ThemePalette,
-            item_h: f32,
-            actions: &[sc_scripts::protocol::ScriptActionSpec],
-            items: &mut usize,
-            divs: &mut usize,
-            track_id: u64,
-        ) -> iced::widget::Column<'a, Message> {
+        let t_icon = |kind: IconKind, color: iced::Color| -> Element<'static, Message> {
+            canvas(TransportIcon {
+                kind,
+                color: theme::with_alpha(color, alpha),
+            })
+            .width(Length::Fixed(13.0))
+            .height(Length::Fixed(13.0))
+            .into()
+        };
+        let u_icon = |kind: UiIconKind, color: iced::Color| -> Element<'static, Message> {
+            canvas(UiIcon {
+                kind,
+                color: theme::with_alpha(color, alpha),
+            })
+            .width(Length::Fixed(13.0))
+            .height(Length::Fixed(13.0))
+            .into()
+        };
+
+        let push_script_actions = |mut col: iced::widget::Column<'static, Message>,
+                                   p: theme::ThemePalette,
+                                   item_h: f32,
+                                   actions: &[sc_scripts::protocol::ScriptActionSpec],
+                                   items: &mut usize,
+                                   divs: &mut usize,
+                                   track_id: u64|
+         -> iced::widget::Column<'static, Message> {
             let script_actions: Vec<_> = actions
                 .iter()
                 .filter(|a| a.location == ActionLocation::TrackContextMenu)
@@ -12803,8 +13004,8 @@ impl App {
                     col = col.push(make_item(
                         p,
                         item_h,
-                        text("›").size(12).color(p.text_muted).into(),
-                        truncate_chars(&action.label, 24),
+                        text("›").size(12).color(theme::with_alpha(p.text_muted, alpha)).into(),
+                        &truncate_chars(&action.label, 24),
                         Some(Message::TriggerScriptAction {
                             script_id: action.script_id.clone(),
                             action_id: action.action_id.clone(),
@@ -12816,7 +13017,7 @@ impl App {
                 }
             }
             col
-        }
+        };
 
         let t = self.tr();
         match &cm.target {
@@ -13241,18 +13442,14 @@ impl App {
             .y
             .clamp(10.0, (self.window_size.height - menu_h - 10.0).max(10.0));
 
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseContextMenu)
-            .on_right_press(Message::CloseContextMenu);
-
         let popover = container(
             container(menu_col)
                 .width(Length::Fixed(menu_w))
                 .padding(pad)
-                .style(theme::context_menu_surface),
+                .style(move |th| theme::context_menu_surface_alpha(th, alpha, 10.0)),
         )
         .padding(iced::Padding {
-            top: y,
+            top: (y - slide_y).max(0.0),
             left: x,
             right: 0.0,
             bottom: 0.0,
@@ -13260,7 +13457,14 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        Some(stack![backdrop, popover].into())
+        if is_open {
+            let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::CloseContextMenu)
+                .on_right_press(Message::CloseContextMenu);
+            Some(stack![backdrop, popover].into())
+        } else {
+            Some(popover.into())
+        }
     }
 
     fn sync_script_ui_snapshot(&mut self) {
@@ -13300,9 +13504,12 @@ impl App {
     }
 
     fn view_error_popover(&self) -> Option<Element<'_, Message>> {
-        if !self.error_popover_open {
+        let open_t = self.error_popover_anim.value();
+        if !self.error_popover_open && open_t <= 0.02 {
             return None;
         }
+        let alpha = open_t.clamp(0.0, 1.0);
+        let slide_px = (1.0 - open_t) * 14.0;
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let entries = crate::diagnostics::recent_errors_since(self.acknowledged_error_count, 12);
@@ -13321,20 +13528,21 @@ impl App {
             .max(u64::from(stream_notice_fallback.is_some()));
         let card_w = 368.0_f32.min((self.window_size.width - 24.0).max(240.0));
         let make_divider = || {
-            container(Space::new().height(1).width(Length::Fill)).style(theme::hairline_divider)
+            container(Space::new().height(1).width(Length::Fill))
+                .style(move |th| theme::hairline_divider_alpha(th, alpha))
         };
 
         let mut header_row = row![
             canvas(UiIcon {
                 kind: UiIconKind::Alert,
-                color: p.danger,
+                color: theme::with_alpha(p.danger, alpha),
             })
             .width(Length::Fixed(14.0))
             .height(Length::Fixed(14.0)),
             text(t.tip_errors)
                 .size(12)
                 .font(FONT_SEMIBOLD)
-                .color(p.text_primary),
+                .color(theme::with_alpha(p.text_primary, alpha)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -13342,7 +13550,7 @@ impl App {
             header_row = header_row.push(
                 text(format!("· {unseen_count}"))
                     .size(11)
-                    .color(p.text_muted),
+                    .color(theme::with_alpha(p.text_muted, alpha)),
             );
         }
         header_row = header_row
@@ -13351,13 +13559,13 @@ impl App {
                 button(
                     canvas(UiIcon {
                         kind: UiIconKind::CloseSmall,
-                        color: p.text_muted,
+                        color: theme::with_alpha(p.text_muted, alpha),
                     })
                     .width(Length::Fixed(12.0))
                     .height(Length::Fixed(12.0)),
                 )
                 .on_press(Message::CloseErrorPopover)
-                .style(move |th, s| theme::btn_ghost(th, false, s))
+                .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                 .padding([4, 5]),
             );
         let header = container(header_row)
@@ -13377,16 +13585,16 @@ impl App {
                                 text(format!("[{}]", entry.category))
                                     .size(10)
                                     .font(FONT_SEMIBOLD)
-                                    .color(p.danger),
+                                    .color(theme::with_alpha(p.danger, alpha)),
                                 Space::new().width(Length::Fill),
                                 text(format!("+{}", entry.elapsed))
                                     .size(10)
-                                    .color(p.text_muted),
+                                    .color(theme::with_alpha(p.text_muted, alpha)),
                             ]
                             .align_y(Alignment::Center),
                             text(truncate_chars(&entry.message, 220))
                                 .size(11)
-                                .color(p.text_primary),
+                                .color(theme::with_alpha(p.text_primary, alpha)),
                         ]
                         .spacing(3),
                     )
@@ -13401,10 +13609,10 @@ impl App {
                         text("[playback]")
                             .size(10)
                             .font(FONT_SEMIBOLD)
-                            .color(p.danger),
+                            .color(theme::with_alpha(p.danger, alpha)),
                         text(truncate_chars(&format!("{title}: {msg}"), 220))
                             .size(11)
-                            .color(p.text_primary),
+                            .color(theme::with_alpha(p.text_primary, alpha)),
                     ]
                     .spacing(3),
                 )
@@ -13413,9 +13621,13 @@ impl App {
             );
         } else {
             list_col = list_col.push(
-                container(text(t.err_panel_empty).size(11).color(p.text_muted))
-                    .padding([14, 12])
-                    .width(Length::Fill),
+                container(
+                    text(t.err_panel_empty)
+                        .size(11)
+                        .color(theme::with_alpha(p.text_muted, alpha)),
+                )
+                .padding([14, 12])
+                .width(Length::Fill),
             );
         }
 
@@ -13427,16 +13639,34 @@ impl App {
             row![
                 button(text(t.btn_copy_report).size(11).font(FONT_MEDIUM))
                     .on_press(Message::CopyDiagnosticReport)
-                    .style(theme::btn_subtle)
+                    .style(move |th, s| {
+                        let mut st = theme::btn_subtle(th, s);
+                        st.background = st.background.map(|b| match b {
+                            iced::Background::Color(c) => theme::with_alpha(c, alpha).into(),
+                            other => other,
+                        });
+                        st.text_color = theme::with_alpha(st.text_color, alpha);
+                        st.border.color = theme::with_alpha(st.border.color, alpha);
+                        st
+                    })
                     .padding([5, 10]),
                 button(text(t.btn_open_logs).size(11).font(FONT_MEDIUM))
                     .on_press(Message::OpenLogsFolder)
-                    .style(theme::btn_subtle)
+                    .style(move |th, s| {
+                        let mut st = theme::btn_subtle(th, s);
+                        st.background = st.background.map(|b| match b {
+                            iced::Background::Color(c) => theme::with_alpha(c, alpha).into(),
+                            other => other,
+                        });
+                        st.text_color = theme::with_alpha(st.text_color, alpha);
+                        st.border.color = theme::with_alpha(st.border.color, alpha);
+                        st
+                    })
                     .padding([5, 10]),
                 Space::new().width(Length::Fill),
                 button(text(t.btn_dismiss).size(11).font(FONT_MEDIUM))
                     .on_press(Message::AcknowledgeErrors)
-                    .style(move |th, s| theme::btn_ghost(th, false, s))
+                    .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                     .padding([5, 8]),
             ]
             .spacing(6)
@@ -13448,13 +13678,9 @@ impl App {
         let card = mouse_area(
             container(column![header, make_divider(), body, make_divider(), footer])
                 .width(Length::Fixed(card_w))
-                .style(theme::context_menu_surface),
+                .style(move |th| theme::context_menu_surface_alpha(th, alpha, 10.0)),
         )
         .on_press(Message::IgnoreOverlayClick);
-
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseErrorPopover)
-            .on_right_press(Message::CloseErrorPopover);
 
         let top_chrome_h =
             if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic {
@@ -13468,19 +13694,32 @@ impl App {
             .align_x(Alignment::End)
             .align_y(Alignment::Start)
             .padding(iced::Padding {
-                top: top_chrome_h + 5.0,
+                top: (top_chrome_h + 5.0 - slide_px).max(12.0),
                 right: 14.0,
                 bottom: 14.0,
                 left: 14.0,
             });
 
-        Some(stack![backdrop, popover].into())
+        if self.error_popover_open {
+            let backdrop = mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |_| theme::popover_backdrop_alpha(alpha, 0.14)),
+            )
+            .on_press(Message::CloseErrorPopover)
+            .on_right_press(Message::CloseErrorPopover);
+            Some(stack![backdrop, popover].into())
+        } else {
+            Some(popover.into())
+        }
     }
 
     fn view_profile_menu(&self) -> Option<Element<'_, Message>> {
-        if !self.profile_menu_open {
+        let open_t = self.profile_menu_anim.value();
+        if !self.profile_menu_open && open_t <= 0.02 {
             return None;
         }
+        let alpha = open_t.clamp(0.0, 1.0);
+        let slide_px = (1.0 - open_t) * 14.0;
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let menu_w = 236.0_f32;
@@ -13489,20 +13728,19 @@ impl App {
         let make_divider = || {
             container(
                 container(Space::new().height(1).width(Length::Fill))
-                    .style(theme::hairline_divider),
+                    .style(move |th| theme::hairline_divider_alpha(th, alpha)),
             )
             .padding([4, 8])
             .width(Length::Fill)
         };
 
-        fn make_item<'a>(
-            p: theme::ThemePalette,
-            item_h: f32,
-            icon: Element<'a, Message>,
-            label: &'static str,
-            hint: Option<&'static str>,
-            msg: Message,
-        ) -> Element<'a, Message> {
+        let make_item = |p: theme::ThemePalette,
+                         item_h: f32,
+                         icon: Element<'static, Message>,
+                         label: &'static str,
+                         hint: Option<&'static str>,
+                         msg: Message|
+         -> Element<'static, Message> {
             let mut row_el = row![
                 container(icon)
                     .width(Length::Fixed(18.0))
@@ -13510,7 +13748,7 @@ impl App {
                 text(label)
                     .size(12)
                     .font(FONT_MEDIUM)
-                    .color(p.text_primary)
+                    .color(theme::with_alpha(p.text_primary, alpha))
                     .wrapping(text::Wrapping::None)
                     .width(Length::Fill),
             ]
@@ -13521,18 +13759,18 @@ impl App {
                 row_el = row_el.push(
                     text(h)
                         .size(10)
-                        .color(p.text_muted)
+                        .color(theme::with_alpha(p.text_muted, alpha))
                         .wrapping(text::Wrapping::None),
                 );
             }
             button(row_el)
                 .on_press(msg)
-                .style(move |th, s| theme::btn_context_menu_item(th, false, s))
+                .style(move |th, s| theme::btn_context_menu_item_alpha(th, false, s, alpha))
                 .padding([0, 10])
                 .height(Length::Fixed(item_h))
                 .width(Length::Fill)
                 .into()
-        }
+        };
 
         let (hdr_title, hdr_sub) = if let Some(me) = &self.me {
             (me.username.clone(), "SoundCloud".to_string())
@@ -13544,9 +13782,11 @@ impl App {
                 text(truncate_chars(&hdr_title, 26))
                     .size(12)
                     .font(FONT_SEMIBOLD)
-                    .color(p.text_primary)
+                    .color(theme::with_alpha(p.text_primary, alpha))
                     .wrapping(text::Wrapping::None),
-                text(hdr_sub).size(10).color(p.text_muted),
+                text(hdr_sub)
+                    .size(10)
+                    .color(theme::with_alpha(p.text_muted, alpha)),
             ]
             .spacing(2),
         )
@@ -13573,7 +13813,7 @@ impl App {
                 item_h,
                 canvas(UiIcon {
                     kind: UiIconKind::ExternalLink,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13589,7 +13829,7 @@ impl App {
                 item_h,
                 canvas(NavIcon {
                     kind: NavIconKind::Stats,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13603,7 +13843,7 @@ impl App {
                 item_h,
                 canvas(NavIcon {
                     kind: NavIconKind::Studio,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13617,7 +13857,7 @@ impl App {
                 item_h,
                 canvas(UiIcon {
                     kind: UiIconKind::Refresh,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13631,7 +13871,7 @@ impl App {
                 item_h,
                 canvas(NavIcon {
                     kind: NavIconKind::Settings,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13648,7 +13888,7 @@ impl App {
                 item_h,
                 canvas(UiIcon {
                     kind: UiIconKind::SignOut,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13663,7 +13903,7 @@ impl App {
                 item_h,
                 canvas(UiIcon {
                     kind: UiIconKind::User,
-                    color: p.text_muted,
+                    color: theme::with_alpha(p.text_muted, alpha),
                 })
                 .width(Length::Fixed(14.0))
                 .height(Length::Fixed(14.0))
@@ -13682,13 +13922,9 @@ impl App {
                 left: 4.0,
             }))
             .width(Length::Fixed(menu_w))
-            .style(theme::context_menu_surface),
+            .style(move |th| theme::context_menu_surface_alpha(th, alpha, 10.0)),
         )
         .on_press(Message::IgnoreOverlayClick);
-
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseProfileMenu)
-            .on_right_press(Message::CloseProfileMenu);
 
         let top_chrome_h =
             if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic {
@@ -13702,13 +13938,23 @@ impl App {
             .align_x(Alignment::End)
             .align_y(Alignment::Start)
             .padding(iced::Padding {
-                top: top_chrome_h + 5.0,
+                top: (top_chrome_h + 5.0 - slide_px).max(12.0),
                 right: 126.0,
                 bottom: 14.0,
                 left: 14.0,
             });
 
-        Some(stack![backdrop, popover].into())
+        if self.profile_menu_open {
+            let backdrop = mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |_| theme::popover_backdrop_alpha(alpha, 0.14)),
+            )
+            .on_press(Message::CloseProfileMenu)
+            .on_right_press(Message::CloseProfileMenu);
+            Some(stack![backdrop, popover].into())
+        } else {
+            Some(popover.into())
+        }
     }
 
     fn view_dj_chat_popover(&self) -> Option<Element<'_, Message>> {
@@ -14355,9 +14601,12 @@ impl App {
     }
 
     fn view_output_device_popover(&self) -> Option<Element<'_, Message>> {
-        if !self.output_device_popover_open {
+        let open_t = self.output_device_anim.value();
+        if !self.output_device_popover_open && open_t <= 0.02 {
             return None;
         }
+        let alpha = open_t.clamp(0.0, 1.0);
+        let slide_px = (1.0 - open_t) * 18.0;
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
@@ -14366,7 +14615,11 @@ impl App {
 
         let mut list_col = column![].spacing(3).width(Length::Fill);
         let make_row = |label: String, target: Option<String>, active: bool| -> Element<'_, Message> {
-            let dot_color = if active { accent } else { iced::Color::TRANSPARENT };
+            let dot_color = if active {
+                theme::with_alpha(accent, alpha)
+            } else {
+                iced::Color::TRANSPARENT
+            };
             button(
                 row![
                     container(Space::new().width(6).height(6)).style(move |_| container::Style {
@@ -14381,7 +14634,10 @@ impl App {
                         text(truncate_chars(&label, 34))
                             .size(12)
                             .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
-                            .color(if active { accent } else { p.text_primary })
+                            .color(theme::with_alpha(
+                                if active { accent } else { p.text_primary },
+                                alpha,
+                            ))
                             .wrapping(text::Wrapping::None),
                     )
                     .width(Length::Fill)
@@ -14391,7 +14647,7 @@ impl App {
                 .align_y(Alignment::Center),
             )
             .on_press(Message::SelectOutputDevice(target))
-            .style(move |th, s| theme::btn_context_menu_item(th, false, s))
+            .style(move |th, s| theme::btn_context_menu_item_alpha(th, false, s, alpha))
             .padding([7, 10])
             .width(Length::Fill)
             .into()
@@ -14413,26 +14669,26 @@ impl App {
         let header = row![
             canvas(UiIcon {
                 kind: UiIconKind::SpeakerDevice,
-                color: accent,
+                color: theme::with_alpha(accent, alpha),
             })
             .width(Length::Fixed(14.0))
             .height(Length::Fixed(14.0)),
             text(t.hdr_output_devices)
                 .size(10.5)
                 .font(FONT_SEMIBOLD)
-                .color(p.text_muted)
+                .color(theme::with_alpha(p.text_muted, alpha))
                 .width(Length::Fill),
             icon_tooltip(
                 button(
                     canvas(UiIcon {
                         kind: UiIconKind::Refresh,
-                        color: p.text_muted,
+                        color: theme::with_alpha(p.text_muted, alpha),
                     })
                     .width(Length::Fixed(12.0))
                     .height(Length::Fixed(12.0)),
                 )
                 .on_press(Message::RefreshOutputDevices)
-                .style(theme::btn_icon_muted)
+                .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                 .padding([4, 5]),
                 t.tip_refresh,
                 tooltip::Position::Top,
@@ -14442,27 +14698,30 @@ impl App {
         .align_y(Alignment::Center)
         .padding([2, 6]);
 
-        let card = container(
-            column![
-                header,
-                container(Space::new().height(1).width(Length::Fill))
-                    .style(theme::hairline_divider),
-                scrollable(list_col)
-                    .style(theme::scrollable_style)
-                    .height(Length::Shrink),
-            ]
-            .spacing(6),
+        let card = mouse_area(
+            container(
+                column![
+                    header,
+                    container(Space::new().height(1).width(Length::Fill))
+                        .style(move |th| theme::hairline_divider_alpha(th, alpha)),
+                    scrollable(list_col)
+                        .style(theme::scrollable_style)
+                        .height(Length::Shrink),
+                ]
+                .spacing(6),
+            )
+            .width(Length::Fixed(272.0))
+            .max_height(300.0)
+            .padding(8)
+            .style(move |th| theme::context_menu_surface_alpha(th, alpha, 10.0)),
         )
-        .width(Length::Fixed(272.0))
-        .max_height(300.0)
-        .padding(8)
-        .style(theme::context_menu_surface);
+        .on_press(Message::IgnoreOverlayClick);
 
         let (align_y, padding) = if is_apple {
             (
                 Alignment::Start,
                 iced::Padding {
-                    top: 58.0,
+                    top: (58.0 - slide_px).max(24.0),
                     right: 18.0,
                     bottom: 14.0,
                     left: 14.0,
@@ -14474,22 +14733,29 @@ impl App {
                 iced::Padding {
                     top: 14.0,
                     right: 20.0,
-                    bottom: 84.0,
+                    bottom: (84.0 - slide_px).max(36.0),
                     left: 14.0,
                 },
             )
         };
 
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseOutputDevicePopover)
-            .on_right_press(Message::CloseOutputDevicePopover);
         let popover = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(align_y)
             .padding(padding);
-        Some(stack![backdrop, popover].into())
+        if self.output_device_popover_open {
+            let backdrop = mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |_| theme::popover_backdrop_alpha(alpha, 0.16)),
+            )
+            .on_press(Message::CloseOutputDevicePopover)
+            .on_right_press(Message::CloseOutputDevicePopover);
+            Some(stack![backdrop, popover].into())
+        } else {
+            Some(popover.into())
+        }
     }
 
     fn mix_popover_anchors_top(&self) -> bool {
@@ -14498,9 +14764,12 @@ impl App {
     }
 
     fn view_mix_popover(&self) -> Option<Element<'_, Message>> {
-        if !self.mix_popover_open {
+        let open_t = self.mix_popover_anim.value();
+        if !self.mix_popover_open && open_t <= 0.02 {
             return None;
         }
+        let alpha = open_t.clamp(0.0, 1.0);
+        let slide_px = (1.0 - open_t) * 18.0;
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
@@ -14511,7 +14780,7 @@ impl App {
             text(t.lbl_mix)
                 .size(17)
                 .font(FONT_BOLD)
-                .color(p.text_primary)
+                .color(theme::with_alpha(p.text_primary, alpha))
                 .width(Length::Fill),
         ]
         .spacing(8)
@@ -14530,14 +14799,14 @@ impl App {
                     text(badge_text)
                         .size(10.5)
                         .font(FONT_SEMIBOLD)
-                        .color(accent)
+                        .color(theme::with_alpha(accent, alpha))
                         .wrapping(text::Wrapping::None),
                 )
                 .padding([3, 8])
                 .style(move |_| container::Style {
-                    background: Some(iced::Color { a: 0.14, ..accent }.into()),
+                    background: Some(iced::Color { a: 0.14 * alpha, ..accent }.into()),
                     border: iced::Border {
-                        color: iced::Color { a: 0.28, ..accent },
+                        color: iced::Color { a: 0.28 * alpha, ..accent },
                         width: 1.0,
                         radius: 999.0.into(),
                     },
@@ -14548,7 +14817,9 @@ impl App {
 
         let header = column![
             title_row,
-            text(t.desc_mix_subtitle).size(12).color(p.text_muted),
+            text(t.desc_mix_subtitle)
+                .size(12)
+                .color(theme::with_alpha(p.text_muted, alpha)),
         ]
         .spacing(3);
 
@@ -14556,12 +14827,12 @@ impl App {
             text(t.lbl_mix_all_songs)
                 .size(13)
                 .font(FONT_MEDIUM)
-                .color(p.text_primary)
+                .color(theme::with_alpha(p.text_primary, alpha))
                 .width(Length::Fill),
             toggler(mix_active)
                 .on_toggle(|_| Message::ToggleMixAllSongs)
                 .size(20.0)
-                .style(theme::toggler_style),
+                .style(move |th, s| theme::toggler_style_alpha(th, s, alpha)),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -14569,7 +14840,7 @@ impl App {
         let section_label = text(t.lbl_mix_transition)
             .size(12)
             .font(FONT_MEDIUM)
-            .color(p.text_muted);
+            .color(theme::with_alpha(p.text_muted, alpha));
 
         let make_pill = |style: MixTransitionStyle| -> Element<'_, Message> {
             let active = self.mix_pill_is_active(style);
@@ -14590,7 +14861,7 @@ impl App {
                 .align_x(Alignment::Center),
             )
             .on_press(Message::SelectMixTransition(style))
-            .style(move |th, s| theme::btn_mix_pill(th, active, s))
+            .style(move |th, s| theme::btn_mix_pill_alpha(th, active, s, alpha))
             .padding([9, 8])
             .width(Length::FillPortion(1))
             .into()
@@ -14613,12 +14884,13 @@ impl App {
             t.lbl_mix_gapless.to_string()
         };
         let footer = column![
-            container(Space::new().height(1).width(Length::Fill)).style(theme::hairline_divider),
+            container(Space::new().height(1).width(Length::Fill))
+                .style(move |th| theme::hairline_divider_alpha(th, alpha)),
             row![
                 text(dur_label)
                     .size(11.5)
                     .font(FONT_MEDIUM)
-                    .color(p.text_muted)
+                    .color(theme::with_alpha(p.text_muted, alpha))
                     .width(Length::Fill),
                 button(
                     text(t.btn_mix_customize_studio)
@@ -14627,7 +14899,7 @@ impl App {
                         .wrapping(text::Wrapping::None),
                 )
                 .on_press(Message::OpenStudioFromMixPopover)
-                .style(move |th, s| theme::btn_ghost(th, false, s))
+                .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                 .padding([4, 8]),
             ]
             .spacing(8)
@@ -14635,23 +14907,22 @@ impl App {
         ]
         .spacing(8);
 
-        let card = iced::widget::opaque(
-            container(column![header, toggle_row, section_label, grid, footer].spacing(12))
-                .width(Length::Fixed(340.0))
-                .padding(16)
-                .style(|th| {
-                    let mut st = theme::context_menu_surface(th);
-                    st.border.radius = 16.0.into();
-                    st
-                }),
-        );
+        let card_inner = container(column![header, toggle_row, section_label, grid, footer].spacing(12))
+            .width(Length::Fixed(340.0))
+            .padding(16)
+            .style(move |th| theme::context_menu_surface_alpha(th, alpha, 16.0));
+        let card: Element<'_, Message> = if self.mix_popover_open {
+            iced::widget::opaque(card_inner).into()
+        } else {
+            card_inner.into()
+        };
 
         let (align_x, align_y, padding) = if anchor_top {
             (
                 Alignment::Start,
                 Alignment::Start,
                 iced::Padding {
-                    top: 58.0,
+                    top: (58.0 - slide_px).max(24.0),
                     right: 14.0,
                     bottom: 14.0,
                     left: 140.0,
@@ -14664,44 +14935,51 @@ impl App {
                 iced::Padding {
                     top: 14.0,
                     right: 14.0,
-                    bottom: 86.0,
+                    bottom: (86.0 - slide_px).max(36.0),
                     left: 14.0,
                 },
             )
         };
 
-        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Message::CloseMixPopover)
-            .on_right_press(Message::CloseMixPopover);
         let popover = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(align_x)
             .align_y(align_y)
             .padding(padding);
-        Some(stack![backdrop, popover].into())
+        if self.mix_popover_open {
+            let backdrop = mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |_| theme::popover_backdrop_alpha(alpha, 0.18)),
+            )
+            .on_press(Message::CloseMixPopover)
+            .on_right_press(Message::CloseMixPopover);
+            Some(stack![backdrop, popover].into())
+        } else {
+            Some(popover.into())
+        }
     }
 
     fn navigate_to(&mut self, nav: ActiveNav, record_history: bool) -> Task<Message> {
         self.stop_hotkey_recording();
-        self.output_device_popover_open = false;
-        self.mix_popover_open = false;
+        self.set_output_device_popover_open(false);
+        self.set_mix_popover_open(false);
         if nav == ActiveNav::DjRadio {
-            self.context_menu = None;
-            self.error_popover_open = false;
-            self.profile_menu_open = false;
-            self.fullscreen_now_playing = false;
+            self.close_context_menu();
+            self.set_error_popover_open(false);
+            self.set_profile_menu_open(false);
+            self.set_fullscreen_now_playing(false);
             self.set_dj_chat_open(true);
             self.refresh_dj_play_stats();
             self.refresh_dj_detected_genres();
             return self.maybe_preload_playlists_for_dj();
         }
-        self.context_menu = None;
-        self.error_popover_open = false;
-        self.profile_menu_open = false;
-        self.fullscreen_now_playing = false;
+        self.close_context_menu();
+        self.set_error_popover_open(false);
+        self.set_profile_menu_open(false);
+        self.set_fullscreen_now_playing(false);
         self.list_filter.clear();
-        self.list_filter_open = false;
+        self.set_list_filter_open(false);
         self.track_sort = TrackSort::Default;
         self.main_order_cache.borrow_mut().take();
         self.last_main_art_window = None;
@@ -14847,9 +15125,13 @@ impl App {
     }
 
     fn view_onboarding(&self) -> Option<Element<'_, Message>> {
-        if !self.onboarding_open {
+        let open_t = self.onboarding_anim.value();
+        if !self.onboarding_open && open_t <= 0.02 {
             return None;
         }
+        let alpha = open_t.clamp(0.0, 1.0);
+        let modal_slide = (1.0 - open_t) * 22.0;
+        let step_slide = ((1.0 - self.onboarding_step_anim.value()) * 10.0).max(0.0);
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
@@ -15925,7 +16207,12 @@ impl App {
         let body = container(
             scrollable(
                 container(body_content)
-                    .padding([20, 24])
+                    .padding(iced::Padding {
+                        top: 20.0 + step_slide,
+                        right: 24.0,
+                        bottom: 20.0,
+                        left: 24.0,
+                    })
                     .width(Length::Fill),
             )
             .style(theme::scrollable_style),
@@ -16006,23 +16293,21 @@ impl App {
         let card = mouse_area(
             container(column![header, make_divider(), body, make_divider(), footer])
                 .width(Length::Fixed(card_w))
-                .style(theme::onboarding_modal_surface),
+                .style(move |th| theme::onboarding_modal_surface_alpha(th, alpha)),
         )
         .on_press(Message::IgnoreOverlayClick);
-
-        let backdrop = mouse_area(
-            container(Space::new().width(Length::Fill).height(Length::Fill))
-                .style(theme::onboarding_backdrop),
-        )
-        .on_press(Message::IgnoreOverlayClick)
-        .on_right_press(Message::IgnoreOverlayClick);
 
         let modal = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .padding([18, 18]);
+            .padding(iced::Padding {
+                top: (18.0 + modal_slide).max(0.0),
+                right: 18.0,
+                bottom: (18.0 - modal_slide).max(0.0),
+                left: 18.0,
+            });
 
         let top_chrome_h =
             if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic {
@@ -16030,8 +16315,24 @@ impl App {
             } else {
                 49.0
             };
+        let overlay: Element<'_, Message> = if self.onboarding_open {
+            let backdrop = mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |th| theme::onboarding_backdrop_alpha(th, alpha)),
+            )
+            .on_press(Message::IgnoreOverlayClick)
+            .on_right_press(Message::IgnoreOverlayClick);
+            stack![backdrop, modal].into()
+        } else {
+            stack![
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |th| theme::onboarding_backdrop_alpha(th, alpha)),
+                modal,
+            ]
+            .into()
+        };
         Some(
-            container(stack![backdrop, modal])
+            container(overlay)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(iced::Padding {
@@ -19847,40 +20148,46 @@ impl App {
         ]
         .spacing(12);
 
-        if self.xfade_save_open {
+        let xfade_save_t = self.xfade_save_anim.value().clamp(0.0, 1.0);
+        if self.xfade_save_open || xfade_save_t > 0.02 {
             xfade_col = xfade_col.push(
-                row![
-                    text_input("Custom curve name...", &self.xfade_preset_name)
-                        .on_input(Message::CrossfadePresetNameChanged)
-                        .on_submit(Message::SaveCrossfadePreset)
-                        .style(theme::input_dark)
-                        .padding([6, 10])
-                        .size(12)
-                        .width(Length::Fixed(220.0)),
-                    button(text(t.btn_save).size(11).font(FONT_MEDIUM))
-                        .on_press(Message::SaveCrossfadePreset)
-                        .style(theme::btn_accent)
-                        .padding([6, 12]),
-                    button(
-                        canvas(UiIcon {
-                            kind: UiIconKind::CloseSmall,
-                            color: p.text_muted,
-                        })
-                        .width(Length::Fixed(12.0))
-                        .height(Length::Fixed(12.0)),
-                    )
-                    .on_press(Message::ToggleXfadeSaveRow)
-                    .style(move |t, s| theme::btn_ghost(t, false, s))
-                    .padding([6, 7]),
-                    text(format!(
-                        "{}/{MAX_CUSTOM_PRESETS}",
-                        self.settings.custom_crossfade_presets.len()
-                    ))
-                    .size(11)
-                    .color(p.text_muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                container(
+                    row![
+                        text_input("Custom curve name...", &self.xfade_preset_name)
+                            .on_input(Message::CrossfadePresetNameChanged)
+                            .on_submit(Message::SaveCrossfadePreset)
+                            .style(theme::input_dark)
+                            .padding([6, 10])
+                            .size(12)
+                            .width(Length::Fixed(220.0)),
+                        button(text(t.btn_save).size(11).font(FONT_MEDIUM))
+                            .on_press(Message::SaveCrossfadePreset)
+                            .style(theme::btn_accent)
+                            .padding([6, 12]),
+                        button(
+                            canvas(UiIcon {
+                                kind: UiIconKind::CloseSmall,
+                                color: p.text_muted,
+                            })
+                            .width(Length::Fixed(12.0))
+                            .height(Length::Fixed(12.0)),
+                        )
+                        .on_press(Message::ToggleXfadeSaveRow)
+                        .style(move |t, s| theme::btn_ghost(t, false, s))
+                        .padding([6, 7]),
+                        text(format!(
+                            "{}/{MAX_CUSTOM_PRESETS}",
+                            self.settings.custom_crossfade_presets.len()
+                        ))
+                        .size(11)
+                        .color(p.text_muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed((36.0 * xfade_save_t).max(1.0).round()))
+                .clip(true)
+                .width(Length::Fill),
             );
         }
 
@@ -19978,40 +20285,46 @@ impl App {
         ]
         .spacing(10);
 
-        if self.eq_save_open {
+        let eq_save_t = self.eq_save_anim.value().clamp(0.0, 1.0);
+        if self.eq_save_open || eq_save_t > 0.02 {
             eq_col = eq_col.push(
-                row![
-                    text_input("My sound", &self.eq_preset_name)
-                        .on_input(Message::EqPresetNameChanged)
-                        .on_submit(Message::SaveEqPreset)
-                        .style(theme::input_dark)
-                        .padding([6, 10])
-                        .size(12)
-                        .width(Length::Fixed(220.0)),
-                    button(text(t.btn_save).size(11).font(FONT_MEDIUM))
-                        .on_press(Message::SaveEqPreset)
-                        .style(theme::btn_accent)
-                        .padding([6, 12]),
-                    button(
-                        canvas(UiIcon {
-                            kind: UiIconKind::CloseSmall,
-                            color: p.text_muted,
-                        })
-                        .width(Length::Fixed(12.0))
-                        .height(Length::Fixed(12.0)),
-                    )
-                    .on_press(Message::ToggleEqSaveRow)
-                    .style(move |t, s| theme::btn_ghost(t, false, s))
-                    .padding([6, 7]),
-                    text(format!(
-                        "{}/{MAX_CUSTOM_PRESETS}",
-                        self.settings.custom_eq_presets.len()
-                    ))
-                    .size(11)
-                    .color(p.text_muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                container(
+                    row![
+                        text_input("My sound", &self.eq_preset_name)
+                            .on_input(Message::EqPresetNameChanged)
+                            .on_submit(Message::SaveEqPreset)
+                            .style(theme::input_dark)
+                            .padding([6, 10])
+                            .size(12)
+                            .width(Length::Fixed(220.0)),
+                        button(text(t.btn_save).size(11).font(FONT_MEDIUM))
+                            .on_press(Message::SaveEqPreset)
+                            .style(theme::btn_accent)
+                            .padding([6, 12]),
+                        button(
+                            canvas(UiIcon {
+                                kind: UiIconKind::CloseSmall,
+                                color: p.text_muted,
+                            })
+                            .width(Length::Fixed(12.0))
+                            .height(Length::Fixed(12.0)),
+                        )
+                        .on_press(Message::ToggleEqSaveRow)
+                        .style(move |t, s| theme::btn_ghost(t, false, s))
+                        .padding([6, 7]),
+                        text(format!(
+                            "{}/{MAX_CUSTOM_PRESETS}",
+                            self.settings.custom_eq_presets.len()
+                        ))
+                        .size(11)
+                        .color(p.text_muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed((36.0 * eq_save_t).max(1.0).round()))
+                .clip(true)
+                .width(Length::Fill),
             );
         }
 
@@ -21468,38 +21781,48 @@ impl App {
                         .style(theme::scrollable_style),
                 );
         }
-        if self.list_filter_open || !self.list_filter.is_empty() {
+        let filter_t = self.list_filter_anim.value().clamp(0.0, 1.0);
+        if self.list_filter_open || !self.list_filter.is_empty() || filter_t > 0.02 {
             top_section = top_section.push(
-                row![
-                    text_input(t.filter_placeholder, &self.list_filter)
-                        .id(list_filter_id())
-                        .on_input(Message::ListFilterChanged)
-                        .style(theme::queue_search_input)
-                        .size(12)
-                        .padding([7, 12])
-                        .width(Length::Fill),
-                    text(format!("{}/{} {}", tracks.len(), all_count, t.tracks_word))
-                        .size(11)
-                        .color(p.text_muted)
-                        .wrapping(text::Wrapping::None),
-                    icon_tooltip(
-                        button(
-                            canvas(UiIcon {
-                                kind: UiIconKind::CloseSmall,
-                                color: p.text_muted,
-                            })
-                            .width(Length::Fixed(12.0))
-                            .height(Length::Fixed(12.0)),
-                        )
-                        .on_press(Message::ToggleListFilter)
-                        .style(theme::btn_icon_muted)
-                        .padding([6, 7]),
-                        t.tip_clear_filter,
-                        tooltip::Position::Left,
-                    ),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                container(
+                    row![
+                        text_input(t.filter_placeholder, &self.list_filter)
+                            .id(list_filter_id())
+                            .on_input(Message::ListFilterChanged)
+                            .style(theme::queue_search_input)
+                            .size(12)
+                            .padding([7, 12])
+                            .width(Length::Fill),
+                        text(format!("{}/{} {}", tracks.len(), all_count, t.tracks_word))
+                            .size(11)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                        icon_tooltip(
+                            button(
+                                canvas(UiIcon {
+                                    kind: UiIconKind::CloseSmall,
+                                    color: p.text_muted,
+                                })
+                                .width(Length::Fixed(12.0))
+                                .height(Length::Fixed(12.0)),
+                            )
+                            .on_press(Message::ToggleListFilter)
+                            .style(theme::btn_icon_muted)
+                            .padding([6, 7]),
+                            t.tip_clear_filter,
+                            tooltip::Position::Left,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed(if self.list_filter_open || !self.list_filter.is_empty() {
+                    (36.0 * filter_t.max(0.25)).round()
+                } else {
+                    (36.0 * filter_t).max(1.0).round()
+                }))
+                .clip(true)
+                .width(Length::Fill),
             );
         }
         top_section = top_section
@@ -22513,10 +22836,22 @@ impl App {
             QueueTab::Lyrics => self.view_lyrics_content(false, lyrics_scroll_id()),
         };
 
-        let content = column![header, body]
-            .spacing(12)
-            .padding(14)
-            .height(Length::Fill);
+        let tab_slide = ((1.0 - self.queue_tab_anim.value()) * 8.0).max(0.0);
+        let content = column![
+            header,
+            container(body)
+                .padding(iced::Padding {
+                    top: tab_slide,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .spacing(12)
+        .padding(14)
+        .height(Length::Fill);
 
         container(content)
             .width(Length::Fixed(panel_width))
@@ -22643,7 +22978,7 @@ impl App {
         self.track_listen_last_sample = None;
         self.refresh_companion_artwork_from_disk();
         self.push_platform_now_playing(true);
-        self.fullscreen_now_playing = false;
+        self.set_fullscreen_now_playing(false);
         self.reset_lyrics_state();
         self.playback_notice = None;
         self.dock_anim.set_target(0.0);
@@ -23521,6 +23856,8 @@ impl App {
         .width(Length::Fill);
 
         let body_pad_x = if is_narrow { 24.0 } else { 40.0 };
+        let fs_t = self.fullscreen_anim.value().clamp(0.0, 1.0);
+        let fs_slide = ((1.0 - fs_t) * 28.0).max(0.0);
         let fs_surface = container(
             column![
                 top_bar,
@@ -23531,7 +23868,7 @@ impl App {
                         .height(Length::Fill),
                 )
                 .padding(iced::Padding {
-                    top: 12.0,
+                    top: 12.0 + fs_slide,
                     right: body_pad_x,
                     bottom: 24.0,
                     left: body_pad_x,
@@ -23545,8 +23882,12 @@ impl App {
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |th| theme::fullscreen_ambient_surface(th, dominant));
-        iced::widget::opaque(fs_surface).into()
+        .style(move |th| theme::fullscreen_ambient_surface_alpha(th, dominant, fs_t));
+        if self.fullscreen_now_playing {
+            iced::widget::opaque(fs_surface).into()
+        } else {
+            fs_surface.into()
+        }
     }
 
     fn view_player_bar(&self, dock_height: f32) -> Element<'_, Message> {
@@ -26507,15 +26848,28 @@ mod tests {
             update_checking: false,
             update_stage: UpdateStage::Idle,
             update_download_progress: Arc::new(AtomicU8::new(0)),
-            dock_anim: EasedValue::new(0.0, 220),
-            sidebar_anim: EasedValue::new(1.0, 180),
-            right_panel_anim: EasedValue::new(1.0, 200),
-            view_enter_anim: EasedValue::new(1.0, 180),
+            dock_anim: EasedValue::with_curve(0.0, 220, EaseCurve::QuintOut),
+            sidebar_anim: EasedValue::with_curve(1.0, 190, EaseCurve::QuintOut),
+            right_panel_anim: EasedValue::with_curve(1.0, 210, EaseCurve::QuintOut),
+            view_enter_anim: EasedValue::with_curve(1.0, 190, EaseCurve::QuintOut),
             waveform_reveal_anim: EasedValue::new(1.0, 220),
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(1.0, 140),
-            toast_anim: EasedValue::new(0.0, 160),
-            dj_chat_anim: EasedValue::new(0.0, 180),
+            toast_anim: EasedValue::with_curve(0.0, 180, EaseCurve::QuintOut),
+            dj_chat_anim: EasedValue::with_curve(0.0, 190, EaseCurve::SpringBack),
+            mix_popover_anim: EasedValue::with_curve(0.0, 185, EaseCurve::SpringBack),
+            output_device_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
+            profile_menu_anim: EasedValue::with_curve(0.0, 165, EaseCurve::SpringBack),
+            error_popover_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
+            context_menu_anim: EasedValue::with_curve(0.0, 140, EaseCurve::SpringBack),
+            closing_context_menu: None,
+            fullscreen_anim: EasedValue::with_curve(0.0, 240, EaseCurve::QuintOut),
+            onboarding_anim: EasedValue::with_curve(0.0, 230, EaseCurve::QuintOut),
+            onboarding_step_anim: EasedValue::with_curve(1.0, 175, EaseCurve::QuintOut),
+            list_filter_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
+            queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
+            xfade_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
+            eq_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             app_started_at: Instant::now(),
             anim_now: Instant::now(),
             script_manager: ScriptManagerHandle::new(scripts_dir, None),
@@ -28513,5 +28867,72 @@ mod tests {
         assert!(!app.is_mix_active());
         app.settings.crossfade_enabled = true;
         assert!(app.is_mix_active());
+    }
+
+    #[test]
+    fn popout_easing_animates_closes_and_snaps_cleanly() {
+        let mut app = test_app();
+        assert!(!app.has_active_animations());
+
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        assert!(app.mix_popover_anim.is_active());
+        assert!(app.has_active_animations());
+
+        let _ = app.update(Message::ToggleOutputDevicePopover);
+        assert!(app.output_device_popover_open);
+        assert!(app.output_device_anim.is_active());
+        assert!(!app.mix_popover_open);
+        assert!(app.mix_popover_anim.is_active());
+
+        let _ = app.update(Message::ToggleProfileMenu);
+        assert!(app.profile_menu_open && app.profile_menu_anim.is_active());
+
+        let _ = app.update(Message::ToggleErrorPopover);
+        assert!(app.error_popover_open && app.error_popover_anim.is_active());
+
+        app.open_context_menu(ContextMenuState {
+            target: ContextMenuTarget::Track(test_track(42, 180_000)),
+            pos: iced::Point::new(100.0, 120.0),
+        });
+        assert!(app.context_menu.is_some() && app.context_menu_anim.is_active());
+        // Mid-open tick so closing animates visibly from > 0.
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(80)));
+        app.close_context_menu();
+        assert!(app.context_menu.is_none());
+        assert!(app.closing_context_menu.is_some());
+        assert!(app.context_menu_anim.is_active());
+
+        // Settle closing context menu via AnimFrame.
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(400)));
+        assert!(app.closing_context_menu.is_none());
+        assert!((app.context_menu_anim.value() - 0.0).abs() < 1e-5);
+
+        app.set_fullscreen_now_playing(true);
+        app.set_onboarding_open(true);
+        app.set_list_filter_open(true);
+        app.set_xfade_save_open(true);
+        app.set_eq_save_open(true);
+        assert!(app.fullscreen_anim.is_active());
+        assert!(app.onboarding_anim.is_active());
+        assert!(app.list_filter_anim.is_active());
+        assert!(app.xfade_save_anim.is_active());
+        assert!(app.eq_save_anim.is_active());
+
+        app.close_all_popouts();
+        assert!(!app.mix_popover_open && !app.output_device_popover_open);
+        assert!(!app.profile_menu_open && !app.error_popover_open);
+
+        app.snap_all_popouts_closed();
+        assert!(!app.fullscreen_now_playing && !app.onboarding_open && !app.list_filter_open);
+        assert!(!app.xfade_save_open && !app.eq_save_open);
+        assert!(!app.has_active_animations());
+        assert_eq!(app.mix_popover_anim.value(), 0.0);
+        assert_eq!(app.output_device_anim.value(), 0.0);
+        assert_eq!(app.profile_menu_anim.value(), 0.0);
+        assert_eq!(app.error_popover_anim.value(), 0.0);
+        assert_eq!(app.fullscreen_anim.value(), 0.0);
+        assert_eq!(app.onboarding_anim.value(), 0.0);
+        assert_eq!(app.list_filter_anim.value(), 0.0);
     }
 }
