@@ -43,9 +43,9 @@ pub fn configure_renderer_env(settings: &sc_model::AppSettings) {
             // SAFETY: invoked in main() before any platform or worker threads are spawned.
             unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
         }
-        if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
+        if std::env::var_os("WGPU_POWER_PREF").is_none() {
             // SAFETY: invoked in main() before any platform or worker threads are spawned.
-            unsafe { std::env::set_var("WGPU_POWER_PREFERENCE", "low") };
+            unsafe { std::env::set_var("WGPU_POWER_PREF", "low") };
         }
     }
 
@@ -54,12 +54,11 @@ pub fn configure_renderer_env(settings: &sc_model::AppSettings) {
     #[cfg(target_os = "windows")]
     if !software {
         let wgpu_backend = std::env::var("WGPU_BACKEND").unwrap_or_else(|_| "auto".to_string());
-        let wgpu_power =
-            std::env::var("WGPU_POWER_PREFERENCE").unwrap_or_else(|_| "auto".to_string());
+        let wgpu_power = std::env::var("WGPU_POWER_PREF").unwrap_or_else(|_| "auto".to_string());
         crate::diagnostics::info(
             "startup",
             format!(
-                "renderer={renderer} wgpu_backend={wgpu_backend} wgpu_power_preference={wgpu_power} setting_software={}",
+                "renderer={renderer} wgpu_backend={wgpu_backend} wgpu_power_pref={wgpu_power} setting_software={}",
                 settings.low_ram_software_renderer
             ),
         );
