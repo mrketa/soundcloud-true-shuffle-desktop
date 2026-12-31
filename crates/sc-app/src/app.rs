@@ -2978,10 +2978,15 @@ impl App {
             }
             Message::CloseMiniWindow => {
                 if let Some(id) = self.mini_window.take() {
+                    self.mini_window_raw_id = None;
                     if self.settings.scripts_enabled || self.companion_server.is_some() {
                         self.push_script_state_and_event(None);
                     }
-                    window::close(id)
+                    if self.main_window.is_none() {
+                        Task::batch([window::close(id), self.schedule_tray_memory_trim()])
+                    } else {
+                        window::close(id)
+                    }
                 } else {
                     Task::none()
                 }
@@ -27463,5 +27468,36 @@ mod tests {
             app.toast.as_ref().map(|(msg, _)| msg.as_str()),
             Some(app.tr().toast_low_ram_restart)
         );
+    }
+
+    #[test]
+    fn close_mini_window_clears_raw_id_and_trims_for_tray_when_main_closed() {
+        let mut app = test_app();
+        app.active_nav = ActiveNav::Likes;
+        app.search_results = vec![test_track(1, 180_000)];
+        app.last_main_art_window = Some((ActiveNav::Likes, 0, 1));
+        app.last_queue_art_window = Some((0, 1));
+
+        // Main window still open: clears mini_window and mini_window_raw_id, does not trim.
+        app.main_window = Some(window::Id::unique());
+        app.mini_window = Some(window::Id::unique());
+        app.mini_window_raw_id = Some(0x1234);
+        let _ = app.update(Message::CloseMiniWindow);
+        assert!(app.mini_window.is_none());
+        assert!(app.mini_window_raw_id.is_none());
+        assert_eq!(app.search_results.len(), 1);
+        assert!(app.last_main_art_window.is_some());
+        assert!(app.last_queue_art_window.is_some());
+
+        // Main window already closed to tray: clears mini_window and mini_window_raw_id, trims caches.
+        app.main_window = None;
+        app.mini_window = Some(window::Id::unique());
+        app.mini_window_raw_id = Some(0x5678);
+        let _ = app.update(Message::CloseMiniWindow);
+        assert!(app.mini_window.is_none());
+        assert!(app.mini_window_raw_id.is_none());
+        assert!(app.search_results.is_empty());
+        assert!(app.last_main_art_window.is_none());
+        assert!(app.last_queue_art_window.is_none());
     }
 }
