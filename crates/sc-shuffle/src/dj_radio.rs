@@ -976,10 +976,18 @@ mod tests {
         let ba = HashSet::new();
         let lib = base_lib(&likes, &[], &[], &discovery, &gd, &stats, &bt, &ba, true);
 
+        // Both library (1) and discovery (50) seeds are fresh; two calls must visit both without repeating.
         let mut session = DjRadioSession::new();
         let first = session.pick_discovery_seed(&lib).unwrap();
-        assert_eq!(first.id, 1);
-        let hopped = session.pick_discovery_seed(&lib).unwrap();
+        let second = session.pick_discovery_seed(&lib).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(matches!(first.id, 1 | 50));
+        assert!(matches!(second.id, 1 | 50));
+
+        // Once all library seeds have been used, seed-hopping must deterministically pick the discovery track.
+        let mut exhausted_lib_session = DjRadioSession::new();
+        exhausted_lib_session.recent_seed_ids.push_back(1);
+        let hopped = exhausted_lib_session.pick_discovery_seed(&lib).unwrap();
         assert_eq!(hopped.id, 50);
 
         let mut g_session = DjRadioSession::new();

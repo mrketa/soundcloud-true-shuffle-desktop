@@ -1600,13 +1600,17 @@ mod guard_tests {
             )
             .unwrap();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while engine.active_deck_auto_level().is_none()
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (engine.active_deck_auto_level().is_none() || !engine.active_decoder_eof())
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(engine.active_deck_auto_level().is_some());
+        assert!(
+            engine.active_decoder_eof(),
+            "decoder must finish buffering 2s synthetic PCM into 4s ring before synchronous render"
+        );
 
         let rms_of = |slice: &[f32]| -> f32 {
             let sum: f64 = slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
@@ -1642,6 +1646,11 @@ mod guard_tests {
         assert!(
             (rms_off - raw_rms).abs() < 0.03,
             "expected unity RMS ({raw_rms:.3}) when disabled, got {rms_off:.3}"
+        );
+        assert_eq!(
+            engine.telemetry().underruns,
+            0,
+            "synchronous render must not starve the pre-buffered 2s ring"
         );
     }
 }
