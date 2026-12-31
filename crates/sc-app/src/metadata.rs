@@ -65,7 +65,6 @@ impl EnrichmentCache {
         self.entries.retain(|(k, _)| k != key);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn trim_for_tray(&mut self, keep_prefix: Option<&str>) {
         if let Some(prefix) = keep_prefix.filter(|p| !p.is_empty()) {
             self.entries.retain(|(k, _)| k.starts_with(prefix));

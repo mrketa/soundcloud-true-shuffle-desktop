@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static SOFTWARE_RENDERER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Returns whether the process resolved to the `tiny-skia` software renderer at startup.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_software_renderer_active() -> bool {
     SOFTWARE_RENDERER_ACTIVE.load(Ordering::Relaxed)
 }
@@ -75,7 +74,6 @@ pub fn configure_renderer_env(settings: &sc_model::AppSettings) {
 }
 
 /// Releases freed allocator pages back to the OS and trims the process working set where supported.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn trim_process_memory() {
     mimalloc::collect(true);
 

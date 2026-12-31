@@ -290,7 +290,6 @@ impl ArtworkMemoryCache {
         self.handles.insert(url.to_string(), handle);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_for_tray(&mut self) {
         self.handles.clear();
         self.handles.shrink_to_fit();

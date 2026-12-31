@@ -708,6 +708,8 @@ pub enum Message {
     OnboardingEnableDjVoice,
     OnboardingFinish,
     ToggleTrayOnClose,
+    ToggleLowRamRenderer,
+    TrayMemoryTrimTick,
     ToggleGlobalHotkeys,
     StartRecordingHotkey(HotkeyAction),
     CancelRecordingHotkey,
@@ -1961,7 +1963,7 @@ impl App {
     pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
         let p = theme::palette(self.settings.theme);
         iced::theme::Style {
-            background_color: if p.is_glass {
+            background_color: if p.is_glass && !crate::memory::is_software_renderer_active() {
                 iced::Color::TRANSPARENT
             } else {
                 p.bg_base
@@ -2112,13 +2114,17 @@ impl App {
             }
             Message::MiniWindowOpened(id) => {
                 self.mini_window = Some(id);
-                window::raw_id::<Message>(id).map(Message::MiniWindowRawId)
+                Task::batch([
+                    window::raw_id::<Message>(id).map(Message::MiniWindowRawId),
+                    self.ensure_pinned_and_hero_artwork(),
+                ])
             }
             Message::MainWindowRawId(raw) => {
                 self.main_window_raw_id = Some(raw);
                 crate::backdrop::apply_window_backdrop(
                     raw,
-                    self.settings.theme == ThemeMode::LiquidGlass,
+                    self.settings.theme == ThemeMode::LiquidGlass
+                        && !crate::memory::is_software_renderer_active(),
                 );
                 Task::none()
             }
@@ -2126,7 +2132,8 @@ impl App {
                 self.mini_window_raw_id = Some(raw);
                 crate::backdrop::apply_window_backdrop(
                     raw,
-                    self.settings.theme == ThemeMode::LiquidGlass,
+                    self.settings.theme == ThemeMode::LiquidGlass
+                        && !crate::memory::is_software_renderer_active(),
                 );
                 Task::none()
             }
@@ -2144,6 +2151,12 @@ impl App {
                         self.error_popover_open = false;
                         self.main_scroll_y = 0.0;
                         self.queue_scroll_y = 0.0;
+                        if self.mini_window.is_none() {
+                            return Task::batch([
+                                window::close(id),
+                                self.schedule_tray_memory_trim(),
+                            ]);
+                        }
                         return window::close(id);
                     }
                     return self.shutdown_and_exit();
@@ -2153,6 +2166,12 @@ impl App {
                     self.mini_window_raw_id = None;
                     if self.settings.scripts_enabled || self.companion_server.is_some() {
                         self.push_script_state_and_event(None);
+                    }
+                    if self.main_window.is_none() {
+                        return Task::batch([
+                            window::close(id),
+                            self.schedule_tray_memory_trim(),
+                        ]);
                     }
                     return window::close(id);
                 }
@@ -5386,7 +5405,8 @@ impl App {
                 self.settings.theme = mode;
                 theme::set_palette_override(None);
                 self.script_palette_owner = None;
-                let enable_glass = mode == ThemeMode::LiquidGlass;
+                let enable_glass =
+                    mode == ThemeMode::LiquidGlass && !crate::memory::is_software_renderer_active();
                 if let Some(raw) = self.main_window_raw_id {
                     crate::backdrop::apply_window_backdrop(raw, enable_glass);
                 }
@@ -5415,6 +5435,26 @@ impl App {
             Message::ToggleTrayOnClose => {
                 self.settings.tray_on_close = !self.settings.tray_on_close;
                 self.persist_settings();
+                Task::none()
+            }
+            Message::ToggleLowRamRenderer => {
+                self.settings.low_ram_software_renderer = !self.settings.low_ram_software_renderer;
+                self.persist_settings();
+                self.show_toast(self.tr().toast_low_ram_restart);
+                Task::none()
+            }
+            Message::TrayMemoryTrimTick => {
+                if self.main_window.is_some() || self.mini_window.is_some() {
+                    return Task::none();
+                }
+                self.trim_app_caches_for_tray();
+                if let Some(st) = &self.storage
+                    && let Ok(guard) = st.lock()
+                {
+                    let _ = guard.db.shrink_memory();
+                }
+                crate::memory::trim_process_memory();
+                crate::diagnostics::info("memory", "tray memory trim completed");
                 Task::none()
             }
             Message::ToggleGlobalHotkeys => {
@@ -5873,10 +5913,15 @@ impl App {
             }
             Message::ToggleMiniPlayer => {
                 if let Some(id) = self.mini_window.take() {
+                    self.mini_window_raw_id = None;
                     if self.settings.scripts_enabled || self.companion_server.is_some() {
                         self.push_script_state_and_event(None);
                     }
-                    window::close(id)
+                    if self.main_window.is_none() {
+                        Task::batch([window::close(id), self.schedule_tray_memory_trim()])
+                    } else {
+                        window::close(id)
+                    }
                 } else {
                     let (id, task) = window::open(mini_window_settings());
                     self.mini_window = Some(id);
@@ -7861,6 +7906,72 @@ impl App {
         self.settings.scripts_enabled
             || self.settings.script_api_server_enabled
             || self.companion_server.is_some()
+    }
+
+    fn trim_app_caches_for_tray(&mut self) {
+        if self.main_window.is_some() || self.mini_window.is_some() {
+            return;
+        }
+        self.artwork_cache.clear_for_tray();
+        self.last_main_art_window = None;
+        self.last_queue_art_window = None;
+        *self.main_order_cache.borrow_mut() = None;
+
+        let keep_pid = match self.active_nav {
+            ActiveNav::Playlist(pid) => Some(pid),
+            _ => None,
+        };
+        self.loaded_playlists.retain(|pid, _| Some(*pid) == keep_pid);
+        self.loaded_playlists.shrink_to_fit();
+        self.loaded_playlist_order
+            .retain(|pid| Some(*pid) == keep_pid);
+        self.loaded_playlist_order.shrink_to_fit();
+
+        let keep_aid = match self.active_nav {
+            ActiveNav::Artist { id, .. } => Some(id),
+            _ => None,
+        };
+        self.loaded_artists.retain(|aid, _| Some(*aid) == keep_aid);
+        self.loaded_artists.shrink_to_fit();
+        self.loaded_artist_order
+            .retain(|aid| Some(*aid) == keep_aid);
+        self.loaded_artist_order.shrink_to_fit();
+
+        if self.active_nav != ActiveNav::Search {
+            self.search_results.clear();
+            self.search_results.shrink_to_fit();
+        }
+        if self.active_nav != ActiveNav::PasteUrl {
+            self.resolved_tracks.clear();
+            self.resolved_tracks.shrink_to_fit();
+        }
+        if !self.dj_radio.is_active() {
+            self.dj_genre_discovery.clear();
+            self.dj_genre_discovery.shrink_to_fit();
+            self.dj_prompt_discovery.clear();
+            self.dj_prompt_discovery.shrink_to_fit();
+        }
+        if let Ok(mut cache) = self.enrichment_cache.try_lock() {
+            let keep_prefix = self.current_track.as_ref().map(|t| {
+                format!(
+                    "{}|{}|",
+                    t.artist_name().trim().to_lowercase(),
+                    t.title.trim().to_lowercase()
+                )
+            });
+            cache.trim_for_tray(keep_prefix.as_deref());
+        }
+        self.clear_script_state_if_inactive();
+    }
+
+    fn schedule_tray_memory_trim(&mut self) -> Task<Message> {
+        self.trim_app_caches_for_tray();
+        Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            },
+            |_| Message::TrayMemoryTrimTick,
+        )
     }
 
     fn clear_script_state_if_inactive(&mut self) {
@@ -17620,6 +17731,13 @@ impl App {
                 ),
                 row_divider(),
                 switch_row(
+                    t.lbl_low_ram_renderer,
+                    t.desc_low_ram_renderer,
+                    self.settings.low_ram_software_renderer,
+                    Message::ToggleLowRamRenderer,
+                ),
+                row_divider(),
+                switch_row(
                     t.lbl_autostart,
                     t.desc_autostart,
                     self.settings.autostart_enabled,
@@ -18346,8 +18464,8 @@ impl App {
                 .push(column![section_header(t.sec_audio_playback), audio_group].spacing(10));
         }
         if matches_section(&format!(
-            "{} desktop tray close hotkeys shortcuts autostart startup discord rpc live sync update version",
-            t.sec_desktop
+            "{} {} {} desktop tray close low ram cpu software renderer tiny-skia hotkeys shortcuts autostart startup discord rpc live sync update version",
+            t.sec_desktop, t.lbl_low_ram_renderer, t.desc_low_ram_renderer
         )) {
             matched_any = true;
             content =
@@ -27155,5 +27273,195 @@ mod tests {
         assert!(!app.companion_artwork_is_large);
         assert!(app.script_search_cache.lock().unwrap().is_empty());
         assert!(app.pending_script_cmds.is_empty());
+    }
+
+    #[test]
+    fn trim_app_caches_for_tray_respects_window_presence_and_active_state() {
+        let mut app = test_app();
+        let t1 = test_track(1, 180_000);
+        let t2 = test_track(2, 180_000);
+        let mut current = test_track(99, 180_000);
+        current.title = "Keep Me".to_string();
+        current.user = Some(sc_model::TrackUser {
+            id: 7,
+            username: "Artist One".to_string(),
+            ..Default::default()
+        });
+        app.current_track = Some(current.clone());
+
+        app.loaded_playlists.insert(
+            1,
+            Playlist {
+                id: 1,
+                title: "Active PL".to_string(),
+                tracks: vec![t1.clone()],
+                ..Default::default()
+            },
+        );
+        app.loaded_playlists.insert(
+            2,
+            Playlist {
+                id: 2,
+                title: "Other PL".to_string(),
+                tracks: vec![t2.clone()],
+                ..Default::default()
+            },
+        );
+        app.loaded_playlist_order.extend([1, 2]);
+
+        let make_artist = |id: u64, name: &str| ArtistPageData {
+            profile: UserProfile {
+                id,
+                username: name.to_string(),
+                ..Default::default()
+            },
+            tracks: vec![t1.clone()],
+            playlists: Vec::new(),
+        };
+        app.loaded_artists.insert(10, make_artist(10, "Active Artist"));
+        app.loaded_artists.insert(20, make_artist(20, "Other Artist"));
+        app.loaded_artist_order.extend([10, 20]);
+
+        app.search_results = vec![t1.clone()];
+        app.resolved_tracks = vec![t2.clone()];
+        app.dj_genre_discovery.insert("dnb".to_string(), vec![t1.clone()]);
+        app.dj_prompt_discovery.insert("chill".to_string(), vec![t2.clone()]);
+        *app.main_order_cache.borrow_mut() = Some(MainOrderCache {
+            nav: ActiveNav::Playlist(1),
+            filter: String::new(),
+            sort: TrackSort::Default,
+            source_len: 1,
+            source_ptr: 0,
+            indices: vec![0],
+        });
+        app.last_main_art_window = Some((ActiveNav::Playlist(1), 0, 1));
+        app.last_queue_art_window = Some((0, 1));
+        app.active_nav = ActiveNav::Playlist(1);
+
+        let keep_key = crate::metadata::EnrichmentCache::cache_key(
+            current.artist_name(),
+            &current.title,
+            true,
+        );
+        let drop_key = crate::metadata::EnrichmentCache::cache_key("Other", "Song", true);
+        {
+            let mut cache = app.enrichment_cache.try_lock().unwrap();
+            cache.insert(
+                keep_key.clone(),
+                ScriptTrackEnrichment {
+                    query_artist: current.artist_name().to_string(),
+                    query_title: current.title.clone(),
+                    sources: vec!["lrclib".to_string()],
+                    ..Default::default()
+                },
+            );
+            cache.insert(
+                drop_key.clone(),
+                ScriptTrackEnrichment {
+                    query_artist: "Other".to_string(),
+                    query_title: "Song".to_string(),
+                    sources: vec!["lrclib".to_string()],
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Open main window: no-op.
+        app.main_window = Some(window::Id::unique());
+        app.mini_window = None;
+        app.trim_app_caches_for_tray();
+        assert_eq!(app.loaded_playlists.len(), 2);
+        assert_eq!(app.loaded_artists.len(), 2);
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.resolved_tracks.len(), 1);
+        assert!(app.main_order_cache.borrow().is_some());
+        assert_eq!(app.dj_genre_discovery.len(), 1);
+        assert_eq!(app.dj_prompt_discovery.len(), 1);
+
+        // Open mini window: still a no-op.
+        app.main_window = None;
+        app.mini_window = Some(window::Id::unique());
+        app.trim_app_caches_for_tray();
+        assert_eq!(app.loaded_playlists.len(), 2);
+        assert_eq!(app.loaded_artists.len(), 2);
+
+        // No windows open: keep active playlist, drop non-active playlist, artists, search,
+        // resolved URL tracks, main_order_cache, inactive DJ discovery, and non-current enrichment.
+        app.mini_window = None;
+        app.trim_app_caches_for_tray();
+        assert!(app.loaded_playlists.contains_key(&1));
+        assert!(!app.loaded_playlists.contains_key(&2));
+        assert_eq!(app.loaded_playlist_order.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert!(app.loaded_artists.is_empty());
+        assert!(app.loaded_artist_order.is_empty());
+        assert!(app.search_results.is_empty());
+        assert!(app.resolved_tracks.is_empty());
+        assert!(app.main_order_cache.borrow().is_none());
+        assert!(app.last_main_art_window.is_none());
+        assert!(app.last_queue_art_window.is_none());
+        assert!(app.dj_genre_discovery.is_empty());
+        assert!(app.dj_prompt_discovery.is_empty());
+        {
+            let cache = app.enrichment_cache.try_lock().unwrap();
+            assert!(cache.get(&keep_key).is_some());
+            assert!(cache.get(&drop_key).is_none());
+        }
+
+        // Active artist and active DJ discovery are preserved.
+        app.loaded_artists.insert(10, make_artist(10, "Active Artist"));
+        app.loaded_artists.insert(20, make_artist(20, "Other Artist"));
+        app.loaded_artist_order.extend([10, 20]);
+        app.active_nav = ActiveNav::Artist {
+            id: 10,
+            name: "Active Artist".to_string(),
+        };
+        app.likes = vec![t1.clone(), t2.clone(), test_track(3, 180_000)];
+        app.dj_genre_discovery.insert("dnb".to_string(), vec![t1.clone()]);
+        app.dj_prompt_discovery.insert("chill".to_string(), vec![t2.clone()]);
+        let lib = DjRadioLibrary {
+            likes: &app.likes,
+            feed: &[],
+            playlist_tracks: &[],
+            discovery_pool: &[],
+            genre_discovery: &app.dj_genre_discovery,
+            prompt_discovery: &app.dj_prompt_discovery,
+            discovery_seed: None,
+            play_stats: &app.dj_play_stats_cache,
+            blocked_tracks: app.queue.blocked_tracks(),
+            blocked_artists: app.queue.blocked_artists(),
+            drm_policy: app.effective_shuffle_drm_policy(),
+            include_discovery: false,
+        };
+        assert!(app.dj_radio.start_or_switch(&lib, None, 12).is_some());
+        assert!(app.dj_radio.is_active());
+
+        app.trim_app_caches_for_tray();
+        assert!(app.loaded_playlists.is_empty());
+        assert!(app.loaded_artists.contains_key(&10));
+        assert!(!app.loaded_artists.contains_key(&20));
+        assert_eq!(app.loaded_artist_order.iter().copied().collect::<Vec<_>>(), vec![10]);
+        assert_eq!(app.dj_genre_discovery.len(), 1);
+        assert_eq!(app.dj_prompt_discovery.len(), 1);
+    }
+
+    #[test]
+    fn toggle_low_ram_renderer_flips_setting_and_sets_toast() {
+        let mut app = test_app();
+        assert!(!app.settings.low_ram_software_renderer);
+
+        let _ = app.update(Message::ToggleLowRamRenderer);
+        assert!(app.settings.low_ram_software_renderer);
+        assert_eq!(
+            app.toast.as_ref().map(|(msg, _)| msg.as_str()),
+            Some(app.tr().toast_low_ram_restart)
+        );
+
+        app.toast = None;
+        let _ = app.update(Message::ToggleLowRamRenderer);
+        assert!(!app.settings.low_ram_software_renderer);
+        assert_eq!(
+            app.toast.as_ref().map(|(msg, _)| msg.as_str()),
+            Some(app.tr().toast_low_ram_restart)
+        );
     }
 }
