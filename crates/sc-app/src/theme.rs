@@ -1374,6 +1374,118 @@ pub fn btn_subtle_pill(theme: &Theme, active: bool, status: button::Status) -> b
     }
 }
 
+pub fn btn_mix_pill(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let pressed = matches!(status, button::Status::Pressed);
+    let (bg, text_color) = if active {
+        if p.is_light {
+            let fill = if pressed {
+                lighten(p.text_primary, 0.14)
+            } else if hovered {
+                lighten(p.text_primary, 0.08)
+            } else {
+                p.text_primary
+            };
+            (fill, Color::WHITE)
+        } else {
+            let fill = if pressed {
+                rgb(0xdcdcdc)
+            } else if hovered {
+                rgb(0xeaeaea)
+            } else {
+                Color::WHITE
+            };
+            (fill, rgb(0x121212))
+        }
+    } else if p.is_light {
+        let alpha = if pressed {
+            0.17
+        } else if hovered {
+            0.13
+        } else {
+            0.07
+        };
+        (Color::from_rgba(0.0, 0.0, 0.0, alpha), p.text_primary)
+    } else {
+        let alpha = if pressed {
+            0.22
+        } else if hovered {
+            0.17
+        } else {
+            0.10
+        };
+        (Color::from_rgba(1.0, 1.0, 1.0, alpha), p.text_primary)
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn btn_mix_dock_pill(
+    theme: &Theme,
+    active: bool,
+    open: bool,
+    status: button::Status,
+) -> button::Style {
+    let p = palette_of(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let pressed = matches!(status, button::Status::Pressed);
+    let bg = if open {
+        let alpha = if p.is_light {
+            if pressed { 0.14 } else { 0.10 }
+        } else if pressed {
+            0.19
+        } else {
+            0.14
+        };
+        if p.is_light {
+            Color::from_rgba(0.0, 0.0, 0.0, alpha)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, alpha)
+        }
+    } else if hovered {
+        let alpha = if p.is_light {
+            if pressed { 0.11 } else { 0.07 }
+        } else if pressed {
+            0.13
+        } else {
+            0.09
+        };
+        if p.is_light {
+            Color::from_rgba(0.0, 0.0, 0.0, alpha)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, alpha)
+        }
+    } else {
+        Color::TRANSPARENT
+    };
+    let text_color = if active || open {
+        p.accent
+    } else if hovered {
+        p.text_primary
+    } else {
+        p.text_muted
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn btn_artist_link(theme: &Theme, status: button::Status) -> button::Style {
     let p = palette_of(theme);
     let text_color = match status {

@@ -582,15 +582,10 @@ pub enum Message {
     VolumeChanged(f32),
     ToggleMute,
     ToggleCrossfade,
-    #[cfg_attr(not(test), allow(dead_code))]
     ToggleMixPopover,
-    #[cfg_attr(not(test), allow(dead_code))]
     CloseMixPopover,
-    #[cfg_attr(not(test), allow(dead_code))]
     ToggleMixAllSongs,
-    #[cfg_attr(not(test), allow(dead_code))]
     SelectMixTransition(MixTransitionStyle),
-    #[cfg_attr(not(test), allow(dead_code))]
     OpenStudioFromMixPopover,
 
     // Audio Studio (Phase 5)
@@ -1354,9 +1349,7 @@ pub struct App {
     loaded_artists: std::collections::HashMap<u64, ArtistPageData>,
     loaded_artist_order: VecDeque<u64>,
     output_device_popover_open: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     mix_popover_open: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     last_auto_mix_transition: Option<MixTransitionStyle>,
     recording_hotkey: Option<HotkeyAction>,
     hotkey_registration_errors: std::collections::HashMap<HotkeyAction, String>,
@@ -7213,6 +7206,13 @@ impl App {
         self.settings.crossfade_enabled && self.settings.mix_transition.is_enabled_style()
     }
 
+    fn mix_pill_is_active(&self, style: MixTransitionStyle) -> bool {
+        match style {
+            MixTransitionStyle::None => !self.is_mix_active(),
+            other => self.is_mix_active() && self.settings.mix_transition == other,
+        }
+    }
+
     fn is_upcoming_dj_chapter_boundary(&self, next_id: u64) -> bool {
         if !self.dj_radio.is_active() {
             return false;
@@ -12454,6 +12454,7 @@ impl App {
         let error_popover = self.view_error_popover();
         let profile_menu = self.view_profile_menu();
         let output_device_popover = self.view_output_device_popover();
+        let mix_popover = self.view_mix_popover();
         let dj_chat_popover = self.view_dj_chat_popover();
         let toast_overlay = self.view_toast();
         let ctx_menu = self.view_context_menu();
@@ -12474,6 +12475,9 @@ impl App {
             }
             if let Some(od) = output_device_popover {
                 s = s.push(od);
+            }
+            if let Some(mp) = mix_popover {
+                s = s.push(mp);
             }
             if let Some(dj) = dj_chat_popover {
                 s = s.push(dj);
@@ -12575,6 +12579,9 @@ impl App {
         }
         if let Some(od) = output_device_popover {
             s = s.push(od);
+        }
+        if let Some(mp) = mix_popover {
+            s = s.push(mp);
         }
         if let Some(dj) = dj_chat_popover {
             s = s.push(dj);
@@ -14413,6 +14420,190 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
+            .align_y(align_y)
+            .padding(padding);
+        Some(stack![backdrop, popover].into())
+    }
+
+    fn view_mix_popover(&self) -> Option<Element<'_, Message>> {
+        if !self.mix_popover_open {
+            return None;
+        }
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let accent = theme::accent_color(self.settings.theme);
+        let mix_active = self.is_mix_active();
+        let is_apple = theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic;
+
+        let mut title_row = row![
+            text(t.lbl_mix)
+                .size(17)
+                .font(FONT_BOLD)
+                .color(p.text_primary)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.settings.mix_transition == MixTransitionStyle::Auto
+            && mix_active
+            && let Some(picked) = self.last_auto_mix_transition
+        {
+            let badge_text = if self.dj_radio.is_active() {
+                format!("DJ · {}", picked.label())
+            } else {
+                format!("Auto · {}", picked.label())
+            };
+            title_row = title_row.push(
+                container(
+                    text(badge_text)
+                        .size(10.5)
+                        .font(FONT_SEMIBOLD)
+                        .color(accent)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([3, 8])
+                .style(move |_| container::Style {
+                    background: Some(iced::Color { a: 0.14, ..accent }.into()),
+                    border: iced::Border {
+                        color: iced::Color { a: 0.28, ..accent },
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let header = column![
+            title_row,
+            text(t.desc_mix_subtitle).size(12).color(p.text_muted),
+        ]
+        .spacing(3);
+
+        let toggle_row = row![
+            text(t.lbl_mix_all_songs)
+                .size(13)
+                .font(FONT_MEDIUM)
+                .color(p.text_primary)
+                .width(Length::Fill),
+            toggler(mix_active)
+                .on_toggle(|_| Message::ToggleMixAllSongs)
+                .size(20.0)
+                .style(theme::toggler_style),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let section_label = text(t.lbl_mix_transition)
+            .size(12)
+            .font(FONT_MEDIUM)
+            .color(p.text_muted);
+
+        let make_pill = |style: MixTransitionStyle| -> Element<'_, Message> {
+            let active = self.mix_pill_is_active(style);
+            let label = if style == MixTransitionStyle::None {
+                t.lbl_mix_no_transition
+            } else {
+                style.label()
+            };
+            button(
+                container(
+                    text(label)
+                        .size(12.5)
+                        .font(FONT_SEMIBOLD)
+                        .wrapping(text::Wrapping::None),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            )
+            .on_press(Message::SelectMixTransition(style))
+            .style(move |th, s| theme::btn_mix_pill(th, active, s))
+            .padding([9, 12])
+            .width(Length::FillPortion(1))
+            .into()
+        };
+
+        let mut grid = column![].spacing(8).width(Length::Fill);
+        for pair in MixTransitionStyle::all().chunks(2) {
+            let mut r = row![make_pill(pair[0])].spacing(8).width(Length::Fill);
+            if let Some(&second) = pair.get(1) {
+                r = r.push(make_pill(second));
+            } else {
+                r = r.push(Space::new().width(Length::FillPortion(1)));
+            }
+            grid = grid.push(r);
+        }
+
+        let dur_label = if mix_active {
+            format!("{:.1}s", self.settings.crossfade_duration_secs)
+        } else {
+            "Gapless".to_string()
+        };
+        let footer = column![
+            container(Space::new().height(1).width(Length::Fill)).style(theme::hairline_divider),
+            row![
+                text(dur_label)
+                    .size(11.5)
+                    .font(FONT_MEDIUM)
+                    .color(p.text_muted)
+                    .width(Length::Fill),
+                button(
+                    text(t.btn_mix_customize_studio)
+                        .size(11.5)
+                        .font(FONT_MEDIUM)
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::OpenStudioFromMixPopover)
+                .style(move |th, s| theme::btn_ghost(th, false, s))
+                .padding([4, 8]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        let card = iced::widget::opaque(
+            container(column![header, toggle_row, section_label, grid, footer].spacing(12))
+                .width(Length::Fixed(312.0))
+                .padding(16)
+                .style(|th| {
+                    let mut st = theme::context_menu_surface(th);
+                    st.border.radius = 16.0.into();
+                    st
+                }),
+        );
+
+        let (align_x, align_y, padding) = if is_apple {
+            (
+                Alignment::Start,
+                Alignment::Start,
+                iced::Padding {
+                    top: 58.0,
+                    right: 14.0,
+                    bottom: 14.0,
+                    left: 140.0,
+                },
+            )
+        } else {
+            (
+                Alignment::Center,
+                Alignment::End,
+                iced::Padding {
+                    top: 14.0,
+                    right: 14.0,
+                    bottom: 86.0,
+                    left: 14.0,
+                },
+            )
+        };
+
+        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::CloseMixPopover)
+            .on_right_press(Message::CloseMixPopover);
+        let popover = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(align_x)
             .align_y(align_y)
             .padding(padding);
         Some(stack![backdrop, popover].into())
@@ -16334,6 +16525,29 @@ impl App {
                     .style(theme::btn_icon_toggle)
                     .padding([6, 6]),
                     rep_tip,
+                    tooltip::Position::Bottom,
+                )
+            },
+            {
+                let mix_active = self.is_mix_active();
+                let mix_open = self.mix_popover_open;
+                icon_tooltip(
+                    button(
+                        canvas(NavIcon {
+                            kind: NavIconKind::Studio,
+                            color: if mix_active || mix_open {
+                                accent
+                            } else {
+                                p.text_muted
+                            },
+                        })
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
+                    )
+                    .on_press(Message::ToggleMixPopover)
+                    .style(move |th, s| theme::btn_mix_dock_pill(th, mix_active, mix_open, s))
+                    .padding([6, 6]),
+                    t.tip_mix_popover,
                     tooltip::Position::Bottom,
                 )
             },
@@ -23154,6 +23368,53 @@ impl App {
                     tooltip::Position::Top,
                 )
             },
+            {
+                let mix_active = self.is_mix_active();
+                let mix_open = self.mix_popover_open;
+                let mix_color = if mix_active || mix_open {
+                    accent
+                } else {
+                    p.text_muted
+                };
+                let mix_content: Element<'_, Message> = if is_narrow {
+                    canvas(NavIcon {
+                        kind: NavIconKind::Studio,
+                        color: mix_color,
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0))
+                    .into()
+                } else {
+                    row![
+                        canvas(NavIcon {
+                            kind: NavIconKind::Studio,
+                            color: mix_color,
+                        })
+                        .width(Length::Fixed(14.0))
+                        .height(Length::Fixed(14.0)),
+                        text(t.lbl_mix)
+                            .size(12.5)
+                            .font(FONT_SEMIBOLD)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                icon_tooltip(
+                    column![
+                        button(mix_content)
+                            .on_press(Message::ToggleMixPopover)
+                            .style(move |th, s| theme::btn_mix_dock_pill(th, mix_active, mix_open, s))
+                            .padding(if is_narrow { [8, 9] } else { [6, 12] }),
+                        Self::spotify_active_dot(mix_active || mix_open, accent),
+                    ]
+                    .spacing(1)
+                    .align_x(Alignment::Center),
+                    t.tip_mix_popover,
+                    tooltip::Position::Top,
+                )
+            },
             icon_tooltip(
                 button(
                     canvas(UiIcon {
@@ -23450,6 +23711,53 @@ impl App {
                     .spacing(1)
                     .align_x(Alignment::Center),
                     rep_tip,
+                    tooltip::Position::Top,
+                )
+            },
+            {
+                let mix_active = self.is_mix_active();
+                let mix_open = self.mix_popover_open;
+                let mix_color = if mix_active || mix_open {
+                    accent
+                } else {
+                    p.text_muted
+                };
+                let mix_content: Element<'_, Message> = if compact_bar {
+                    canvas(NavIcon {
+                        kind: NavIconKind::Studio,
+                        color: mix_color,
+                    })
+                    .width(Length::Fixed(13.0))
+                    .height(Length::Fixed(13.0))
+                    .into()
+                } else {
+                    row![
+                        canvas(NavIcon {
+                            kind: NavIconKind::Studio,
+                            color: mix_color,
+                        })
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
+                        text(t.lbl_mix)
+                            .size(11.5)
+                            .font(FONT_SEMIBOLD)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                icon_tooltip(
+                    column![
+                        button(mix_content)
+                            .on_press(Message::ToggleMixPopover)
+                            .style(move |th, s| theme::btn_mix_dock_pill(th, mix_active, mix_open, s))
+                            .padding(if compact_bar { [4, 6] } else { [4, 9] }),
+                        Self::spotify_active_dot(mix_active || mix_open, accent),
+                    ]
+                    .spacing(1)
+                    .align_x(Alignment::Center),
+                    t.tip_mix_popover,
                     tooltip::Position::Top,
                 )
             },
@@ -27912,5 +28220,68 @@ mod tests {
         let _ = app.update(Message::OpenStudioFromMixPopover);
         assert!(!app.mix_popover_open);
         assert_eq!(app.active_nav, ActiveNav::Studio);
+    }
+
+    #[test]
+    fn view_mix_popover_visibility_and_auto_badge() {
+        let mut app = test_app();
+        assert!(app.view_mix_popover().is_none());
+
+        app.mix_popover_open = true;
+        assert!(app.view_mix_popover().is_some());
+
+        app.settings.crossfade_enabled = true;
+        app.settings.mix_transition = MixTransitionStyle::Auto;
+        app.last_auto_mix_transition = Some(MixTransitionStyle::Surge);
+        assert!(app.view_mix_popover().is_some());
+
+        app.settings.crossfade_enabled = false;
+        assert!(app.view_mix_popover().is_some());
+
+        app.mix_popover_open = false;
+        assert!(app.view_mix_popover().is_none());
+    }
+
+    #[test]
+    fn mix_pill_is_active_matches_all_eleven_variants() {
+        let mut app = test_app();
+
+        // Mix off via crossfade_enabled = false: only None pill is active.
+        app.settings.crossfade_enabled = false;
+        app.settings.mix_transition = MixTransitionStyle::Auto;
+        for &style in MixTransitionStyle::all() {
+            assert_eq!(
+                app.mix_pill_is_active(style),
+                style == MixTransitionStyle::None,
+                "crossfade off, checking {style:?}"
+            );
+        }
+
+        // Mix off via mix_transition = None even if crossfade_enabled = true: only None is active.
+        app.settings.crossfade_enabled = true;
+        app.settings.mix_transition = MixTransitionStyle::None;
+        for &style in MixTransitionStyle::all() {
+            assert_eq!(
+                app.mix_pill_is_active(style),
+                style == MixTransitionStyle::None,
+                "style None, checking {style:?}"
+            );
+        }
+
+        // Mix on for every enabled style: only that exact style is active.
+        for &selected in MixTransitionStyle::all() {
+            if selected == MixTransitionStyle::None {
+                continue;
+            }
+            app.settings.crossfade_enabled = true;
+            app.settings.mix_transition = selected;
+            for &candidate in MixTransitionStyle::all() {
+                assert_eq!(
+                    app.mix_pill_is_active(candidate),
+                    candidate == selected,
+                    "selected {selected:?}, checking {candidate:?}"
+                );
+            }
+        }
     }
 }

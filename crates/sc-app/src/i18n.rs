@@ -374,20 +374,13 @@ pub struct Strings {
     pub onb_btn_continue_guest: &'static str,
     pub onb_btn_start: &'static str,
 
-    // Mix Transitions Popover (temporary allow until Task 4 wires UI)
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Mix Transitions Popover
     pub lbl_mix: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub desc_mix_subtitle: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub lbl_mix_all_songs: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub lbl_mix_transition: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub lbl_mix_no_transition: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub tip_mix_popover: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub btn_mix_customize_studio: &'static str,
 }
 
