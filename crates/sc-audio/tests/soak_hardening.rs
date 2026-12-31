@@ -281,6 +281,7 @@ fn soak_500_switches_crossfades_eq_seeks_zero_leaks() {
                 .push(MixerCommand::StartCrossfade {
                     duration_secs: 0.25,
                     curve,
+                    fx: sc_model::TransitionDspFx::GainOnly,
                 })
                 .unwrap();
             xfade_count += 1;
@@ -418,6 +419,7 @@ fn begin_seek_fade_without_swap_recovers_within_10ms_all_branches() {
                     .push(MixerCommand::StartCrossfade {
                         duration_secs: 0.1,
                         curve: CrossfadeCurve::Smooth,
+                        fx: sc_model::TransitionDspFx::GainOnly,
                     })
                     .unwrap(),
                 1 => cmd_tx.push(MixerCommand::PreemptToStandby).unwrap(),
@@ -626,6 +628,7 @@ fn start_crossfade_while_paused_completes_without_deadlock() {
             .push(MixerCommand::StartCrossfade {
                 duration_secs: 0.1,
                 curve: curve.clone(),
+                fx: sc_model::TransitionDspFx::GainOnly,
             })
             .unwrap();
         let (ax, dx) = measure_rt_allocs(|| mixer.render_stereo_f32(&mut xfade_buf));
@@ -1042,6 +1045,7 @@ fn abandoned_consumer_with_orphan_sample_is_drained_active_and_standby() {
             .push(MixerCommand::StartCrossfade {
                 duration_secs: 0.1,
                 curve: CrossfadeCurve::Smooth,
+                fx: sc_model::TransitionDspFx::GainOnly,
             })
             .unwrap();
         cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();

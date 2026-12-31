@@ -135,6 +135,7 @@ fn zero_allocations_and_zero_deallocations_in_audio_callback() {
                 in_p1: (0.2, 0.15),
                 in_p2: (0.7, 0.95),
             },
+            fx: sc_model::TransitionDspFx::GainOnly,
         })
         .unwrap();
 
@@ -223,6 +224,7 @@ fn exact_crossfade_lengths_and_zero_clicks_all_curves() {
             .push(MixerCommand::StartCrossfade {
                 duration_secs: 0.25,
                 curve: curve.clone(),
+                fx: sc_model::TransitionDspFx::GainOnly,
             })
             .unwrap();
         let mut xfade_buf = vec![0.0_f32; 12_000 * 2];
@@ -747,6 +749,7 @@ fn begin_seek_fade_without_swap_recovers_on_crossfade_and_preempt() {
         .push(MixerCommand::StartCrossfade {
             duration_secs: 0.1,
             curve: CrossfadeCurve::Smooth,
+            fx: sc_model::TransitionDspFx::GainOnly,
         })
         .unwrap();
     let mut xfade_buf = vec![0.0_f32; 6_000 * 2];
@@ -833,6 +836,7 @@ fn start_crossfade_while_paused_resumes_and_completes_without_deadlock() {
         .push(MixerCommand::StartCrossfade {
             duration_secs: 0.1,
             curve: CrossfadeCurve::Clean,
+            fx: sc_model::TransitionDspFx::GainOnly,
         })
         .unwrap();
     let mut out = vec![0.0_f32; 6_000 * 2];
@@ -1161,6 +1165,7 @@ fn abandoned_single_sample_standby_counts_as_drained_and_rejects_swap() {
         .push(MixerCommand::StartCrossfade {
             duration_secs: 0.1,
             curve: CrossfadeCurve::Smooth,
+            fx: sc_model::TransitionDspFx::GainOnly,
         })
         .unwrap();
     cmd_tx.push(MixerCommand::PreemptToStandby).unwrap();

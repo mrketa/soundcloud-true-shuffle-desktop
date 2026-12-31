@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use cpal::Sample;
 use rtrb::{Consumer, Producer};
-use sc_model::{CrossfadeCurve, DeckId};
+use sc_model::{CrossfadeCurve, DeckId, TransitionDspFx};
 
 use crate::dsp::{
-    AntiClickRamp, FiveBandEq, SafetyLimiter, StereoReverb, clamp_finite, cubic_hermite,
-    evaluate_crossfade_gains, soft_clip,
+    AntiClickRamp, FiveBandEq, SafetyLimiter, StereoReverb, TransitionDsp, clamp_finite,
+    cubic_hermite, evaluate_crossfade_gains, soft_clip,
 };
 
 const MICRO_FADE_MS: u32 = 5;
@@ -36,6 +36,7 @@ pub enum MixerCommand {
     StartCrossfade {
         duration_secs: f32,
         curve: CrossfadeCurve,
+        fx: TransitionDspFx,
     },
     StartFadeOut {
         duration_secs: f32,
@@ -456,6 +457,7 @@ pub struct DualDeckMixer {
     speed_ramp: AntiClickRamp,
     eq: FiveBandEq,
     reverb: StereoReverb,
+    transition_dsp: TransitionDsp,
     limiter: SafetyLimiter,
     crossfade_active: bool,
     crossfade_curve: CrossfadeCurve,
@@ -507,6 +509,7 @@ impl DualDeckMixer {
             speed_ramp: AntiClickRamp::new(1.0),
             eq: FiveBandEq::new(sr),
             reverb: StereoReverb::new(sr),
+            transition_dsp: TransitionDsp::new(sr),
             limiter: SafetyLimiter::new(sr),
             crossfade_active: false,
             crossfade_curve: CrossfadeCurve::Smooth,
@@ -538,6 +541,7 @@ impl DualDeckMixer {
             ((self.duck_release_secs * self.sample_rate as f32).round() as usize).max(16);
         self.eq.set_sample_rate(self.sample_rate);
         self.reverb.set_sample_rate(self.sample_rate);
+        self.transition_dsp.set_sample_rate(self.sample_rate);
         self.limiter.set_sample_rate(self.sample_rate);
     }
 
@@ -546,6 +550,7 @@ impl DualDeckMixer {
         self.reverb.clear();
         self.eq.reset_state();
         self.limiter.reset();
+        self.transition_dsp.reset();
     }
 
     #[inline]
@@ -658,11 +663,13 @@ impl DualDeckMixer {
                     slot.generation = slot.generation.wrapping_add(1);
                     if deck == self.active_deck {
                         self.seek_pending = false;
+                        self.reset_dsp_states();
                     }
                 }
                 MixerCommand::StartCrossfade {
                     duration_secs,
                     curve,
+                    fx,
                 } => {
                     let standby = Self::other(self.active_deck);
                     let standby_ready = match standby {
@@ -686,6 +693,7 @@ impl DualDeckMixer {
                         self.crossfade_total =
                             ((dur * self.sample_rate as f32).round() as u64).max(1);
                         self.crossfade_active = true;
+                        self.transition_dsp.start(fx);
                         self.solo_fade = SoloFade::None;
                         self.preempt_pending = false;
                         self.telemetry
@@ -712,6 +720,9 @@ impl DualDeckMixer {
                             self.telemetry
                                 .standby_rejected
                                 .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if self.crossfade_active {
+                            self.transition_dsp.reset();
                         }
                         self.crossfade_active = false;
                         self.preempt_pending = false;
@@ -1100,10 +1111,20 @@ impl DualDeckMixer {
                     (bl, br, b_ag, al, ar, a_ag, ac)
                 }
             };
+            let (mix_l, mix_r) = self.transition_dsp.process_crossfade_frame(
+                progress,
+                out_l * out_ag,
+                out_r * out_ag,
+                in_l * in_ag,
+                in_r * in_ag,
+                g_out,
+                g_in,
+            );
             self.crossfade_cursor += 1;
             self.crossfade_in_frames += in_consumed;
             batch.crossfade_progress_bits = Some(progress.to_bits());
             if self.crossfade_cursor >= self.crossfade_total {
+                self.transition_dsp.finish_crossfade();
                 let old_active = self.active_deck;
                 let new_active = Self::other(old_active);
                 let old_cons = self.slot_mut(old_active).consumer.take();
@@ -1126,10 +1147,7 @@ impl DualDeckMixer {
                 batch.active_frames_delta = 0;
                 batch.active_deck_drained = Some(false);
             }
-            (
-                out_l * out_ag * g_out + in_l * in_ag * g_in,
-                out_r * out_ag * g_out + in_r * in_ag * g_in,
-            )
+            (mix_l, mix_r)
         } else {
             let (mut al, mut ar, consumed, env_g, auto_g, is_drained) = match self.active_deck {
                 DeckId::A => {
@@ -1231,7 +1249,7 @@ impl DualDeckMixer {
             if consumed > 0 {
                 batch.active_frames_delta += consumed;
             }
-            (al, ar)
+            self.transition_dsp.process_post_tail(al, ar)
         };
 
         (l, r) = self.eq.process_stereo(l, r);
@@ -1840,6 +1858,7 @@ mod tests {
             .push(MixerCommand::StartCrossfade {
                 duration_secs: 0.5,
                 curve: CrossfadeCurve::Smooth,
+                fx: TransitionDspFx::GainOnly,
             })
             .unwrap();
         let mut short_buf = vec![0.0_f32; 128 * 2];
@@ -1905,5 +1924,84 @@ mod tests {
         let mut fade_buf = vec![0.0_f32; 2_500 * 2];
         mixer.render_stereo_f32(&mut fade_buf);
         assert!(mixer.reverb.is_cleared(), "SoloFade::FadeOut completion must clear reverb");
+    }
+
+    #[test]
+    fn start_crossfade_with_reverb_afterglow_renders_wet_tail_after_completion() {
+        let sr = 48_000_u32;
+        let (mut cmd_tx, cmd_rx) = RingBuffer::<MixerCommand>::new(16);
+        let (garbage_tx, _garbage_rx) = RingBuffer::<Consumer<f32>>::new(16);
+        let telemetry = MixerSharedTelemetry::new();
+        let mut mixer =
+            DualDeckMixer::new(sr, 2, 1.0, false, cmd_rx, garbage_tx, Arc::clone(&telemetry));
+
+        let (mut pa, ca) = RingBuffer::<f32>::new(sr as usize * 4);
+        let (mut pb, cb) = RingBuffer::<f32>::new(sr as usize * 4);
+        for i in 0..sr as usize {
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin() * 0.6;
+            pa.push(s).unwrap();
+            pa.push(s).unwrap();
+            // Silent incoming deck so post-crossfade audio is purely the afterglow wet tail.
+            pb.push(0.0).unwrap();
+            pb.push(0.0).unwrap();
+        }
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::A,
+                consumer: ca,
+                auto_level_gain: 1.0,
+                make_active: true,
+                generation: 1,
+            })
+            .unwrap();
+        cmd_tx
+            .push(MixerCommand::LoadDeck {
+                deck: DeckId::B,
+                consumer: cb,
+                auto_level_gain: 1.0,
+                make_active: false,
+                generation: 2,
+            })
+            .unwrap();
+
+        let mut warmup = vec![0.0_f32; 512 * 2];
+        mixer.render_stereo_f32(&mut warmup);
+
+        // 0.25 s crossfade (12,000 frames) with ReverbAfterglow.
+        cmd_tx
+            .push(MixerCommand::StartCrossfade {
+                duration_secs: 0.25,
+                curve: CrossfadeCurve::Smooth,
+                fx: TransitionDspFx::ReverbAfterglow,
+            })
+            .unwrap();
+        let mut xfade = vec![0.0_f32; 12_000 * 2];
+        mixer.render_stereo_f32(&mut xfade);
+        assert_eq!(telemetry.crossfades_completed.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.active_deck.load(Ordering::Relaxed), 1);
+
+        // Render the 0.5 s (24,000 frame) post-crossfade tail on a silent Deck B.
+        let mut tail = vec![0.0_f32; 24_000 * 2];
+        mixer.render_stereo_f32(&mut tail);
+        assert!(tail.iter().all(|s| s.is_finite()));
+        let rms = |slice: &[f32]| -> f32 {
+            let sum: f64 = slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            (sum / slice.len().max(1) as f64).sqrt() as f32
+        };
+        let early_rms = rms(&tail[..4_000 * 2]);
+        let late_rms = rms(&tail[tail.len() - 4_000 * 2..]);
+        assert!(
+            early_rms > 1e-3,
+            "expected non-zero afterglow tail after crossfade completion, got {early_rms}"
+        );
+        assert!(
+            late_rms < early_rms,
+            "expected decaying afterglow tail: late={late_rms} early={early_rms}"
+        );
+
+        // After the 0.5 s tail expires, output returns strictly to silence.
+        let mut after = vec![0.0_f32; 512 * 2];
+        mixer.render_stereo_f32(&mut after);
+        assert!(after.iter().all(|&s| s == 0.0));
     }
 }

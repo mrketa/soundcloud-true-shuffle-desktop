@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use reqwest::Client;
 use rtrb::{Consumer, Producer, RingBuffer};
-use sc_model::{AutoLevelStats, CrossfadeCurve, DeckId, EqSettings};
+use sc_model::{AutoLevelStats, CrossfadeCurve, DeckId, EqSettings, TransitionDspFx};
 use thiserror::Error;
 
 pub use decoder::{
@@ -20,7 +20,7 @@ pub use decoder::{
 };
 pub use dsp::{
     AUTO_LEVEL_PROVISIONAL_MAX_DB, AntiClickRamp, DEFAULT_TARGET_LUFS, FiveBandEq,
-    RunningLevelMeter, SAFETY_LIMITER_CEILING, SafetyLimiter, clamp_finite,
+    RunningLevelMeter, SAFETY_LIMITER_CEILING, SafetyLimiter, TransitionDsp, clamp_finite,
     compute_auto_level_gain, compute_provisional_auto_level_gain, evaluate_crossfade_gains,
     perceptual_volume_gain, soft_clip,
 };
@@ -808,10 +808,11 @@ impl AudioEngine {
         Ok(())
     }
 
-    pub fn start_crossfade(
+    pub fn start_crossfade_with_fx(
         &mut self,
         duration_secs: f32,
         curve: CrossfadeCurve,
+        fx: TransitionDspFx,
     ) -> Result<(), AudioError> {
         self.reap_retired_consumers();
         if !self.has_standby_decoder() {
@@ -823,6 +824,7 @@ impl AudioEngine {
         self.send_cmd(MixerCommand::StartCrossfade {
             duration_secs,
             curve,
+            fx,
         })?;
         self.stop_retiring_decoders();
         let h = self.take_deck_handle(old_active);
@@ -837,6 +839,14 @@ impl AudioEngine {
         self.logical_active_deck = Self::other_deck(old_active);
         self.standby_deck = None;
         Ok(())
+    }
+
+    pub fn start_crossfade(
+        &mut self,
+        duration_secs: f32,
+        curve: CrossfadeCurve,
+    ) -> Result<(), AudioError> {
+        self.start_crossfade_with_fx(duration_secs, curve, TransitionDspFx::GainOnly)
     }
 
     pub fn start_fade_out(

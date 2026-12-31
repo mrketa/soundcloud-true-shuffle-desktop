@@ -1,4 +1,4 @@
-use sc_model::{AutoLevelStats, CrossfadeCurve, EqSettings};
+use sc_model::{AutoLevelStats, CrossfadeCurve, EqSettings, TransitionDspFx};
 
 pub const SOFT_CLIP_KNEE: f32 = 0.95;
 pub const DEFAULT_TARGET_LUFS: f32 = -14.0;
@@ -333,6 +333,59 @@ impl StereoBiquad {
         let a0 = 1.0 + alpha / a;
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha / a;
+        self.assign_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_high_pass(&mut self, sample_rate: f32, freq_hz: f32, q: f32) {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || q <= 0.0
+            || freq_hz <= 26.0
+            || freq_hz >= sample_rate * 0.45
+        {
+            self.set_identity();
+            return;
+        }
+        let w0 = std::f32::consts::TAU * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        self.assign_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn set_low_pass(&mut self, sample_rate: f32, freq_hz: f32, q: f32) {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || q <= 0.0
+            || freq_hz <= 0.0
+            || freq_hz >= 17_900.0
+            || freq_hz >= sample_rate * 0.45
+        {
+            self.set_identity();
+            return;
+        }
+        let w0 = std::f32::consts::TAU * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
         self.assign_normalized(b0, b1, b2, a0, a1, a2);
     }
 
@@ -735,6 +788,247 @@ impl StereoReverb {
         (
             if res_l.is_finite() { res_l } else { l },
             if res_r.is_finite() { res_r } else { r },
+        )
+    }
+
+    /// Processes `(l, r)` through the reverb tank and returns pure 100% wet output
+    /// without blending in the dry input signal (zero heap allocations).
+    #[inline]
+    pub fn process_wet_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.cleared = false;
+        let lf = if l.is_finite() { l } else { 0.0 };
+        let rf = if r.is_finite() { r } else { 0.0 };
+        let input = (lf + rf) * 0.04;
+        let mut out_l = 0.0_f32;
+        let mut out_r = 0.0_f32;
+        for c in &mut self.combs_l {
+            out_l += c.process(input, self.feedback, self.damp);
+        }
+        for c in &mut self.combs_r {
+            out_r += c.process(input, self.feedback, self.damp);
+        }
+        for a in &mut self.allpass_l {
+            out_l = a.process(out_l);
+        }
+        for a in &mut self.allpass_r {
+            out_r = a.process(out_r);
+        }
+        (flush_denormal(out_l), flush_denormal(out_r))
+    }
+}
+
+#[inline]
+fn flush_denormal(v: f32) -> f32 {
+    if !v.is_finite() || v.abs() < 1e-20 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn smoothstep(x: f32, edge0: f32, edge1: f32) -> f32 {
+    if !x.is_finite() || !edge0.is_finite() || !edge1.is_finite() || edge1 <= edge0 {
+        return 0.0;
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn exp_sweep(start_hz: f32, end_hz: f32, t: f32) -> f32 {
+    let clean_t = clamp_finite(t, 0.0, 1.0, 0.0);
+    start_hz * (end_hz / start_hz).powf(clean_t)
+}
+
+/// Pre-allocated per-deck transition DSP processor for Mix styles.
+/// Zero heap allocations/deallocations after `new()`.
+pub struct TransitionDsp {
+    sample_rate: f32,
+    fx: TransitionDspFx,
+    out_filter: StereoBiquad,
+    in_filter: StereoBiquad,
+    reverb: StereoReverb,
+    update_counter: u32,
+    afterglow_tail_frames: u64,
+    afterglow_tail_total: u64,
+}
+
+impl TransitionDsp {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000);
+        let mut out_filter = StereoBiquad::default();
+        out_filter.set_identity();
+        let mut in_filter = StereoBiquad::default();
+        in_filter.set_identity();
+        Self {
+            sample_rate: sr as f32,
+            fx: TransitionDspFx::GainOnly,
+            out_filter,
+            in_filter,
+            reverb: StereoReverb::new(sr),
+            update_counter: 0,
+            afterglow_tail_frames: 0,
+            afterglow_tail_total: 0,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.max(8_000);
+        self.sample_rate = sr as f32;
+        self.out_filter.reset_state();
+        self.in_filter.reset_state();
+        self.reverb.set_sample_rate(sr);
+        self.update_counter = 0;
+        self.afterglow_tail_frames = 0;
+        self.afterglow_tail_total = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.fx = TransitionDspFx::GainOnly;
+        self.out_filter.reset_state();
+        self.out_filter.set_identity();
+        self.in_filter.reset_state();
+        self.in_filter.set_identity();
+        self.reverb.clear();
+        self.update_counter = 0;
+        self.afterglow_tail_frames = 0;
+        self.afterglow_tail_total = 0;
+    }
+
+    pub fn start(&mut self, fx: TransitionDspFx) {
+        self.out_filter.reset_state();
+        self.out_filter.set_identity();
+        self.in_filter.reset_state();
+        self.in_filter.set_identity();
+        self.reverb.clear();
+        self.fx = fx;
+        self.update_counter = 0;
+        self.afterglow_tail_frames = 0;
+        self.afterglow_tail_total = 0;
+        if fx == TransitionDspFx::ReverbAfterglow {
+            self.reverb.set_params(1.0, 0.82);
+        }
+        self.update_filter_coeffs(0.0);
+    }
+
+    pub fn finish_crossfade(&mut self) {
+        if self.fx == TransitionDspFx::ReverbAfterglow {
+            let total = (self.sample_rate * 0.5).round().max(1.0) as u64;
+            self.afterglow_tail_total = total;
+            self.afterglow_tail_frames = total;
+            self.fx = TransitionDspFx::GainOnly;
+            self.out_filter.reset_state();
+            self.out_filter.set_identity();
+            self.in_filter.reset_state();
+            self.in_filter.set_identity();
+            self.update_counter = 0;
+        } else {
+            self.reset();
+        }
+    }
+
+    #[inline]
+    fn update_filter_coeffs(&mut self, p: f32) {
+        let sr = self.sample_rate;
+        match self.fx {
+            TransitionDspFx::GainOnly | TransitionDspFx::ReverbAfterglow => {}
+            TransitionDspFx::BassSwap => {
+                let out_db = -18.0 * smoothstep(p, 0.12, 0.55);
+                let in_db = -18.0 * (1.0 - smoothstep(p, 0.42, 0.82));
+                self.out_filter.set_low_shelf(sr, 200.0, 0.707, out_db);
+                self.in_filter.set_low_shelf(sr, 200.0, 0.707, in_db);
+            }
+            TransitionDspFx::HighPassRise => {
+                let out_hz = exp_sweep(25.0, 1_400.0, p);
+                let in_hz = exp_sweep(240.0, 25.0, smoothstep(p, 0.0, 0.65));
+                self.out_filter.set_high_pass(sr, out_hz, 0.707);
+                self.in_filter.set_high_pass(sr, in_hz, 0.707);
+            }
+            TransitionDspFx::HighPassSurge => {
+                let out_hz = exp_sweep(35.0, 3_200.0, p);
+                let out_q = 0.75 + 0.95 * smoothstep(p, 0.15, 0.75);
+                let in_hz = exp_sweep(480.0, 25.0, smoothstep(p, 0.35, 0.70));
+                self.out_filter.set_high_pass(sr, out_hz, out_q);
+                self.in_filter.set_high_pass(sr, in_hz, 0.707);
+            }
+            TransitionDspFx::LowPassMelt => {
+                let t = smoothstep(p, 0.10, 0.85);
+                let out_hz = exp_sweep(18_000.0, 650.0, t);
+                let in_hz = exp_sweep(1_100.0, 18_000.0, t);
+                self.out_filter.set_low_pass(sr, out_hz, 0.707);
+                self.in_filter.set_low_pass(sr, in_hz, 0.707);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn process_crossfade_frame(
+        &mut self,
+        progress: f32,
+        out_l: f32,
+        out_r: f32,
+        in_l: f32,
+        in_r: f32,
+        g_out: f32,
+        g_in: f32,
+    ) -> (f32, f32) {
+        let p = clamp_finite(progress, 0.0, 1.0, 0.0);
+        let ol = flush_denormal(out_l);
+        let or = flush_denormal(out_r);
+        let il = flush_denormal(in_l);
+        let ir = flush_denormal(in_r);
+        let go = clamp_finite(g_out, 0.0, 2.0, 0.0);
+        let gi = clamp_finite(g_in, 0.0, 2.0, 0.0);
+
+        match self.fx {
+            TransitionDspFx::GainOnly => (
+                flush_denormal(ol * go + il * gi),
+                flush_denormal(or * go + ir * gi),
+            ),
+            TransitionDspFx::ReverbAfterglow => {
+                let send = smoothstep(p, 0.04, 0.35) * (1.0 - smoothstep(p, 0.68, 0.96));
+                let (wet_l, wet_r) = self.reverb.process_wet_stereo(ol * send, or * send);
+                (
+                    flush_denormal(ol * go + wet_l * 0.55 + il * gi),
+                    flush_denormal(or * go + wet_r * 0.55 + ir * gi),
+                )
+            }
+            TransitionDspFx::BassSwap
+            | TransitionDspFx::HighPassRise
+            | TransitionDspFx::HighPassSurge
+            | TransitionDspFx::LowPassMelt => {
+                if self.update_counter == 0 {
+                    self.update_filter_coeffs(p);
+                }
+                self.update_counter = (self.update_counter + 1) & 63;
+                let (fol, for_) = self.out_filter.process_stereo(ol, or);
+                let (fil, fir) = self.in_filter.process_stereo(il, ir);
+                (
+                    flush_denormal(fol * go + fil * gi),
+                    flush_denormal(for_ * go + fir * gi),
+                )
+            }
+        }
+    }
+
+    #[inline]
+    pub fn process_post_tail(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if self.afterglow_tail_frames == 0 {
+            return (l, r);
+        }
+        let fade = (self.afterglow_tail_frames as f32 / self.afterglow_tail_total.max(1) as f32)
+            .clamp(0.0, 1.0);
+        let (wet_l, wet_r) = self.reverb.process_wet_stereo(0.0, 0.0);
+        self.afterglow_tail_frames -= 1;
+        if self.afterglow_tail_frames == 0 {
+            self.reverb.clear();
+            self.afterglow_tail_total = 0;
+        }
+        (
+            flush_denormal(l + wet_l * 0.55 * fade),
+            flush_denormal(r + wet_r * 0.55 * fade),
         )
     }
 }
@@ -1214,5 +1508,173 @@ mod tests {
         assert!(ring_l.abs() > 1e-3 && ring_r.abs() > 1e-3);
         eq.reset_state();
         assert_eq!(eq.process_stereo(0.0, 0.0), (0.0, 0.0));
+    }
+
+    fn rms_of_mono(samples: &[f32]) -> f32 {
+        let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (sum / samples.len().max(1) as f64).sqrt() as f32
+    }
+
+    #[test]
+    fn transition_dsp_all_variants_finite_and_bounded_at_48khz() {
+        let sr = 48_000_u32;
+        let frames = 24_000_usize;
+        let variants = [
+            TransitionDspFx::GainOnly,
+            TransitionDspFx::BassSwap,
+            TransitionDspFx::HighPassRise,
+            TransitionDspFx::HighPassSurge,
+            TransitionDspFx::LowPassMelt,
+            TransitionDspFx::ReverbAfterglow,
+        ];
+        for fx in variants {
+            let mut dsp = TransitionDsp::new(sr);
+            dsp.start(fx);
+            let mut max_peak = 0.0_f32;
+            for i in 0..frames {
+                let p = i as f32 / (frames - 1) as f32;
+                let (g_out, g_in) = evaluate_crossfade_gains(&CrossfadeCurve::Smooth, p);
+                let out_s =
+                    (std::f32::consts::TAU * 120.0 * i as f32 / sr as f32).sin() * 0.6;
+                let in_s =
+                    (std::f32::consts::TAU * 880.0 * i as f32 / sr as f32).sin() * 0.6;
+                let (l, r) =
+                    dsp.process_crossfade_frame(p, out_s, out_s, in_s, in_s, g_out, g_in);
+                assert!(l.is_finite() && r.is_finite(), "non-finite output for {fx:?} at {i}");
+                max_peak = max_peak.max(l.abs()).max(r.abs());
+            }
+            assert!(
+                max_peak < 2.0,
+                "expected bounded output for {fx:?}, got max_peak={max_peak}"
+            );
+            dsp.finish_crossfade();
+        }
+
+        // Non-finite inputs must also produce finite outputs.
+        let mut dsp = TransitionDsp::new(sr);
+        dsp.start(TransitionDspFx::HighPassSurge);
+        let (l, r) = dsp.process_crossfade_frame(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.2,
+            f32::NAN,
+            1.0,
+        );
+        assert!(l.is_finite() && r.is_finite());
+    }
+
+    #[test]
+    fn transition_dsp_bass_swap_attenuates_80hz_and_preserves_4khz() {
+        let sr = 48_000_u32;
+        let run_tone = |freq_hz: f32| -> f32 {
+            let mut dsp = TransitionDsp::new(sr);
+            dsp.start(TransitionDspFx::BassSwap);
+            let mut samples = Vec::with_capacity(4_000);
+            for i in 0..8_000usize {
+                let s = (std::f32::consts::TAU * freq_hz * i as f32 / sr as f32).sin() * 0.5;
+                let (l, _) = dsp.process_crossfade_frame(0.5, s, s, 0.0, 0.0, 1.0, 0.0);
+                if i >= 4_000 {
+                    samples.push(l);
+                }
+            }
+            rms_of_mono(&samples)
+        };
+        let input_rms = 0.5 / std::f32::consts::SQRT_2;
+        let rms_80 = run_tone(80.0);
+        let rms_4k = run_tone(4_000.0);
+        assert!(
+            rms_80 < input_rms * 0.35,
+            "expected BassSwap to strongly attenuate 80 Hz at p=0.5: rms_80={rms_80} input_rms={input_rms}"
+        );
+        assert!(
+            rms_4k > input_rms * 0.90,
+            "expected BassSwap to preserve 4 kHz at p=0.5: rms_4k={rms_4k} input_rms={input_rms}"
+        );
+    }
+
+    #[test]
+    fn transition_dsp_high_pass_surge_attenuates_100hz_at_p08() {
+        let sr = 48_000_u32;
+        let mut dsp = TransitionDsp::new(sr);
+        dsp.start(TransitionDspFx::HighPassSurge);
+        let mut samples = Vec::with_capacity(4_000);
+        for i in 0..8_000usize {
+            let s = (std::f32::consts::TAU * 100.0 * i as f32 / sr as f32).sin() * 0.5;
+            let (l, _) = dsp.process_crossfade_frame(0.8, s, s, 0.0, 0.0, 1.0, 0.0);
+            if i >= 4_000 {
+                samples.push(l);
+            }
+        }
+        let input_rms = 0.5 / std::f32::consts::SQRT_2;
+        let rms_100 = rms_of_mono(&samples);
+        assert!(
+            rms_100 < input_rms * 0.1,
+            "expected HighPassSurge to strongly attenuate 100 Hz at p=0.8: rms_100={rms_100} input_rms={input_rms}"
+        );
+    }
+
+    #[test]
+    fn transition_dsp_low_pass_melt_attenuates_6khz_at_p08() {
+        let sr = 48_000_u32;
+        let mut dsp = TransitionDsp::new(sr);
+        dsp.start(TransitionDspFx::LowPassMelt);
+        let mut samples = Vec::with_capacity(4_000);
+        for i in 0..8_000usize {
+            let s = (std::f32::consts::TAU * 6_000.0 * i as f32 / sr as f32).sin() * 0.5;
+            let (l, _) = dsp.process_crossfade_frame(0.8, s, s, 0.0, 0.0, 1.0, 0.0);
+            if i >= 4_000 {
+                samples.push(l);
+            }
+        }
+        let input_rms = 0.5 / std::f32::consts::SQRT_2;
+        let rms_6k = rms_of_mono(&samples);
+        assert!(
+            rms_6k < input_rms * 0.1,
+            "expected LowPassMelt to strongly attenuate 6 kHz at p=0.8: rms_6k={rms_6k} input_rms={input_rms}"
+        );
+    }
+
+    #[test]
+    fn transition_dsp_reverb_afterglow_is_pure_wet_and_decays_cleanly_to_zero() {
+        let sr = 48_000_u32;
+        let mut rev = StereoReverb::new(sr);
+        rev.set_params(1.0, 0.82);
+        // Immediate impulse must have zero dry leak on sample 0 because comb delay lines start empty.
+        assert_eq!(rev.process_wet_stereo(0.9, -0.9), (0.0, 0.0));
+
+        let mut dsp = TransitionDsp::new(sr);
+        dsp.start(TransitionDspFx::ReverbAfterglow);
+        let frames = 24_000_usize;
+        for i in 0..frames {
+            let p = i as f32 / (frames - 1) as f32;
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin() * 0.6;
+            let _ = dsp.process_crossfade_frame(p, s, s, 0.0, 0.0, 1.0 - p, p);
+        }
+        dsp.finish_crossfade();
+        assert_eq!(dsp.afterglow_tail_frames, (sr / 2) as u64);
+
+        let mut early = Vec::with_capacity(6_000);
+        let mut late = Vec::with_capacity(6_000);
+        for i in 0..(sr / 2) as usize {
+            let (l, r) = dsp.process_post_tail(0.0, 0.0);
+            assert!(l.is_finite() && r.is_finite());
+            if i < 6_000 {
+                early.push(l);
+            } else if i >= (sr / 2) as usize - 6_000 {
+                late.push(l);
+            }
+        }
+        let early_rms = rms_of_mono(&early);
+        let late_rms = rms_of_mono(&late);
+        assert!(early_rms > 1e-3, "expected audible wet tail early, got {early_rms}");
+        assert!(
+            late_rms < early_rms,
+            "expected decaying tail: late_rms={late_rms} early_rms={early_rms}"
+        );
+        assert_eq!(dsp.afterglow_tail_frames, 0);
+        assert!(dsp.reverb.is_cleared());
+        assert_eq!(dsp.process_post_tail(0.25, -0.25), (0.25, -0.25));
     }
 }

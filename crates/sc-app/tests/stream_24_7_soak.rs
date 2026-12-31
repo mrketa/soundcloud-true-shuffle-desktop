@@ -343,6 +343,7 @@ fn soak_24_7_audio_engine_mixer_decoders_and_seeks() {
                 .push(MixerCommand::StartCrossfade {
                     duration_secs: 2.0,
                     curve: CrossfadeCurve::Smooth,
+                    fx: sc_model::TransitionDspFx::GainOnly,
                 })
                 .unwrap();
             mixer.render_stereo_f32(&mut render_buf);

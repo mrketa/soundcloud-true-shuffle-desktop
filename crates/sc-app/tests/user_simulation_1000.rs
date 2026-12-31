@@ -382,6 +382,7 @@ fn simulates_1000_diverse_users_end_to_end() {
         let _ = cmd_tx.push(MixerCommand::StartCrossfade {
             duration_secs: if user_id % 17 == 0 { f32::INFINITY } else { 0.05 },
             curve,
+            fx: sc_model::TransitionDspFx::GainOnly,
         });
 
         let (mut pv, cv) = RingBuffer::new(512);
