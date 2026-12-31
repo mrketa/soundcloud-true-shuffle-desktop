@@ -1,0 +1,42 @@
+# Maintainer: mrketa <https://github.com/mrketa/soundcloud-true-shuffle-desktop>
+pkgname=soundcloud-true-shuffle-desktop-bin
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Lightweight native Rust SoundCloud player with True Shuffle, gapless dual-deck audio, and optional local AI DJ"
+arch=('x86_64')
+url="https://github.com/mrketa/soundcloud-true-shuffle-desktop"
+license=('MIT')
+depends=('alsa-lib' 'gtk3' 'webkit2gtk-4.1' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'openssl')
+provides=('soundcloud-true-shuffle-desktop')
+conflicts=('soundcloud-true-shuffle-desktop')
+source=("https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/v0.4.0/SoundCloud-True-Shuffle-Desktop-v0.4.0-linux-x86_64.tar.gz")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+package() {
+  local srcdir_pkg="${srcdir}/soundcloud-true-shuffle-desktop-v${pkgver}-linux-x86_64"
+  install -d "${pkgdir}/usr/lib/soundcloud-true-shuffle-desktop" "${pkgdir}/usr/bin" \
+    "${pkgdir}/usr/share/applications" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps" \
+    "${pkgdir}/usr/share/licenses/${pkgname}"
+
+  cp -a "${srcdir_pkg}"/* "${pkgdir}/usr/lib/soundcloud-true-shuffle-desktop/"
+  chmod 755 "${pkgdir}/usr/lib/soundcloud-true-shuffle-desktop/sc-desktop-player" \
+    "${pkgdir}/usr/lib/soundcloud-true-shuffle-desktop/sc-login-helper" \
+    "${pkgdir}/usr/lib/soundcloud-true-shuffle-desktop/sc-dj-voice"
+
+  ln -s "/usr/lib/soundcloud-true-shuffle-desktop/sc-desktop-player" "${pkgdir}/usr/bin/sc-desktop-player"
+  install -Dm644 "${srcdir_pkg}/icon.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/soundcloud-true-shuffle-desktop.png"
+  install -Dm644 "${srcdir_pkg}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+
+  cat > "${pkgdir}/usr/share/applications/soundcloud-true-shuffle-desktop.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=SoundCloud True Shuffle Desktop
+Exec=sc-desktop-player
+Icon=soundcloud-true-shuffle-desktop
+Categories=AudioVideo;Audio;Player;
+Comment=Native Rust SoundCloud player with True Shuffle and gapless dual-deck audio
+Terminal=false
+StartupWMClass=soundcloud-true-shuffle-desktop
+EOF
+}

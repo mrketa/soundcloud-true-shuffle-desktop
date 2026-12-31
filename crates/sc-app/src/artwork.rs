@@ -73,6 +73,15 @@ pub fn is_valid_image_bytes(data: &[u8]) -> bool {
     false
 }
 
+pub const THUMBNAIL_DECODE_PX: u32 = 96;
+
+#[derive(Clone, Debug)]
+pub struct DecodedThumbRgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct ArtworkMemoryCache {
     handles: HashMap<String, Handle>,
@@ -85,9 +94,7 @@ pub struct ArtworkMemoryCache {
     max_entries: usize,
 }
 
-/// Extract a saturated, mid-luminance dominant RGB color from image bytes (16x16 nearest downsample).
-pub fn extract_dominant_color(data: &[u8]) -> Option<[u8; 3]> {
-    let img = image::load_from_memory(data).ok()?;
+fn dominant_color_from_image(img: &image::DynamicImage) -> Option<[u8; 3]> {
     let small = img
         .resize_exact(16, 16, image::imageops::FilterType::Nearest)
         .to_rgb8();
@@ -123,6 +130,45 @@ pub fn extract_dominant_color(data: &[u8]) -> Option<[u8; 3]> {
         ((sum_g / sum_w) * 255.0).round().clamp(0.0, 255.0) as u8,
         ((sum_b / sum_w) * 255.0).round().clamp(0.0, 255.0) as u8,
     ])
+}
+
+/// Extract a saturated, mid-luminance dominant RGB color from image bytes (16x16 nearest downsample).
+#[cfg(test)]
+pub fn extract_dominant_color(data: &[u8]) -> Option<[u8; 3]> {
+    let img = image::load_from_memory(data).ok()?;
+    dominant_color_from_image(&img)
+}
+
+/// Decode image bytes once off-thread, extracting dominant color and optionally a 96x96 RGBA thumb.
+pub fn decode_artwork_and_color(
+    data: &[u8],
+    resize_to_thumb: bool,
+) -> (Option<[u8; 3]>, Option<DecodedThumbRgba>) {
+    let Ok(img) = image::load_from_memory(data) else {
+        return (None, None);
+    };
+    let color = dominant_color_from_image(&img);
+    let thumb = if resize_to_thumb {
+        let rgba = if img.width() <= THUMBNAIL_DECODE_PX && img.height() <= THUMBNAIL_DECODE_PX {
+            img.to_rgba8()
+        } else {
+            img.resize_to_fill(
+                THUMBNAIL_DECODE_PX,
+                THUMBNAIL_DECODE_PX,
+                image::imageops::FilterType::Triangle,
+            )
+            .to_rgba8()
+        };
+        let (width, height) = rgba.dimensions();
+        Some(DecodedThumbRgba {
+            width,
+            height,
+            pixels: rgba.into_raw(),
+        })
+    } else {
+        None
+    };
+    (color, thumb)
 }
 
 impl ArtworkMemoryCache {
@@ -192,10 +238,21 @@ impl ArtworkMemoryCache {
         self.mark_finished_with_color(url, bytes, None);
     }
 
+    #[cfg(test)]
     pub fn mark_finished_with_color(
         &mut self,
         url: &str,
         bytes: Option<Vec<u8>>,
+        dominant_color: Option<[u8; 3]>,
+    ) {
+        self.mark_finished_with_decoded(url, bytes, None, dominant_color);
+    }
+
+    pub fn mark_finished_with_decoded(
+        &mut self,
+        url: &str,
+        bytes: Option<Vec<u8>>,
+        decoded_thumb: Option<DecodedThumbRgba>,
         dominant_color: Option<[u8; 3]>,
     ) {
         self.in_flight.remove(url);
@@ -225,7 +282,12 @@ impl ArtworkMemoryCache {
         if let Some(c) = dominant_color {
             self.dominant_colors.insert(url.to_string(), c);
         }
-        self.handles.insert(url.to_string(), Handle::from_bytes(data));
+        let handle = if let Some(thumb) = decoded_thumb {
+            Handle::from_rgba(thumb.width, thumb.height, thumb.pixels)
+        } else {
+            Handle::from_bytes(data)
+        };
+        self.handles.insert(url.to_string(), handle);
     }
 
     fn touch_order(&mut self, url: &str) {
@@ -399,5 +461,32 @@ mod tests {
         cache.should_fetch("u3");
         cache.mark_finished_with_color("u3", Some(png_bytes), Some([50, 60, 70]));
         assert_eq!(cache.dominant_color("u1"), None);
+    }
+
+    #[test]
+    fn decode_artwork_and_color_resizes_large_thumb_to_96px_rgba() {
+        let mut img = image::RgbImage::new(200, 200);
+        for px in img.pixels_mut() {
+            *px = image::Rgb([230, 85, 30]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let (color, thumb) = decode_artwork_and_color(&png_bytes, true);
+        let color = color.expect("dominant color");
+        assert!(color[0] > color[1] && color[1] > color[2]);
+        let thumb = thumb.expect("resized RGBA thumb");
+        assert_eq!(thumb.width, THUMBNAIL_DECODE_PX);
+        assert_eq!(thumb.height, THUMBNAIL_DECODE_PX);
+        assert_eq!(
+            thumb.pixels.len(),
+            (THUMBNAIL_DECODE_PX * THUMBNAIL_DECODE_PX * 4) as usize
+        );
+
+        let (color_large, thumb_large) = decode_artwork_and_color(&png_bytes, false);
+        assert_eq!(color_large, Some(color));
+        assert!(thumb_large.is_none());
     }
 }

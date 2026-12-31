@@ -1,10 +1,20 @@
+use std::cell::Cell;
+
 use iced::mouse;
-use iced::widget::canvas::{Action, Event, Frame, Geometry, Path, Program, Stroke, Text};
+use iced::widget::canvas::{Action, Cache, Event, Geometry, Path, Program, Stroke, Text};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, window};
 use sc_audio::evaluate_crossfade_gains;
 use sc_model::CrossfadeCurve;
 
 use crate::theme::palette_of;
+
+fn color_key(c: Color) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
 
 fn finite_clamp01(v: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -132,9 +142,22 @@ pub struct BezierEditor<'a, M> {
     pub on_drag: fn(usize, f32, f32) -> M,
 }
 
-#[derive(Default)]
+type BezierCacheKey = (u32, u32, [u32; 8], Option<usize>, Option<usize>, bool, u32, u32);
+
 pub struct BezierEditorState {
     dragging_handle: Option<usize>,
+    cache: Cache,
+    last_key: Cell<BezierCacheKey>,
+}
+
+impl Default for BezierEditorState {
+    fn default() -> Self {
+        Self {
+            dragging_handle: None,
+            cache: Cache::new(),
+            last_key: Cell::new((0, 0, [0; 8], None, None, false, 0, 0)),
+        }
+    }
 }
 
 impl<M> Program<M> for BezierEditor<'_, M> {
@@ -189,7 +212,35 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let p_theme = palette_of(theme);
-        let mut frame = Frame::new(renderer, bounds.size());
+        let handles = handles_for_curve(self.curve);
+        let hovered = cursor
+            .position_in(bounds)
+            .and_then(|pos| hit_test_handle(bounds.size(), handles, pos, HIT_RADIUS));
+        let h_bits = [
+            handles.in_p1.0.to_bits(),
+            handles.in_p1.1.to_bits(),
+            handles.in_p2.0.to_bits(),
+            handles.in_p2.1.to_bits(),
+            handles.out_p1.0.to_bits(),
+            handles.out_p1.1.to_bits(),
+            handles.out_p2.0.to_bits(),
+            handles.out_p2.1.to_bits(),
+        ];
+        let key: BezierCacheKey = (
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+            h_bits,
+            state.dragging_handle,
+            hovered,
+            handles.linked,
+            color_key(self.accent),
+            color_key(p_theme.bg_base),
+        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
         let w = (bounds.width - PLOT_PADDING * 2.0).max(1.0);
         let h = (bounds.height - PLOT_PADDING * 2.0).max(1.0);
 
@@ -287,11 +338,6 @@ impl<M> Program<M> for BezierEditor<'_, M> {
         );
 
         // Draw tangent guides & draggable handles
-        let handles = handles_for_curve(self.curve);
-        let hovered = cursor
-            .position_in(bounds)
-            .and_then(|pos| hit_test_handle(bounds.size(), handles, pos, HIT_RADIUS));
-
         let in_p1_px = handle_to_screen(bounds.size(), 0, handles.in_p1);
         let in_p2_px = handle_to_screen(bounds.size(), 1, handles.in_p2);
         let in_guide = Stroke::default()
@@ -325,8 +371,9 @@ impl<M> Program<M> for BezierEditor<'_, M> {
                     .with_width(2.0),
             );
         }
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 
     fn mouse_interaction(

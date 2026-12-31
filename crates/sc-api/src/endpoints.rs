@@ -233,6 +233,19 @@ impl<S: CredentialStore> ScClient<S> {
         parse_track_collection_page(&raw.body_text)
     }
 
+    pub async fn fetch_user_profile(&mut self, user_id: u64) -> Result<UserProfile, ApiError> {
+        let raw = self
+            .request_json(
+                Method::GET,
+                &format!("/users/{user_id}"),
+                &[],
+                self.session.is_logged_in(),
+                true,
+            )
+            .await?;
+        serde_json::from_str(&raw.body_text).map_err(|e| ApiError::Parse(e.to_string()))
+    }
+
     pub async fn fetch_user_tracks_page(
         &mut self,
         user_id: u64,

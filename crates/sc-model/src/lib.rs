@@ -15,8 +15,8 @@ pub use playlist::{
 };
 pub use settings::{
     AppLanguage, AppSettings, AutoLevelTarget, BlocklistEntry, BlocklistKind, DrmPolicy,
-    ListeningSummary, QueueSnapshot, SavedMix, SavedMixSource, SavedMixSourceKind, ThemeMode,
-    TopTrackStat, TrackPlayStats,
+    GlobalHotkeyBindings, HotkeyAction, ListeningSummary, QueueSnapshot, RepeatMode, SavedMix,
+    SavedMixSource, SavedMixSourceKind, ThemeMode, TopTrackStat, TrackPlayStats,
 };
 pub use track::{
     ParsedTrackTitle, ResolvedStream, StreamEncryption, StreamPreference, Track, TrackMedia,

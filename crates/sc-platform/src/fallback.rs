@@ -21,7 +21,7 @@ pub struct PlatformHandle;
 #[cfg(not(windows))]
 impl PlatformHandle {
     pub fn update_now_playing(&self, _now: MediaNowPlaying) {}
-    pub fn set_hotkeys_enabled(&self, _enabled: bool) {}
+    pub fn update_hotkeys(&self, _enabled: bool, _bindings: sc_model::GlobalHotkeyBindings) {}
     pub fn set_discord_enabled(&self, _enabled: bool) {}
     pub fn set_tray_tooltip(&self, _tooltip: &str) {}
     pub fn set_tray_labels(&self, _labels: crate::TrayMenuLabels) {}
@@ -57,6 +57,7 @@ pub fn detect_system_language_code() -> &'static str {
 pub fn start_platform(
     _single_instance: &SingleInstanceGuard,
     _hotkeys_enabled: bool,
+    _hotkey_bindings: sc_model::GlobalHotkeyBindings,
     _discord_enabled: bool,
 ) -> Result<(PlatformHandle, UnboundedReceiver<PlatformEvent>), PlatformError> {
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();

@@ -1,13 +1,23 @@
+use std::cell::Cell;
+
 use iced::alignment::Vertical;
 use iced::mouse;
 use iced::widget::canvas::{
-    Action, Event, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Program, Stroke, Text,
+    Action, Cache, Event, Geometry, LineCap, LineDash, LineJoin, Path, Program, Stroke, Text,
     gradient,
 };
 use iced::widget::text::Alignment as TextAlignment;
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, window};
 
 use crate::theme::{FONT_MEDIUM, FONT_SEMIBOLD, palette_of};
+
+fn color_key(c: Color) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
 
 fn finite_clamp(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -100,9 +110,22 @@ pub struct EqCurveEditor<M> {
     pub on_band_change: fn(usize, f32) -> M,
 }
 
-#[derive(Default)]
+type EqCacheKey = (u32, u32, [u32; 5], Option<usize>, Option<usize>, u32, u32);
+
 pub struct EqEditorState {
     dragging_band: Option<usize>,
+    cache: Cache,
+    last_key: Cell<EqCacheKey>,
+}
+
+impl Default for EqEditorState {
+    fn default() -> Self {
+        Self {
+            dragging_band: None,
+            cache: Cache::new(),
+            last_key: Cell::new((0, 0, [0; 5], None, None, 0, 0)),
+        }
+    }
 }
 
 impl<M> Program<M> for EqCurveEditor<M> {
@@ -168,8 +191,25 @@ impl<M> Program<M> for EqCurveEditor<M> {
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let p_theme = palette_of(theme);
-        let mut frame = Frame::new(renderer, bounds.size());
         let size = bounds.size();
+        let hovered_band = cursor
+            .position_in(bounds)
+            .and_then(|pos| hit_test_band(size, self.bands_db, pos));
+        let band_bits = self.bands_db.map(f32::to_bits);
+        let key: EqCacheKey = (
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+            band_bits,
+            state.dragging_band,
+            hovered_band,
+            color_key(self.accent),
+            color_key(p_theme.bg_base) ^ u32::from(self.enabled),
+        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
+        let geom = state.cache.draw(renderer, size, |frame| {
         let plot_top = TOP_PAD;
         let plot_bot = (size.height - BOTTOM_PAD).max(plot_top + 10.0);
         let zero_y = (plot_top + plot_bot) * 0.5;
@@ -274,10 +314,6 @@ impl<M> Program<M> for EqCurveEditor<M> {
             .with_line_join(LineJoin::Round);
         frame.stroke(&curve_path, curve_stroke);
 
-        let hovered_band = cursor
-            .position_in(bounds)
-            .and_then(|pos| hit_test_band(size, self.bands_db, pos));
-
         for (i, &db) in self.bands_db.iter().enumerate() {
             let p = pts[i];
             let is_hot = state.dragging_band == Some(i) || hovered_band == Some(i);
@@ -342,8 +378,9 @@ impl<M> Program<M> for EqCurveEditor<M> {
                 ..Text::default()
             });
         }
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 
     fn mouse_interaction(

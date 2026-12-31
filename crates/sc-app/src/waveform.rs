@@ -1,8 +1,18 @@
+use std::cell::Cell;
+
 use iced::mouse;
-use iced::widget::canvas::{Action, Event, Frame, Geometry, Path, Program};
+use iced::widget::canvas::{Action, Cache, Event, Geometry, Path, Program};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, window};
 
 use crate::theme::palette_of;
+
+fn color_key(c: Color) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
 
 pub const WAVEFORM_BARS: usize = 120;
 
@@ -64,9 +74,20 @@ pub struct WaveformScrubber<'a, M> {
     pub on_seek: fn(f32) -> M,
 }
 
-#[derive(Default)]
 pub struct WaveformState {
     dragging: bool,
+    cache: Cache,
+    last_key: Cell<(u32, u32, u32, u32, u32, bool, bool, u32, u32)>,
+}
+
+impl Default for WaveformState {
+    fn default() -> Self {
+        Self {
+            dragging: false,
+            cache: Cache::new(),
+            last_key: Cell::new((0, 0, u32::MAX, u32::MAX, 0, false, false, 0, 0)),
+        }
+    }
 }
 
 impl<M> Program<M> for WaveformScrubber<'_, M> {
@@ -119,7 +140,6 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let _ = self.bars;
-        let mut frame = Frame::new(renderer, bounds.size());
         let p = palette_of(theme);
         let accent = p.accent;
         let hovered = cursor.is_over(bounds);
@@ -128,6 +148,34 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         let pad_x = if self.edge_to_edge { 0.0_f32 } else { 4.0_f32 };
         let track_w = (bounds.width - pad_x * 2.0).max(1.0);
         let reveal = finite_clamp(self.reveal, 0.0, 1.0);
+        let progress = finite_clamp(self.progress, 0.0, 1.0);
+        let progress_px = (progress * track_w * 2.0).round() as u32;
+        let reveal_q = (reveal * 200.0).round() as u32;
+        let hover_pos = if hovered && !state.dragging {
+            cursor.position_in(bounds)
+        } else {
+            None
+        };
+        let hover_px = hover_pos
+            .map(|pos| (finite_clamp(pos.x - pad_x, 0.0, track_w) * 2.0).round() as u32)
+            .unwrap_or(0);
+        let key = (
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+            progress_px,
+            reveal_q,
+            hover_px,
+            hovered,
+            state.dragging,
+            color_key(accent),
+            color_key(p.overlay(0.14)),
+        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
+
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
         let cy = bounds.height * 0.5;
         let (track_h, track_y, radius, knob_cy, knob_outer_r) = if self.edge_to_edge {
             let h = (if active { 4.5 } else { 2.5 }) * (0.55 + 0.45 * reveal);
@@ -138,7 +186,7 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
             (h, cy - h * 0.5, h * 0.5, cy, 5.5_f32)
         };
         let knob_inner_r = (knob_outer_r - 1.0).max(1.5);
-        let fill_w = track_w * finite_clamp(self.progress, 0.0, 1.0);
+        let fill_w = track_w * progress;
 
         // Unplayed rail
         frame.fill(
@@ -151,10 +199,7 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         );
 
         // Subtle hover preview segment ahead of playhead
-        if hovered
-            && !state.dragging
-            && let Some(pos) = cursor.position_in(bounds)
-        {
+        if let Some(pos) = hover_pos {
             let hover_x = finite_clamp(pos.x - pad_x, 0.0, track_w);
             if hover_x > fill_w {
                 frame.fill(
@@ -205,8 +250,9 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
             frame.fill(&Path::circle(knob_center, knob_outer_r), p.bg_base);
             frame.fill(&Path::circle(knob_center, knob_inner_r), p.text_primary);
         }
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 
     fn mouse_interaction(

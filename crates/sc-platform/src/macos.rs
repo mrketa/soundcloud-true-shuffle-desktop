@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+use sc_model::GlobalHotkeyBindings;
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
 };
@@ -15,6 +15,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::discord::DiscordWorker;
+use crate::hotkeys::RegisteredHotkeys;
 use crate::icon::generate_tray_rgba_icon;
 use crate::unix_common::{SingleInstanceGuard, format_tray_tooltip, is_wake_message};
 use crate::{MediaNowPlaying, PlatformError, PlatformEvent, TrayMenuLabels};
@@ -44,67 +45,6 @@ enum WorkerCommand {
     Shutdown,
 }
 
-struct RegisteredHotkeys {
-    manager: GlobalHotKeyManager,
-    bindings: Vec<(HotKey, PlatformEvent)>,
-}
-
-impl RegisteredHotkeys {
-    fn new(enabled: bool) -> Option<Self> {
-        let manager = GlobalHotKeyManager::new().ok()?;
-        let mut reg = Self {
-            manager,
-            bindings: Vec::new(),
-        };
-        if enabled {
-            reg.register_all();
-        }
-        Some(reg)
-    }
-
-    fn register_all(&mut self) {
-        if !self.bindings.is_empty() {
-            return;
-        }
-        let specs = [
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyP, PlatformEvent::PlayPause),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowRight, PlatformEvent::NextTrack),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowLeft, PlatformEvent::PrevTrack),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowUp, PlatformEvent::VolumeUp),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowDown, PlatformEvent::VolumeDown),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyM, PlatformEvent::ToggleMute),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyL, PlatformEvent::OpenLikeAction),
-        ];
-        for (mods, code, ev) in specs {
-            let hk = HotKey::new(Some(mods), code);
-            if self.manager.register(hk).is_ok() {
-                self.bindings.push((hk, ev));
-            }
-        }
-    }
-
-    fn unregister_all(&mut self) {
-        for (hk, _) in self.bindings.drain(..) {
-            let _ = self.manager.unregister(hk);
-        }
-    }
-
-    fn set_enabled(&mut self, enabled: bool) {
-        if enabled {
-            self.register_all();
-        } else {
-            self.unregister_all();
-        }
-    }
-
-    fn hotkey_map(&self) -> HashMap<u32, PlatformEvent> {
-        self.bindings
-            .iter()
-            .map(|(hk, ev)| (hk.id(), ev.clone()))
-            .collect()
-    }
-}
-
 struct MacMainState {
     tray_icon: Option<TrayIcon>,
     item_show: MenuItem,
@@ -115,6 +55,7 @@ struct MacMainState {
     item_quit: MenuItem,
     hotkeys: Option<RegisteredHotkeys>,
     hotkey_map: Arc<Mutex<HashMap<u32, PlatformEvent>>>,
+    ev_tx: tokio::sync::mpsc::UnboundedSender<PlatformEvent>,
     media_controls: Option<MediaControls>,
     last_meta: Option<CachedMediaMetadata>,
     discord: DiscordWorker,
@@ -166,19 +107,20 @@ impl PlatformHandle {
         st.discord.update(now);
     }
 
-    pub fn set_hotkeys_enabled(&self, enabled: bool) {
+    pub fn update_hotkeys(&self, enabled: bool, bindings: GlobalHotkeyBindings) {
         let mut st = self.state.borrow_mut();
-        let new_map = if let Some(hk) = st.hotkeys.as_mut() {
-            hk.set_enabled(enabled);
-            Some(hk.hotkey_map())
+        let (new_map, errors) = if let Some(hk) = st.hotkeys.as_mut() {
+            let errs = hk.apply(enabled, &bindings);
+            (Some(hk.hotkey_map()), errs)
         } else {
-            None
+            (None, Vec::new())
         };
         if let Some(map) = new_map
             && let Ok(mut guard) = st.hotkey_map.lock()
         {
             *guard = map;
         }
+        let _ = st.ev_tx.send(PlatformEvent::HotkeyRegistrationStatus(errors));
     }
 
     pub fn set_discord_enabled(&self, enabled: bool) {
@@ -232,6 +174,7 @@ impl Drop for PlatformHandle {
 pub fn start_platform(
     single_instance: &SingleInstanceGuard,
     hotkeys_enabled: bool,
+    hotkey_bindings: GlobalHotkeyBindings,
     discord_enabled: bool,
 ) -> Result<(PlatformHandle, UnboundedReceiver<PlatformEvent>), PlatformError> {
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -303,7 +246,9 @@ pub fn start_platform(
             .ok()
     });
 
-    let hotkeys = RegisteredHotkeys::new(hotkeys_enabled);
+    let (hotkeys, init_hk_errors) = RegisteredHotkeys::new(hotkeys_enabled, &hotkey_bindings);
+    let _ = ev_tx.send(PlatformEvent::HotkeyRegistrationStatus(init_hk_errors));
+    let ev_tx_state = ev_tx.clone();
     let hotkey_map = Arc::new(Mutex::new(
         hotkeys.as_ref().map(RegisteredHotkeys::hotkey_map).unwrap_or_default(),
     ));
@@ -378,6 +323,7 @@ pub fn start_platform(
                 item_quit,
                 hotkeys,
                 hotkey_map,
+                ev_tx: ev_tx_state,
                 media_controls,
                 last_meta: None,
                 discord,

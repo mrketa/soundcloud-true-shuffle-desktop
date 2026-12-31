@@ -1,9 +1,32 @@
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use iced::mouse;
-use iced::widget::canvas::{Frame, Geometry, LineCap, Path, Program, Stroke};
+use iced::widget::canvas::{Cache, Frame, Geometry, LineCap, Path, Program, Stroke};
 use iced::widget::image;
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+
+fn color_key(c: Color) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+pub struct IconCacheState {
+    cache: Cache,
+    last_key: Cell<(u8, u32, u32, u32)>,
+}
+
+impl Default for IconCacheState {
+    fn default() -> Self {
+        Self {
+            cache: Cache::new(),
+            last_key: Cell::new((u8::MAX, 0, 0, 0)),
+        }
+    }
+}
 
 /// Cached embedded 128×128 RGBA handle for Concept B — Waveform Cloud.
 pub fn brand_logo_handle() -> image::Handle {
@@ -67,6 +90,8 @@ pub enum IconKind {
     Prev,
     Next,
     Shuffle,
+    Repeat,
+    RepeatOne,
     Heart,
 }
 
@@ -77,23 +102,33 @@ pub struct TransportIcon {
 }
 
 impl<M> Program<M> for TransportIcon {
-    type State = ();
+    type State = IconCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let s = w.min(h);
-        let stroke = Stroke::default().with_color(self.color).with_width(1.5);
+        let key = (
+            self.kind as u8,
+            color_key(self.color),
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let s = w.min(h);
+            let stroke = Stroke::default().with_color(self.color).with_width(1.5);
 
         match self.kind {
             IconKind::Play => {
@@ -200,23 +235,80 @@ impl<M> Program<M> for TransportIcon {
                 });
                 frame.stroke(&p, stroke);
             }
+            IconKind::Repeat | IconKind::RepeatOne => {
+                let l = cx - s * 0.34;
+                let r = cx + s * 0.34;
+                let t = cy - s * 0.24;
+                let b_y = cy + s * 0.24;
+                let top_path = Path::new(|p| {
+                    p.move_to(Point::new(l, cy - s * 0.02));
+                    p.line_to(Point::new(l, t + s * 0.08));
+                    p.quadratic_curve_to(Point::new(l, t), Point::new(l + s * 0.10, t));
+                    p.line_to(Point::new(r, t));
+                });
+                let bot_path = Path::new(|p| {
+                    p.move_to(Point::new(r, cy + s * 0.02));
+                    p.line_to(Point::new(r, b_y - s * 0.08));
+                    p.quadratic_curve_to(Point::new(r, b_y), Point::new(r - s * 0.10, b_y));
+                    p.line_to(Point::new(l, b_y));
+                });
+                frame.stroke(&top_path, stroke.with_line_cap(LineCap::Round));
+                frame.stroke(&bot_path, stroke.with_line_cap(LineCap::Round));
+                // Arrowheads
+                frame.stroke(
+                    &Path::line(Point::new(r - s * 0.14, t - s * 0.11), Point::new(r, t)),
+                    stroke.with_line_cap(LineCap::Round),
+                );
+                frame.stroke(
+                    &Path::line(Point::new(r - s * 0.14, t + s * 0.11), Point::new(r, t)),
+                    stroke.with_line_cap(LineCap::Round),
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l + s * 0.14, b_y - s * 0.11), Point::new(l, b_y)),
+                    stroke.with_line_cap(LineCap::Round),
+                );
+                frame.stroke(
+                    &Path::line(Point::new(l + s * 0.14, b_y + s * 0.11), Point::new(l, b_y)),
+                    stroke.with_line_cap(LineCap::Round),
+                );
+                if matches!(self.kind, IconKind::RepeatOne) {
+                    let one_stroke = Stroke::default()
+                        .with_color(self.color)
+                        .with_width(1.35)
+                        .with_line_cap(LineCap::Round);
+                    frame.stroke(
+                        &Path::line(
+                            Point::new(cx, cy - s * 0.13),
+                            Point::new(cx, cy + s * 0.13),
+                        ),
+                        one_stroke,
+                    );
+                    frame.stroke(
+                        &Path::line(
+                            Point::new(cx - s * 0.06, cy - s * 0.08),
+                            Point::new(cx, cy - s * 0.13),
+                        ),
+                        one_stroke,
+                    );
+                }
+            }
         }
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIconKind {
-    Likes,
-    Feed,
     Studio,
     Stats,
     Settings,
     Search,
     Queue,
     Mini,
-    Dj,
+    Home,
+    Lyrics,
 }
 
 /// Clean hairline stroke navigation icons for static chrome (never used in virtualized rows).
@@ -226,55 +318,33 @@ pub struct NavIcon {
 }
 
 impl<M> Program<M> for NavIcon {
-    type State = ();
+    type State = IconCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let s = bounds.width.min(bounds.height);
-        let stroke = Stroke::default().with_color(self.color).with_width(1.45);
+        let key = (
+            self.kind as u8,
+            color_key(self.color),
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let s = bounds.width.min(bounds.height);
+            let stroke = Stroke::default().with_color(self.color).with_width(1.45);
 
         match self.kind {
-            NavIconKind::Likes => {
-                let p = Path::new(|b| {
-                    b.move_to(Point::new(cx, cy + s * 0.34));
-                    b.bezier_curve_to(
-                        Point::new(cx - s * 0.44, cy + s * 0.04),
-                        Point::new(cx - s * 0.40, cy - s * 0.36),
-                        Point::new(cx, cy - s * 0.14),
-                    );
-                    b.bezier_curve_to(
-                        Point::new(cx + s * 0.40, cy - s * 0.36),
-                        Point::new(cx + s * 0.44, cy + s * 0.04),
-                        Point::new(cx, cy + s * 0.34),
-                    );
-                });
-                frame.stroke(&p, stroke);
-            }
-            NavIconKind::Feed => {
-                let l = cx - s * 0.34;
-                let r = cx + s * 0.34;
-                frame.stroke(
-                    &Path::line(Point::new(l, cy - s * 0.24), Point::new(r, cy - s * 0.24)),
-                    stroke,
-                );
-                frame.stroke(
-                    &Path::line(Point::new(l, cy), Point::new(r, cy)),
-                    stroke,
-                );
-                frame.stroke(
-                    &Path::line(Point::new(l, cy + s * 0.24), Point::new(cx + s * 0.12, cy + s * 0.24)),
-                    stroke,
-                );
-            }
             NavIconKind::Studio => {
                 let x1 = cx - s * 0.26;
                 let x2 = cx;
@@ -361,39 +431,64 @@ impl<M> Program<M> for NavIcon {
                     self.color,
                 );
             }
-            NavIconKind::Dj => {
-                // Minimal headphones arc + two rounded earcups matching hairline stroke style.
-                let arc = Path::new(|b| {
-                    b.move_to(Point::new(cx - s * 0.34, cy + s * 0.04));
+            NavIconKind::Home => {
+                let roof = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.36, cy - s * 0.02));
+                    b.line_to(Point::new(cx, cy - s * 0.34));
+                    b.line_to(Point::new(cx + s * 0.36, cy - s * 0.02));
+                });
+                frame.stroke(&roof, stroke.with_line_cap(LineCap::Round));
+                let walls = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.26, cy + s * 0.02));
+                    b.line_to(Point::new(cx - s * 0.26, cy + s * 0.34));
+                    b.line_to(Point::new(cx - s * 0.09, cy + s * 0.34));
+                    b.line_to(Point::new(cx - s * 0.09, cy + s * 0.14));
+                    b.line_to(Point::new(cx + s * 0.09, cy + s * 0.14));
+                    b.line_to(Point::new(cx + s * 0.09, cy + s * 0.34));
+                    b.line_to(Point::new(cx + s * 0.26, cy + s * 0.34));
+                    b.line_to(Point::new(cx + s * 0.26, cy + s * 0.02));
+                });
+                frame.stroke(&walls, stroke.with_line_cap(LineCap::Round));
+            }
+            NavIconKind::Lyrics => {
+                let cap_w = s * 0.28;
+                let cap_h = s * 0.40;
+                frame.stroke(
+                    &Path::rounded_rectangle(
+                        Point::new(cx - cap_w * 0.5, cy - s * 0.34),
+                        Size::new(cap_w, cap_h),
+                        (cap_w * 0.5).into(),
+                    ),
+                    stroke,
+                );
+                let cradle = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.24, cy - s * 0.08));
                     b.bezier_curve_to(
-                        Point::new(cx - s * 0.34, cy - s * 0.44),
-                        Point::new(cx + s * 0.34, cy - s * 0.44),
-                        Point::new(cx + s * 0.34, cy + s * 0.04),
+                        Point::new(cx - s * 0.24, cy + s * 0.22),
+                        Point::new(cx + s * 0.24, cy + s * 0.22),
+                        Point::new(cx + s * 0.24, cy - s * 0.08),
                     );
                 });
-                frame.stroke(&arc, stroke);
-                let cup_w = (s * 0.18).max(2.4);
-                let cup_h = (s * 0.32).max(4.0);
-                frame.fill(
-                    &Path::rounded_rectangle(
-                        Point::new(cx - s * 0.38, cy + s * 0.02),
-                        Size::new(cup_w, cup_h),
-                        (cup_w * 0.45).into(),
+                frame.stroke(&cradle, stroke.with_line_cap(LineCap::Round));
+                frame.stroke(
+                    &Path::line(
+                        Point::new(cx, cy + s * 0.16),
+                        Point::new(cx, cy + s * 0.34),
                     ),
-                    self.color,
+                    stroke,
                 );
-                frame.fill(
-                    &Path::rounded_rectangle(
-                        Point::new(cx + s * 0.38 - cup_w, cy + s * 0.02),
-                        Size::new(cup_w, cup_h),
-                        (cup_w * 0.45).into(),
+                frame.stroke(
+                    &Path::line(
+                        Point::new(cx - s * 0.18, cy + s * 0.34),
+                        Point::new(cx + s * 0.18, cy + s * 0.34),
                     ),
-                    self.color,
+                    stroke.with_line_cap(LineCap::Round),
                 );
             }
         }
+        });
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 
@@ -425,6 +520,11 @@ pub enum UiIconKind {
     Filter,
     Alert,
     Block,
+    ChevronLeft,
+    ChevronRight,
+    SpeakerDevice,
+    Radio,
+    UserArtist,
 }
 
 /// Crisp hairline UI and window-chrome vector icons.
@@ -434,21 +534,31 @@ pub struct UiIcon {
 }
 
 impl<M> Program<M> for UiIcon {
-    type State = ();
+    type State = IconCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.5;
-        let s = bounds.width.min(bounds.height);
-        let stroke = Stroke::default().with_color(self.color).with_width(1.45);
+        let key = (
+            self.kind as u8,
+            color_key(self.color),
+            bounds.width.to_bits(),
+            bounds.height.to_bits(),
+        );
+        if state.last_key.get() != key {
+            state.cache.clear();
+            state.last_key.set(key);
+        }
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let s = bounds.width.min(bounds.height);
+            let stroke = Stroke::default().with_color(self.color).with_width(1.45);
         let thin_stroke = Stroke::default().with_color(self.color).with_width(1.3);
 
         match self.kind {
@@ -918,6 +1028,285 @@ impl<M> Program<M> for UiIcon {
                     stroke,
                 );
             }
+            UiIconKind::ChevronLeft => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(cx + s * 0.14, cy - s * 0.28));
+                    b.line_to(Point::new(cx - s * 0.16, cy));
+                    b.line_to(Point::new(cx + s * 0.14, cy + s * 0.28));
+                });
+                frame.stroke(&p, stroke.with_line_cap(LineCap::Round));
+            }
+            UiIconKind::ChevronRight => {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.14, cy - s * 0.28));
+                    b.line_to(Point::new(cx + s * 0.16, cy));
+                    b.line_to(Point::new(cx - s * 0.14, cy + s * 0.28));
+                });
+                frame.stroke(&p, stroke.with_line_cap(LineCap::Round));
+            }
+            UiIconKind::SpeakerDevice => {
+                // Spotify-Connect style speaker cabinet + broadcast wave
+                let cab_x = cx - s * 0.34;
+                let cab_y = cy - s * 0.36;
+                let cab_w = s * 0.44;
+                let cab_h = s * 0.72;
+                frame.stroke(
+                    &Path::rounded_rectangle(
+                        Point::new(cab_x, cab_y),
+                        Size::new(cab_w, cab_h),
+                        2.0.into(),
+                    ),
+                    thin_stroke,
+                );
+                let mid_x = cab_x + cab_w * 0.5;
+                frame.fill(&Path::circle(Point::new(mid_x, cy - s * 0.17), s * 0.06), self.color);
+                frame.stroke(
+                    &Path::circle(Point::new(mid_x, cy + s * 0.12), s * 0.12),
+                    thin_stroke,
+                );
+                let w1 = Path::new(|b| {
+                    b.move_to(Point::new(cx + s * 0.22, cy - s * 0.18));
+                    b.bezier_curve_to(
+                        Point::new(cx + s * 0.34, cy - s * 0.08),
+                        Point::new(cx + s * 0.34, cy + s * 0.08),
+                        Point::new(cx + s * 0.22, cy + s * 0.18),
+                    );
+                });
+                frame.stroke(&w1, thin_stroke.with_line_cap(LineCap::Round));
+                let w2 = Path::new(|b| {
+                    b.move_to(Point::new(cx + s * 0.32, cy - s * 0.30));
+                    b.bezier_curve_to(
+                        Point::new(cx + s * 0.46, cy - s * 0.12),
+                        Point::new(cx + s * 0.46, cy + s * 0.12),
+                        Point::new(cx + s * 0.32, cy + s * 0.30),
+                    );
+                });
+                frame.stroke(&w2, thin_stroke.with_line_cap(LineCap::Round));
+            }
+            UiIconKind::Radio => {
+                frame.fill(&Path::circle(Point::new(cx, cy), s * 0.09), self.color);
+                let rs = thin_stroke.with_line_cap(LineCap::Round);
+                for (dx, dy) in [(0.19_f32, 0.17_f32), (0.33_f32, 0.29_f32)] {
+                    let left = Path::new(|b| {
+                        b.move_to(Point::new(cx - s * dx * 0.72, cy - s * dy));
+                        b.quadratic_curve_to(
+                            Point::new(cx - s * (dx + 0.08), cy),
+                            Point::new(cx - s * dx * 0.72, cy + s * dy),
+                        );
+                    });
+                    let right = Path::new(|b| {
+                        b.move_to(Point::new(cx + s * dx * 0.72, cy - s * dy));
+                        b.quadratic_curve_to(
+                            Point::new(cx + s * (dx + 0.08), cy),
+                            Point::new(cx + s * dx * 0.72, cy + s * dy),
+                        );
+                    });
+                    frame.stroke(&left, rs);
+                    frame.stroke(&right, rs);
+                }
+            }
+            UiIconKind::UserArtist => {
+                frame.stroke(&Path::circle(Point::new(cx, cy - s * 0.15), s * 0.16), stroke);
+                let shoulders = Path::new(|b| {
+                    b.move_to(Point::new(cx - s * 0.30, cy + s * 0.33));
+                    b.bezier_curve_to(
+                        Point::new(cx - s * 0.27, cy + s * 0.07),
+                        Point::new(cx + s * 0.27, cy + s * 0.07),
+                        Point::new(cx + s * 0.30, cy + s * 0.33),
+                    );
+                });
+                frame.stroke(&shoulders, stroke.with_line_cap(LineCap::Round));
+            }
+        }
+        });
+
+        vec![geom]
+    }
+}
+
+/// Bespoke True Shuffle Sonic DJ emblem inspired by assets/logo.png.
+pub struct DjOrbIcon {
+    pub active: bool,
+    pub speaking: bool,
+    pub phase: f32,
+    pub alpha: f32,
+}
+
+impl<M> Program<M> for DjOrbIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let a = self.alpha.clamp(0.0, 1.0);
+        if a <= 0.001 {
+            return Vec::new();
+        }
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let s = bounds.width.min(bounds.height);
+        let center = Point::new(cx, cy);
+        let pulse = if self.active || self.speaking {
+            (self.phase * 3.2).sin() * 0.5 + 0.5
+        } else {
+            0.0
+        };
+
+        // 1. Atmospheric dual halo.
+        let warm_alpha = if self.speaking {
+            0.30
+        } else if self.active {
+            0.20
+        } else {
+            0.09
+        };
+        let violet_alpha = if self.speaking {
+            0.22
+        } else if self.active {
+            0.14
+        } else {
+            0.06
+        };
+        frame.fill(
+            &Path::circle(center, s * (0.49 + 0.02 * pulse)),
+            Color::from_rgba(1.0, 0.36, 0.08, warm_alpha * a),
+        );
+        frame.fill(
+            &Path::circle(center, s * 0.43),
+            Color::from_rgba(0.62, 0.46, 0.96, violet_alpha * a),
+        );
+
+        // 2. Obsidian disc core.
+        let r = s * 0.39;
+        frame.fill(
+            &Path::circle(center, r),
+            Color {
+                a,
+                ..Color::from_rgb8(0x0D, 0x10, 0x18)
+            },
+        );
+
+        // 3. Signature dual-tone ring (12-segment polylines for crisp arcs at 14-28px).
+        let ring_w = (s * 0.075).max(1.25);
+        let draw_arc = |frame: &mut Frame, start_a: f32, end_a: f32, color: Color| {
+            let steps = 12usize;
+            let p = Path::new(|b| {
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let ang = start_a + (end_a - start_a) * t;
+                    let pt = Point::new(cx + ang.cos() * r, cy + ang.sin() * r);
+                    if i == 0 {
+                        b.move_to(pt);
+                    } else {
+                        b.line_to(pt);
+                    }
+                }
+            });
+            frame.stroke(
+                &p,
+                Stroke::default()
+                    .with_color(Color { a, ..color })
+                    .with_width(ring_w)
+                    .with_line_cap(LineCap::Round),
+            );
+        };
+        draw_arc(
+            &mut frame,
+            std::f32::consts::PI * 0.60,
+            std::f32::consts::PI * 1.60,
+            Color::from_rgb8(0xFF, 0x62, 0x24),
+        );
+        draw_arc(
+            &mut frame,
+            -std::f32::consts::PI * 0.40,
+            std::f32::consts::PI * 0.60,
+            Color::from_rgb8(0x9D, 0x84, 0xF7),
+        );
+
+        // 4. Five sculpted True Shuffle spectrum waveform bars.
+        let bar_colors = [
+            Color::from_rgb8(0xFF, 0x55, 0x00),
+            Color::from_rgb8(0xFF, 0x86, 0x52),
+            Color::from_rgb8(0xF2, 0x92, 0x9A),
+            Color::from_rgb8(0xBE, 0x90, 0xE4),
+            Color::from_rgb8(0x8A, 0xA6, 0xFF),
+        ];
+        let base_fracs = [0.30_f32, 0.56_f32, 0.72_f32, 0.58_f32, 0.34_f32];
+        let bar_w = (s * 0.078).max(1.4);
+        let gap = (s * 0.042).max(0.8);
+        let total_w = bar_w * 5.0 + gap * 4.0;
+        let start_x = cx - total_w * 0.5;
+        let speed = if self.speaking { 7.5 } else { 2.8 };
+        let amp = if self.speaking {
+            0.22
+        } else if self.active {
+            0.09
+        } else {
+            0.0
+        };
+        for (i, (&base, &col)) in base_fracs.iter().zip(bar_colors.iter()).enumerate() {
+            let mod_val = if amp > 0.0 {
+                let wave = (self.phase * speed + i as f32 * 1.15).sin();
+                wave * amp
+            } else {
+                0.0
+            };
+            let frac = (base + mod_val).clamp(0.22, 0.78);
+            let bar_h = (r * 2.0 * frac).max(bar_w);
+            let x = start_x + i as f32 * (bar_w + gap);
+            let y = cy - bar_h * 0.5;
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x, y),
+                    Size::new(bar_w, bar_h),
+                    (bar_w * 0.5).into(),
+                ),
+                Color { a, ..col },
+            );
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Three staggered bouncing iMessage typing indicator dots.
+pub struct TypingDotsIcon {
+    pub phase: f32,
+    pub color: Color,
+}
+
+impl<M> Program<M> for TypingDotsIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5 + 1.4;
+        let r = 3.2_f32;
+        let spacing = 9.5_f32;
+
+        for i in 0..3 {
+            let wave = (self.phase * 5.8 - i as f32 * 0.95).sin().max(0.0);
+            let x = cx + (i as f32 - 1.0) * spacing;
+            let y = cy - wave * 3.4;
+            let a = ((0.34 + wave * 0.66) * self.color.a).clamp(0.0, 1.0);
+            frame.fill(
+                &Path::circle(Point::new(x, y), r),
+                Color { a, ..self.color },
+            );
         }
 
         vec![frame.into_geometry()]

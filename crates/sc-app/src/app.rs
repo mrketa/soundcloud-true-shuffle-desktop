@@ -18,12 +18,12 @@ use sc_audio::{AudioEngine, AudioSource};
 use sc_auth::KeyringCredentialStore;
 use sc_auth::helper::{InteractiveAuthLauncher, WindowsWebViewHelperLauncher};
 use sc_model::{
-    AppLanguage, AppSettings, AutoLevelStats, AutoLevelTarget, BlocklistEntry, BlocklistKind, CrossfadeCurve,
-    CrossfadePreset, DjArchetype, DjTalkFrequency, DjVoiceId, DjVoiceModel, DrmPolicy,
-    EqSettings, ListeningSummary, Playlist, ResolvedResource, SavedEqPreset, SavedMix,
-    SavedMixSource, SavedMixSourceKind, StreamPreference, ThemeMode, TopTrackStat, Track,
-    TrackPlayStats, UserProfile, builtin_crossfade_presets, builtin_eq_presets,
-    parse_clean_track_metadata,
+    AppLanguage, AppSettings, AutoLevelStats, AutoLevelTarget, BlocklistEntry, BlocklistKind,
+    CrossfadeCurve, CrossfadePreset, DjArchetype, DjTalkFrequency, DjVoiceId, DjVoiceModel,
+    DrmPolicy, EqSettings, GlobalHotkeyBindings, HotkeyAction, ListeningSummary, Playlist,
+    RepeatMode, ResolvedResource, SavedEqPreset, SavedMix, SavedMixSource, SavedMixSourceKind,
+    StreamPreference, ThemeMode, TopTrackStat, Track, TrackPlayStats, UserProfile,
+    builtin_crossfade_presets, builtin_eq_presets, parse_clean_track_metadata,
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
 use sc_scripts::protocol::{
@@ -38,15 +38,15 @@ use sc_scripts::protocol::{
 use sc_scripts::runtime::{ScriptManagerHandle, install_example_scripts};
 use sc_scripts::server::{CompanionServerExtras, CompanionServerHandle, generate_api_token};
 use sc_shuffle::{
-    DjAnnounceReason, DjChapterKind, DjRadioLibrary, DjRadioSession, DjScriptGenerator, SourceId,
-    TrueShuffleQueue,
+    DjAnnounceReason, DjChapterKind, DjPromptIntent, DjRadioLibrary, DjRadioSession,
+    DjScriptGenerator, SourceId, TrueShuffleQueue,
 };
 use sc_storage::AppStorage;
 
-use crate::anim::EasedValue;
+use crate::anim::{EasedValue, ease_out_back, ease_out_cubic};
 use crate::artwork::{
-    ArtworkMemoryCache, artwork_fallback_urls, extract_dominant_color, is_valid_image_bytes,
-    large_artwork_url, thumbnail_url,
+    ArtworkMemoryCache, DecodedThumbRgba, artwork_fallback_urls, decode_artwork_and_color,
+    is_valid_image_bytes, large_artwork_url, thumbnail_url,
 };
 use crate::bezier_editor::{BezierEditor, handles_for_curve};
 use crate::dj_voice_client::{DjVoiceClient, DjVoiceStatus};
@@ -54,8 +54,8 @@ use crate::drm_deck::{DrmDeck, DrmTelemetry};
 use crate::eq_editor::EqCurveEditor;
 use crate::i18n;
 use crate::icons::{
-    IconKind, NavIcon, NavIconKind, PlayingBarsIcon, TransportIcon, UiIcon, UiIconKind,
-    brand_logo_handle,
+    DjOrbIcon, IconKind, NavIcon, NavIconKind, PlayingBarsIcon, TransportIcon, TypingDotsIcon,
+    UiIcon, UiIconKind, brand_logo_handle,
 };
 use crate::theme::{self, FONT_BOLD, FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD};
 use crate::updater::{
@@ -67,8 +67,8 @@ use crate::waveform::{
     WAVEFORM_BARS, WaveformScrubber, default_waveform, parse_and_downsample_waveform,
 };
 
-const TRACK_ROW_HEIGHT: f32 = 50.0;
-const QUEUE_ROW_HEIGHT: f32 = 50.0;
+const TRACK_ROW_HEIGHT: f32 = 54.0;
+const QUEUE_ROW_HEIGHT: f32 = 54.0;
 const COLLAPSED_SIDEBAR_W: f32 = 68.0;
 const OVERSCAN_ROWS: usize = 6;
 const DEFAULT_VIEWPORT_HEIGHT: f32 = 620.0;
@@ -88,6 +88,7 @@ const MAX_SCRIPT_SNAPSHOT_TRACKS_PER_PLAYLIST: usize = 250;
 const MAX_SCRIPT_QUEUE_APPEND: usize = 500;
 const MAX_SCRIPT_SEARCH_CACHE: usize = 500;
 const MAX_LOADED_PLAYLISTS: usize = 32;
+const MAX_LOADED_ARTISTS: usize = 16;
 const MAX_SCRIPT_LOADING_PLAYLISTS: usize = 8;
 const MAX_WAVEFORM_BODY_BYTES: usize = 512 * 1024;
 const MAX_ARTWORK_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -290,6 +291,7 @@ pub enum ActiveNav {
     Likes,
     DjRadio,
     Playlist(u64),
+    Artist { id: u64, name: String },
     Search,
     PasteUrl,
     Studio,
@@ -320,6 +322,13 @@ pub enum OnboardingStep {
 }
 
 static QUEUE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOTKEY_RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct ArtistPageData {
+    profile: UserProfile,
+    tracks: Vec<Track>,
+    playlists: Vec<Playlist>,
+}
 
 fn lyrics_scroll_id() -> iced::widget::Id {
     iced::widget::Id::new("lyrics-panel-scroll")
@@ -452,6 +461,12 @@ pub enum Message {
 
     // Navigation & Data loading
     SelectNav(ActiveNav),
+    NavigateBack,
+    NavigateForward,
+    ToggleProfileMenu,
+    CloseProfileMenu,
+    ToggleLyricsPanel,
+    SettingsSearchChanged(String),
     RefreshActiveSource,
     InitialDataLoaded {
         me: Option<UserProfile>,
@@ -520,6 +535,7 @@ pub enum Message {
     ArtworkLoaded {
         url: String,
         bytes: Option<Vec<u8>>,
+        decoded_thumb: Option<DecodedThumbRgba>,
         dominant_color: Option<[u8; 3]>,
     },
     LyricsLoaded {
@@ -594,13 +610,12 @@ pub enum Message {
     ToggleTrueDj,
     SelectDjArchetype(DjArchetype),
     OptimizeQueueDjNow,
-    DockDjPressed,
     DockDjRightPressed,
+    ToggleDjChat,
+    CloseDjChat,
     DjExpandRelated,
     DjExpandFinished(Result<Vec<Track>, String>),
-    StartDjRadio,
     StopDjRadio,
-    DjRadioSkipVibe,
     DjRadioPickChapter(DjChapterKind),
     ToggleDjRadioDiscovery,
     DjRadioDiscoveryFetched {
@@ -613,7 +628,15 @@ pub enum Message {
         result: Result<Vec<Track>, String>,
     },
     DjRadioPlaylistsPreloaded(Vec<Playlist>),
-    DjRadioPlaySetTrack(u64),
+    ToggleDjAutoSkipVoice,
+    DjSkipCurrentVoice,
+    DjRadioPromptChanged(String),
+    DjRadioSubmitPrompt,
+    DjRadioQuickPrompt(String),
+    DjRadioPromptFetched {
+        query: String,
+        result: Result<Vec<Track>, String>,
+    },
     ToggleDjVoiceEnabled,
     SelectDjVoiceModel(DjVoiceModel),
     SelectDjVoiceId(DjVoiceId),
@@ -686,6 +709,31 @@ pub enum Message {
     OnboardingFinish,
     ToggleTrayOnClose,
     ToggleGlobalHotkeys,
+    StartRecordingHotkey(HotkeyAction),
+    CancelRecordingHotkey,
+    HotkeyKeyCaptured {
+        canonical: Option<String>,
+        cancel: bool,
+        clear: bool,
+    },
+    ClearHotkeyBinding(HotkeyAction),
+    ResetDefaultHotkeys,
+    CycleRepeatMode,
+    OpenArtist {
+        id: u64,
+        name: String,
+    },
+    ArtistLoaded {
+        user_id: u64,
+        result: Result<(UserProfile, Vec<Track>, Vec<Playlist>), String>,
+    },
+    StartTrackRadio(Track),
+    TrackRadioLoaded {
+        seed: Track,
+        result: Result<Vec<Track>, String>,
+    },
+    ToggleOutputDevicePopover,
+    CloseOutputDevicePopover,
     ToggleAutostart,
     ToggleDiscordRpc,
     ToggleDrmPolicy,
@@ -861,6 +909,16 @@ fn handle_app_event(
     {
         return Some(Message::CancelQueueDrag);
     }
+    if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) = ev
+        && !QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
+    {
+        return Some(Message::NavigateBack);
+    }
+    if let iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) = ev
+        && !QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
+    {
+        return Some(Message::NavigateForward);
+    }
     if let iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = ev
         && QUEUE_DRAG_ACTIVE.load(Ordering::Relaxed)
     {
@@ -887,6 +945,12 @@ fn handle_app_event(
     else {
         return None;
     };
+    if HOTKEY_RECORDING_ACTIVE.load(Ordering::Relaxed) {
+        if repeat {
+            return None;
+        }
+        return Some(canonicalize_global_hotkey_capture(&key, physical_key, modifiers));
+    }
     if !cfg!(target_os = "macos") && modifiers.logo() {
         return None;
     }
@@ -966,11 +1030,21 @@ fn handle_app_event(
         keyboard::Key::Named(keyboard::key::Named::ArrowRight) if primary && !alt && !repeat => {
             Some(Message::NextPressed)
         }
+        keyboard::Key::Named(keyboard::key::Named::ArrowRight)
+            if alt && !primary && !modifiers.shift() && !repeat =>
+        {
+            Some(Message::NavigateForward)
+        }
         keyboard::Key::Named(keyboard::key::Named::ArrowRight) if !alt => {
             Some(Message::SeekRelative(5.0))
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if primary && !alt && !repeat => {
             Some(Message::PrevPressed)
+        }
+        keyboard::Key::Named(keyboard::key::Named::ArrowLeft)
+            if alt && !primary && !modifiers.shift() && !repeat =>
+        {
+            Some(Message::NavigateBack)
         }
         keyboard::Key::Named(keyboard::key::Named::ArrowLeft) if !alt => {
             Some(Message::SeekRelative(-5.0))
@@ -997,9 +1071,19 @@ fn handle_app_event(
                 && !alt
                 && !modifiers.shift()
                 && !repeat
-                && c.eq_ignore_ascii_case("k") =>
+                && (c.eq_ignore_ascii_case("k") || c.eq_ignore_ascii_case("l")) =>
         {
             Some(Message::FocusOmnibar)
+        }
+        keyboard::Key::Character(ref c)
+            if primary
+                && no_extra_ctrl
+                && !alt
+                && !modifiers.shift()
+                && !repeat
+                && (c == "," || c.eq_ignore_ascii_case("p")) =>
+        {
+            Some(Message::SelectNav(ActiveNav::Settings))
         }
         keyboard::Key::Character(ref c)
             if primary
@@ -1027,6 +1111,191 @@ fn platform_event_subscription() -> Subscription<Message> {
             Some((Message::Platform(ev), Some(rx)))
         })
     })
+}
+
+struct DjChatEntry {
+    text: String,
+    from_user: bool,
+    born_at: Instant,
+    chapter_tag: Option<String>,
+}
+
+struct MainOrderCache {
+    nav: ActiveNav,
+    filter: String,
+    sort: TrackSort,
+    source_len: usize,
+    source_ptr: usize,
+    indices: Vec<usize>,
+}
+
+enum DisplayedTracks<'a> {
+    Slice(&'a [Track]),
+    Indexed {
+        source: &'a [Track],
+        indices: std::cell::Ref<'a, [usize]>,
+    },
+}
+
+impl<'a> DisplayedTracks<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Indexed { indices, .. } => indices.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn first(&self) -> Option<&'a Track> {
+        self.get(0)
+    }
+
+    fn get(&self, idx: usize) -> Option<&'a Track> {
+        match self {
+            Self::Slice(s) => s.get(idx),
+            Self::Indexed { source, indices } => {
+                indices.get(idx).and_then(|&i| source.get(i))
+            }
+        }
+    }
+
+    fn iter_range(&self, start: usize, end: usize) -> DisplayedTracksRangeIter<'a, '_> {
+        DisplayedTracksRangeIter {
+            tracks: self,
+            pos: start,
+            end: end.min(self.len()),
+        }
+    }
+}
+
+struct DisplayedTracksRangeIter<'a, 'b> {
+    tracks: &'b DisplayedTracks<'a>,
+    pos: usize,
+    end: usize,
+}
+
+impl<'a, 'b> Iterator for DisplayedTracksRangeIter<'a, 'b> {
+    type Item = &'a Track;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.end {
+            return None;
+        }
+        let item = self.tracks.get(self.pos);
+        self.pos += 1;
+        item
+    }
+}
+
+enum VisibleQueue {
+    Range { start: usize, end: usize },
+    Filtered(Vec<usize>),
+}
+
+impl VisibleQueue {
+    fn len(&self) -> usize {
+        match self {
+            Self::Range { start, end } => end.saturating_sub(*start),
+            Self::Filtered(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, idx: usize) -> Option<usize> {
+        match self {
+            Self::Range { start, end } => {
+                let val = start.saturating_add(idx);
+                (val < *end).then_some(val)
+            }
+            Self::Filtered(v) => v.get(idx).copied(),
+        }
+    }
+
+    fn iter_range(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+        let clamped_end = end.min(self.len());
+        (start.min(clamped_end)..clamped_end).filter_map(|i| self.get(i))
+    }
+
+    #[cfg(test)]
+    fn into_vec(self) -> Vec<usize> {
+        match self {
+            Self::Range { start, end } => (start..end).collect(),
+            Self::Filtered(v) => v,
+        }
+    }
+}
+
+enum PersistOp {
+    Settings {
+        settings: Box<AppSettings>,
+        max_artwork_bytes: u64,
+        now_unix: u64,
+    },
+    Queue(sc_model::QueueSnapshot),
+}
+
+fn spawn_persist_writer(
+    storage: &Option<Arc<Mutex<AppStorage>>>,
+) -> (
+    Option<std::sync::mpsc::Sender<PersistOp>>,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    let Some(st) = storage.clone() else {
+        return (None, None);
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<PersistOp>();
+    match std::thread::Builder::new()
+        .name("sc-persist-writer".to_string())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut pending_settings = None;
+                let mut pending_queue = None;
+                match first {
+                    PersistOp::Settings {
+                        settings,
+                        max_artwork_bytes,
+                        now_unix,
+                    } => pending_settings = Some((settings, max_artwork_bytes, now_unix)),
+                    PersistOp::Queue(snap) => pending_queue = Some(snap),
+                }
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        PersistOp::Settings {
+                            settings,
+                            max_artwork_bytes,
+                            now_unix,
+                        } => pending_settings = Some((settings, max_artwork_bytes, now_unix)),
+                        PersistOp::Queue(snap) => pending_queue = Some(snap),
+                    }
+                }
+                if let Ok(mut guard) = st.lock() {
+                    if let Some((settings, max_artwork_bytes, now_unix)) = pending_settings {
+                        guard.artwork.set_max_bytes(max_artwork_bytes);
+                        let _ = guard.db.save_settings(&settings, now_unix);
+                    }
+                    if let Some(snap) = pending_queue {
+                        let _ = guard.db.save_queue(&snap);
+                    }
+                }
+            }
+        }) {
+        Ok(handle) => (Some(tx), Some(handle)),
+        Err(err) => {
+            crate::diagnostics::warn(
+                "storage",
+                format!(
+                    "failed to spawn sc-persist-writer thread: {err}; falling back to sync writes"
+                ),
+            );
+            (None, None)
+        }
+    }
 }
 
 pub struct App {
@@ -1069,7 +1338,17 @@ pub struct App {
     resolved_url: Option<String>,
     loaded_playlists: std::collections::HashMap<u64, Playlist>,
     loaded_playlist_order: VecDeque<u64>,
+    loaded_artists: std::collections::HashMap<u64, ArtistPageData>,
+    loaded_artist_order: VecDeque<u64>,
+    output_device_popover_open: bool,
+    recording_hotkey: Option<HotkeyAction>,
+    hotkey_registration_errors: std::collections::HashMap<HotkeyAction, String>,
     last_db_checkpoint: Instant,
+    persist_tx: Option<std::sync::mpsc::Sender<PersistOp>>,
+    persist_handle: Option<std::thread::JoinHandle<()>>,
+    main_order_cache: std::cell::RefCell<Option<MainOrderCache>>,
+    last_main_art_window: Option<(ActiveNav, usize, usize)>,
+    last_queue_art_window: Option<(usize, usize)>,
     output_devices: Vec<String>,
     artwork_disk_mb: f64,
     artwork_disk_entries: usize,
@@ -1140,9 +1419,13 @@ pub struct App {
     dj_script_gen: DjScriptGenerator,
     dj_tracks_since_spoke: usize,
     dj_last_spoken_line: Option<String>,
+    dj_transcript: VecDeque<DjChatEntry>,
+    dj_prompt_input: String,
+    dj_prompt_discovery: std::collections::HashMap<String, Vec<Track>>,
+    dj_prompt_fetching: Option<String>,
     dj_pending_cold_open: bool,
     dj_pending_preview: bool,
-    dj_pending_subtitle: Option<(u64, String, String, Option<u64>)>,
+    dj_pending_subtitle: Option<(u64, Option<String>, String, String, Option<u64>, bool)>,
     dj_fast_skip_times: Vec<Instant>,
     dj_drm_ducked: bool,
     dj_radio: DjRadioSession,
@@ -1153,7 +1436,7 @@ pub struct App {
     dj_pending_discovery_start: bool,
     dj_discovery_needs_prefetch: bool,
     dj_play_stats_cache: std::collections::HashMap<u64, TrackPlayStats>,
-    dj_pending_chapter_announce: Option<(DjChapterKind, bool)>,
+    dj_pending_chapter_announce: Option<(DjChapterKind, bool, bool, Option<Track>)>,
     dj_genre_discovery: std::collections::HashMap<String, Vec<Track>>,
     dj_genre_discovery_inflight: HashSet<String>,
     dj_pending_genre_discovery: Option<String>,
@@ -1170,6 +1453,13 @@ pub struct App {
     last_dj_status: Option<String>,
     playback_notice: Option<PlaybackNotice>,
     context_menu: Option<ContextMenuState>,
+    nav_back_stack: Vec<ActiveNav>,
+    nav_forward_stack: Vec<ActiveNav>,
+    profile_menu_open: bool,
+    dj_chat_open: bool,
+    dj_last_transcript_chapter: Option<String>,
+    dj_detected_genres_cache: Vec<(String, usize)>,
+    settings_search: String,
 
     // Phase 6 Updates
     update_info: Option<ReleaseInfo>,
@@ -1187,6 +1477,9 @@ pub struct App {
     playhead_anim: EasedValue,
     volume_anim: EasedValue,
     toast_anim: EasedValue,
+    dj_chat_anim: EasedValue,
+    app_started_at: Instant,
+    anim_now: Instant,
 
     // Scripts & Companion API
     script_manager: ScriptManagerHandle,
@@ -1345,6 +1638,7 @@ impl App {
         #[cfg(target_os = "macos")]
         let platform = crate::init_macos_platform(
             settings.global_hotkeys_enabled,
+            settings.global_hotkey_bindings.clone(),
             settings.discord_rpc_enabled,
         );
         #[cfg(not(target_os = "macos"))]
@@ -1379,6 +1673,7 @@ impl App {
         let initial_script_eq = compute_script_eq_info(&settings);
         let initial_script_crossfade = compute_script_crossfade_info(&settings, None, None);
         let initial_script_auto_level = settings.auto_level_enabled;
+        let (persist_tx, persist_handle) = spawn_persist_writer(&storage);
 
         let mut app = Self {
             settings,
@@ -1418,7 +1713,17 @@ impl App {
             resolved_url: None,
             loaded_playlists: std::collections::HashMap::new(),
             loaded_playlist_order: VecDeque::new(),
+            loaded_artists: std::collections::HashMap::new(),
+            loaded_artist_order: VecDeque::new(),
+            output_device_popover_open: false,
+            recording_hotkey: None,
+            hotkey_registration_errors: std::collections::HashMap::new(),
             last_db_checkpoint: Instant::now(),
+            persist_tx,
+            persist_handle,
+            main_order_cache: std::cell::RefCell::new(None),
+            last_main_art_window: None,
+            last_queue_art_window: None,
             output_devices,
             artwork_disk_mb: art_bytes as f64 / (1024.0 * 1024.0),
             artwork_disk_entries: art_entries,
@@ -1483,6 +1788,10 @@ impl App {
             dj_script_gen: DjScriptGenerator::new(),
             dj_tracks_since_spoke: 0,
             dj_last_spoken_line: None,
+            dj_transcript: VecDeque::new(),
+            dj_prompt_input: String::new(),
+            dj_prompt_discovery: std::collections::HashMap::new(),
+            dj_prompt_fetching: None,
             dj_pending_cold_open,
             dj_pending_preview: false,
             dj_pending_subtitle: None,
@@ -1503,6 +1812,13 @@ impl App {
             dj_genres_needing_prefetch: VecDeque::new(),
             dj_playlist_preload_inflight: false,
             dj_playlists_preloaded: false,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
+            profile_menu_open: false,
+            dj_chat_open: false,
+            dj_last_transcript_chapter: None,
+            dj_detected_genres_cache: Vec::new(),
+            settings_search: String::new(),
             swap_baseline_xfades: None,
             swap_baseline_preempts: None,
             swap_baseline_rejected: None,
@@ -1526,6 +1842,9 @@ impl App {
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(initial_vol, 140),
             toast_anim: EasedValue::new(0.0, 160),
+            dj_chat_anim: EasedValue::new(0.0, 180),
+            app_started_at: Instant::now(),
+            anim_now: Instant::now(),
             script_manager,
             script_shared_state,
             script_event_tx,
@@ -1651,6 +1970,37 @@ impl App {
         }
     }
 
+    fn set_dj_chat_open(&mut self, open: bool) {
+        self.dj_chat_open = open;
+        self.anim_now = Instant::now();
+        self.dj_chat_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn is_dj_typing(&self) -> bool {
+        self.dj_discovery_fetching
+            || self.dj_prompt_fetching.is_some()
+            || self.dj_pending_chapter_announce.is_some()
+            || self
+                .dj_pending_subtitle
+                .as_ref()
+                .is_some_and(|(_, _, _, _, _, is_preview)| !*is_preview)
+    }
+
+    fn is_dj_voice_speaking(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.telemetry().voice_playing)
+    }
+
+    fn has_animating_dj_bubbles(&self) -> bool {
+        let now = self.anim_now;
+        self.dj_transcript
+            .iter()
+            .rev()
+            .take(6)
+            .any(|e| now.saturating_duration_since(e.born_at) < Duration::from_millis(380))
+    }
+
     fn has_active_animations(&self) -> bool {
         self.dock_anim.is_active()
             || self.sidebar_anim.is_active()
@@ -1660,6 +2010,11 @@ impl App {
             || self.playhead_anim.is_active()
             || self.volume_anim.is_active()
             || self.toast_anim.is_active()
+            || self.dj_chat_anim.is_active()
+            || ((self.dj_chat_open || self.dj_chat_anim.value() > 0.03)
+                && (self.has_animating_dj_bubbles()
+                    || self.is_dj_typing()
+                    || self.is_dj_voice_speaking()))
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1672,6 +2027,7 @@ impl App {
         let updating = matches!(self.update_stage, UpdateStage::Downloading);
         let scripts_active =
             self.settings.scripts_enabled || self.companion_server.is_some();
+        let has_visible_window = self.main_window.is_some() || self.mini_window.is_some();
         let has_active_timers = is_playing
             || transition_active
             || self.toast.is_some()
@@ -1682,7 +2038,15 @@ impl App {
             || updating
             || scripts_active
             || self.settings.live_sync_enabled;
-        let tick_ms = if is_playing && scripts_active {
+        let tick_ms = if !has_visible_window && !transition_active && !drm_active && !updating {
+            if is_playing && scripts_active {
+                500
+            } else if is_playing || has_active_timers {
+                1000
+            } else {
+                60_000
+            }
+        } else if is_playing && scripts_active {
             200
         } else if is_playing
             || transition_active
@@ -1695,7 +2059,7 @@ impl App {
             || scripts_active
         {
             250
-        } else if self.main_window.is_some() || self.mini_window.is_some() {
+        } else if has_visible_window {
             1000
         } else if has_active_timers {
             5000
@@ -1718,6 +2082,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::AnimFrame(now) => {
+                self.anim_now = now;
                 self.dock_anim.tick(now);
                 self.sidebar_anim.tick(now);
                 self.right_panel_anim.tick(now);
@@ -1726,6 +2091,7 @@ impl App {
                 self.playhead_anim.tick(now);
                 self.volume_anim.tick(now);
                 self.toast_anim.tick(now);
+                self.dj_chat_anim.tick(now);
                 Task::none()
             }
             Message::MainWindowOpened(id) => {
@@ -2006,6 +2372,7 @@ impl App {
             }
             Message::Tick => self.handle_tick(),
             Message::SignInPressed => {
+                self.profile_menu_open = false;
                 crate::diagnostics::record_breadcrumb("sign-in requested");
                 self.sign_in_in_flight = true;
                 self.onboarding_auth_error = None;
@@ -2071,6 +2438,7 @@ impl App {
                 }
             },
             Message::SignOutPressed => {
+                self.profile_menu_open = false;
                 crate::diagnostics::info("auth", "user signed out");
                 crate::diagnostics::record_breadcrumb("sign-out");
                 let _ = sc_auth::CredentialStore::clear(&KeyringCredentialStore::default());
@@ -2149,8 +2517,11 @@ impl App {
                 self.playlists = playlists;
                 self.likes = likes;
                 self.feed = feed;
+                self.main_order_cache.borrow_mut().take();
+                self.last_main_art_window = None;
                 self.dj_playlists_preloaded = false;
                 self.refresh_listening_stats();
+                self.refresh_dj_detected_genres();
                 if self.settings.scripts_enabled || self.companion_server.is_some() {
                     self.push_script_state_and_event(None);
                 }
@@ -2167,79 +2538,53 @@ impl App {
                 }
                 Task::batch(tasks)
             }
-            Message::SelectNav(nav) => {
+            Message::SelectNav(nav) => self.navigate_to(nav, true),
+            Message::NavigateBack => {
+                if let Some(prev) = self.nav_back_stack.pop() {
+                    self.nav_forward_stack.push(self.active_nav.clone());
+                    if self.nav_forward_stack.len() > 32 {
+                        self.nav_forward_stack.remove(0);
+                    }
+                    self.navigate_to(prev, false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::NavigateForward => {
+                if let Some(next) = self.nav_forward_stack.pop() {
+                    self.nav_back_stack.push(self.active_nav.clone());
+                    if self.nav_back_stack.len() > 32 {
+                        self.nav_back_stack.remove(0);
+                    }
+                    self.navigate_to(next, false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleProfileMenu => {
                 self.context_menu = None;
                 self.error_popover_open = false;
-                self.fullscreen_now_playing = false;
-                self.list_filter.clear();
-                self.list_filter_open = false;
-                self.track_sort = TrackSort::Default;
-                if self.active_nav != nav {
-                    self.view_enter_anim.reset_and_animate(0.0, 1.0);
-                }
-                self.active_nav = nav.clone();
-                self.main_scroll_y = 0.0;
-                if self.settings.scripts_enabled || self.companion_server.is_some() {
-                    self.push_script_state_and_event(None);
-                }
-                let reset_scroll = iced::widget::operation::scroll_to(
-                    main_list_scroll_id(),
-                    iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                );
-                if nav == ActiveNav::Settings {
-                    self.refresh_storage_stats();
-                    return reset_scroll;
-                }
-                if nav == ActiveNav::Stats {
-                    self.refresh_listening_stats();
-                    return Task::batch([reset_scroll, self.queue_stats_artwork_fetches()]);
-                }
-                if nav == ActiveNav::Studio {
-                    self.refresh_current_auto_level();
-                    return reset_scroll;
-                }
-                if nav == ActiveNav::DjRadio {
-                    self.refresh_dj_play_stats();
-                    let preload = self.maybe_preload_playlists_for_dj();
-                    return Task::batch([
-                        reset_scroll,
-                        preload,
-                        self.queue_visible_queue_artwork_fetches(),
-                    ]);
-                }
-                if let ActiveNav::Playlist(pid) = nav
-                    && !self.loaded_playlists.contains_key(&pid)
-                {
-                    let secret = self
-                        .playlists
-                        .iter()
-                        .find(|p| p.id == pid)
-                        .and_then(|p| p.secret_token.clone());
-                    self.loading = true;
-                    return Task::perform(
-                        async move {
-                            let mut client = ScClient::new(KeyringCredentialStore::default())
-                                .map_err(|e| e.to_string())?;
-                            client
-                                .fetch_playlist_full(pid, secret.as_deref())
-                                .await
-                                .map_err(|e| e.to_string())
-                        },
-                        |res| match res {
-                            Ok(playlist) => Message::PlaylistLoaded {
-                                playlist,
-                                action: PlaylistLoadAction::ViewOnly,
-                            },
-                            Err(err) => Message::ApiError(err),
-                        },
-                    );
-                }
-                Task::batch([
-                    self.ensure_pinned_and_hero_artwork(),
-                    self.queue_visible_artwork_fetches(),
-                ])
+                self.output_device_popover_open = false;
+                self.set_dj_chat_open(false);
+                self.profile_menu_open = !self.profile_menu_open;
+                Task::none()
+            }
+            Message::CloseProfileMenu => {
+                self.profile_menu_open = false;
+                Task::none()
+            }
+            Message::SettingsSearchChanged(q) => {
+                self.settings_search = q;
+                Task::none()
             }
             Message::RefreshActiveSource => match self.active_nav.clone() {
+                ActiveNav::Artist { id, name: _ } => {
+                    self.loading = true;
+                    Task::perform(fetch_artist_data(id), move |result| Message::ArtistLoaded {
+                        user_id: id,
+                        result,
+                    })
+                }
                 ActiveNav::Playlist(pid) => {
                     let secret = self
                         .playlists
@@ -2465,6 +2810,9 @@ impl App {
             Message::OpenContextMenu(target) => {
                 self.cancel_queue_drag();
                 self.error_popover_open = false;
+                self.profile_menu_open = false;
+                self.output_device_popover_open = false;
+                self.set_dj_chat_open(false);
                 self.context_menu = Some(ContextMenuState {
                     target,
                     pos: load_cursor_pos(),
@@ -2552,12 +2900,16 @@ impl App {
                     iced::widget::operation::focus(list_filter_id())
                 } else {
                     self.list_filter.clear();
+                    self.main_order_cache.borrow_mut().take();
+                    self.last_main_art_window = None;
                     self.main_scroll_y = 0.0;
                     self.queue_visible_artwork_fetches()
                 }
             }
             Message::ListFilterChanged(val) => {
                 self.list_filter = val;
+                self.main_order_cache.borrow_mut().take();
+                self.last_main_art_window = None;
                 self.main_scroll_y = 0.0;
                 self.queue_visible_artwork_fetches()
             }
@@ -2575,12 +2927,16 @@ impl App {
                         _ => TrackSort::DurationAsc,
                     },
                 };
+                self.main_order_cache.borrow_mut().take();
+                self.last_main_art_window = None;
                 self.main_scroll_y = 0.0;
                 self.queue_visible_artwork_fetches()
             }
             Message::OpenNowPlayingPanel => {
                 self.context_menu = None;
+                self.profile_menu_open = false;
                 self.queue_tab = QueueTab::NowPlaying;
+                self.last_queue_art_window = None;
                 if !self.show_queue {
                     self.show_queue = true;
                     self.right_panel_anim.set_target(1.0);
@@ -2619,6 +2975,8 @@ impl App {
                 self.list_filter.clear();
                 self.list_filter_open = false;
                 self.track_sort = TrackSort::Default;
+                self.main_order_cache.borrow_mut().take();
+                self.last_main_art_window = None;
                 self.main_scroll_y = 0.0;
                 self.view_enter_anim.reset_and_animate(0.0, 1.0);
                 let reset_scroll = iced::widget::operation::scroll_to(
@@ -2631,6 +2989,14 @@ impl App {
                     } else {
                         format!("https://{q}")
                     };
+                    self.profile_menu_open = false;
+                    if self.active_nav != ActiveNav::PasteUrl {
+                        self.nav_back_stack.push(self.active_nav.clone());
+                        if self.nav_back_stack.len() > 32 {
+                            self.nav_back_stack.remove(0);
+                        }
+                        self.nav_forward_stack.clear();
+                    }
                     self.active_nav = ActiveNav::PasteUrl;
                     self.loading = true;
                     Task::batch([
@@ -2649,6 +3015,14 @@ impl App {
                     ])
                 } else {
                     self.search_query = q.clone();
+                    self.profile_menu_open = false;
+                    if self.active_nav != ActiveNav::Search {
+                        self.nav_back_stack.push(self.active_nav.clone());
+                        if self.nav_back_stack.len() > 32 {
+                            self.nav_back_stack.remove(0);
+                        }
+                        self.nav_forward_stack.clear();
+                    }
                     self.active_nav = ActiveNav::Search;
                     self.loading = true;
                     Task::batch([
@@ -2674,6 +3048,8 @@ impl App {
                     Ok(items) => {
                         self.status_line = format!("Found {} tracks", items.len());
                         self.search_results = items;
+                        self.main_order_cache.borrow_mut().take();
+                        self.last_main_art_window = None;
                         self.main_scroll_y = 0.0;
                         return Task::batch([
                             self.ensure_pinned_and_hero_artwork(),
@@ -2691,12 +3067,16 @@ impl App {
                         self.resolved_title = t.title.clone();
                         self.resolved_url = Some(t.permalink_url.clone());
                         self.resolved_tracks = vec![t];
+                        self.main_order_cache.borrow_mut().take();
+                        self.last_main_art_window = None;
                         self.status_line = "Resolved track".to_string();
                     }
                     Ok(ResolvedResource::Playlist(p)) | Ok(ResolvedResource::SystemPlaylist(p)) => {
                         self.resolved_title = p.title.clone();
                         self.resolved_url = Some(p.permalink_url.clone());
                         self.resolved_tracks = p.tracks;
+                        self.main_order_cache.borrow_mut().take();
+                        self.last_main_art_window = None;
                         self.status_line = format!(
                             "Resolved '{}' ({} tracks)",
                             self.resolved_title,
@@ -2704,10 +3084,10 @@ impl App {
                         );
                     }
                     Ok(ResolvedResource::User(u)) => {
-                        self.status_line = format!(
-                            "Resolved user '{}' — paste a track or playlist URL",
-                            u.username
-                        );
+                        return self.update(Message::OpenArtist {
+                            id: u.id,
+                            name: u.username,
+                        });
                     }
                     Err(err) => self.status_line = format!("Resolve error: {err}"),
                 }
@@ -2937,17 +3317,13 @@ impl App {
                     }
                 }
                 let drm_policy = self.effective_shuffle_drm_policy();
-                let prev_round = self.queue.round();
-                let Some(next) = self.queue.advance_next(drm_policy).cloned() else {
+                let Some(next) = self.advance_queue_next_for_mode(drm_policy, true) else {
                     return Task::none();
                 };
-                if self.queue.round() != prev_round {
-                    self.cancel_queue_drag();
-                }
                 self.persist_queue();
                 let mut dj_radio_task = Task::none();
                 if self.dj_radio.is_active() {
-                    dj_radio_task = self.on_dj_radio_track_advanced(&next);
+                    dj_radio_task = self.on_dj_radio_track_advanced(&next, true);
                 } else if self.settings.true_dj_enabled && self.settings.dj_voice_enabled {
                     let now = Instant::now();
                     self.dj_fast_skip_times
@@ -3081,8 +3457,7 @@ impl App {
                     self.queue.update_track(track.clone());
                     let policy = self.effective_shuffle_drm_policy();
                     if !self
-                        .queue
-                        .peek_next_playable(policy)
+                        .peek_next_for_playback(policy)
                         .is_some_and(|n| n.id == track.id)
                     {
                         return Task::none();
@@ -3335,13 +3710,18 @@ impl App {
             Message::ArtworkLoaded {
                 url,
                 bytes,
+                decoded_thumb,
                 dominant_color,
             } => {
                 if let Some(ref data) = bytes {
                     self.maybe_update_companion_artwork_for_url(&url, data);
                 }
-                self.artwork_cache
-                    .mark_finished_with_color(&url, bytes, dominant_color);
+                self.artwork_cache.mark_finished_with_decoded(
+                    &url,
+                    bytes,
+                    decoded_thumb,
+                    dominant_color,
+                );
                 Task::none()
             }
             Message::LyricsLoaded { track_id, result } => {
@@ -4216,79 +4596,27 @@ impl App {
                     self.queue_visible_queue_artwork_fetches(),
                 ])
             }
-            Message::DockDjPressed => {
-                if self.dj_radio.is_active() {
-                    return self.start_or_switch_dj_radio(None, true);
-                }
-                if !self.settings.true_dj_enabled {
-                    self.settings.true_dj_enabled = true;
-                    let moved = self
-                        .queue
-                        .optimize_upcoming_for_dj(self.settings.dj_archetype);
-                    self.invalidate_standby();
-                    self.persist_settings();
-                    self.persist_queue();
-                    if self.settings.dj_voice_enabled {
-                        self.start_dj_voice_sidecar(true);
-                    }
-                    let msg = format!("True DJ ON · {}", self.settings.dj_archetype.label());
-                    self.last_dj_status = Some(format!(
-                        "True DJ ON ({}, reordered {moved} slots)",
-                        self.settings.dj_archetype.label()
-                    ));
-                    self.status_line = msg.clone();
-                    self.show_toast(msg);
-                    return self.maybe_preload_standby();
-                }
-                let next_arch = match self.settings.dj_archetype {
-                    DjArchetype::DeepFlow => DjArchetype::PeakEnergy,
-                    DjArchetype::PeakEnergy => DjArchetype::Discovery,
-                    DjArchetype::Discovery => DjArchetype::Warmup,
-                    DjArchetype::Warmup => DjArchetype::DeepFlow,
-                };
-                self.settings.dj_archetype = next_arch;
-                let moved = self.queue.optimize_upcoming_for_dj(next_arch);
-                self.invalidate_standby();
-                self.persist_settings();
-                self.persist_queue();
-                let toast_msg = format!("Vibe switched · {}", next_arch.label());
-                self.last_dj_status = Some(format!(
-                    "DJ Archetype: {} (reordered {moved})",
-                    next_arch.label()
-                ));
-                self.status_line = toast_msg.clone();
-                self.show_toast(toast_msg);
-                if self.settings.dj_voice_enabled && self.is_playing() {
-                    let cur = self.current_track.clone();
-                    self.trigger_dj_announcement(DjAnnounceReason::VibeSwitch, cur.as_ref());
-                }
-                Task::batch([
-                    self.maybe_preload_standby(),
-                    self.queue_visible_queue_artwork_fetches(),
-                ])
-            }
             Message::DockDjRightPressed => {
-                if self.dj_radio.is_active() {
-                    if self.active_nav == ActiveNav::DjRadio {
-                        return self.update(Message::StopDjRadio);
-                    }
-                    return self.update(Message::SelectNav(ActiveNav::DjRadio));
+                let is_active = self.dj_radio.is_active();
+                self.start_or_switch_dj_radio(None, is_active)
+            }
+            Message::ToggleDjChat => {
+                self.context_menu = None;
+                self.error_popover_open = false;
+                self.profile_menu_open = false;
+                self.output_device_popover_open = false;
+                let open = !self.dj_chat_open;
+                self.set_dj_chat_open(open);
+                if open {
+                    self.refresh_dj_play_stats();
+                    self.refresh_dj_detected_genres();
+                    return self.maybe_preload_playlists_for_dj();
                 }
-                if self.settings.true_dj_enabled {
-                    self.settings.true_dj_enabled = false;
-                    self.persist_settings();
-                    self.cancel_dj_voice_overlay();
-                    self.dj_voice_client.shutdown();
-                    self.dj_voice_status = DjVoiceStatus::Off;
-                    self.dj_pending_cold_open = false;
-                    self.dj_pending_preview = false;
-                    self.dj_last_spoken_line = None;
-                    self.last_dj_status = Some("True DJ OFF".to_string());
-                    self.status_line = "True DJ OFF".to_string();
-                    self.show_toast("True DJ OFF");
-                    return Task::none();
-                }
-                self.update(Message::SelectNav(ActiveNav::Studio))
+                Task::none()
+            }
+            Message::CloseDjChat => {
+                self.set_dj_chat_open(false);
+                Task::none()
             }
             Message::ToggleDjVoiceEnabled => {
                 self.settings.dj_voice_enabled = !self.settings.dj_voice_enabled;
@@ -4460,7 +4788,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::StartDjRadio => self.start_or_switch_dj_radio(None, false),
             Message::StopDjRadio => {
                 self.deactivate_dj_radio();
                 self.cancel_dj_voice_overlay();
@@ -4469,11 +4796,14 @@ impl App {
                 self.show_toast("DJ stopped");
                 Task::none()
             }
-            Message::DjRadioSkipVibe => self.start_or_switch_dj_radio(None, true),
-            Message::DjRadioPickChapter(kind) => self.start_or_switch_dj_radio(Some(kind), true),
+            Message::DjRadioPickChapter(kind) => {
+                self.push_dj_user_message(&kind.display_title());
+                self.start_or_switch_dj_radio(Some(kind), true)
+            }
             Message::ToggleDjRadioDiscovery => {
                 self.settings.dj_radio_include_discovery =
                     !self.settings.dj_radio_include_discovery;
+                self.refresh_dj_detected_genres();
                 self.persist_settings();
                 if self.settings.dj_radio_include_discovery {
                     self.show_toast("SoundCloud Discovery ON");
@@ -4622,19 +4952,107 @@ impl App {
                     if !self.loaded_playlist_order.contains(&pl.id) {
                         self.loaded_playlist_order.push_back(pl.id);
                     }
+                    if matches!(&self.active_nav, ActiveNav::Playlist(active_id) if *active_id == pl.id)
+                    {
+                        self.main_order_cache.borrow_mut().take();
+                        self.last_main_art_window = None;
+                    }
                 }
+                self.refresh_dj_detected_genres();
                 self.queue_visible_queue_artwork_fetches()
             }
-            Message::DjRadioPlaySetTrack(track_id) => {
-                if let Some(pos) = self.queue.order().iter().position(|&id| id == track_id)
-                    && let Some(track) = self.queue.jump_to(pos).cloned()
-                {
+            Message::ToggleDjAutoSkipVoice => {
+                self.settings.dj_auto_skip_voice = !self.settings.dj_auto_skip_voice;
+                self.persist_settings();
+                if self.settings.dj_auto_skip_voice {
                     self.cancel_dj_voice_overlay();
-                    let t_task = self.on_dj_radio_track_advanced(&track);
-                    self.persist_queue();
-                    return Task::batch([t_task, self.start_playing_track(track)]);
+                    self.dj_pending_chapter_announce = None;
+                    self.show_toast("Auto-skip voice ON");
+                } else {
+                    self.show_toast("Auto-skip voice OFF");
                 }
                 Task::none()
+            }
+            Message::DjSkipCurrentVoice => {
+                self.cancel_dj_voice_overlay();
+                Task::none()
+            }
+            Message::DjRadioPromptChanged(val) => {
+                self.dj_prompt_input = val;
+                Task::none()
+            }
+            Message::DjRadioQuickPrompt(q) => {
+                self.dj_prompt_input = q;
+                self.submit_dj_radio_prompt()
+            }
+            Message::DjRadioSubmitPrompt => self.submit_dj_radio_prompt(),
+            Message::DjRadioPromptFetched { query, result } => {
+                let key = query.trim().to_ascii_lowercase();
+                if self
+                    .dj_prompt_fetching
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&query))
+                {
+                    self.dj_prompt_fetching = None;
+                }
+                match result {
+                    Ok(tracks) => {
+                        let mut seen = HashSet::new();
+                        let fresh: Vec<Track> = tracks
+                            .into_iter()
+                            .filter(|t| {
+                                t.id > 0 && !self.queue.is_blocked(t) && seen.insert(t.id)
+                            })
+                            .take(40)
+                            .collect();
+                        let found_any = !fresh.is_empty();
+                        if found_any {
+                            if !self.dj_prompt_discovery.contains_key(&key)
+                                && self.dj_prompt_discovery.len() >= 16
+                            {
+                                let active_key = self
+                                    .dj_radio
+                                    .current_chapter()
+                                    .map(|c| c.kind.key());
+                                if let Some(drop_key) = self
+                                    .dj_prompt_discovery
+                                    .keys()
+                                    .find(|k| {
+                                        active_key.as_deref()
+                                            != Some(format!("prompt:{k}").as_str())
+                                    })
+                                    .cloned()
+                                {
+                                    self.dj_prompt_discovery.remove(&drop_key);
+                                }
+                            }
+                            self.dj_prompt_discovery.insert(key, fresh);
+                        }
+                        let task = self.start_or_switch_dj_radio(
+                            Some(DjChapterKind::CustomPrompt {
+                                query: query.clone(),
+                            }),
+                            true,
+                        );
+                        if !found_any
+                            && !self
+                                .dj_radio
+                                .current_chapter()
+                                .is_some_and(|c| c.kind.key() == format!("prompt:{}", query.trim().to_ascii_lowercase()))
+                        {
+                            self.show_toast(format!("No tracks found for '{query}'"));
+                        }
+                        task
+                    }
+                    Err(err) => {
+                        crate::diagnostics::warn(
+                            "dj-radio",
+                            format!("prompt search failed for '{query}': {err}"),
+                        );
+                        self.show_toast(format!("Could not search for '{query}'"));
+                        Task::none()
+                    }
+                }
             }
             Message::ToggleLiveSync => {
                 self.settings.live_sync_enabled = !self.settings.live_sync_enabled;
@@ -4773,22 +5191,51 @@ impl App {
             }
             Message::ToggleQueuePanel => {
                 self.context_menu = None;
+                self.profile_menu_open = false;
                 self.cancel_queue_drag();
-                self.show_queue = !self.show_queue;
-                self.right_panel_anim
-                    .set_target(if self.show_queue { 1.0 } else { 0.0 });
+                if self.show_queue && self.queue_tab == QueueTab::Queue {
+                    self.show_queue = false;
+                    self.right_panel_anim.set_target(0.0);
+                } else {
+                    self.show_queue = true;
+                    self.queue_tab = QueueTab::Queue;
+                    self.queue_scroll_y = 0.0;
+                    self.right_panel_anim.set_target(1.0);
+                }
                 if self.settings.scripts_enabled || self.companion_server.is_some() {
                     self.push_script_state_and_event(None);
                 }
-                let art_task = self.queue_visible_queue_artwork_fetches();
+                self.queue_visible_queue_artwork_fetches()
+            }
+            Message::ToggleLyricsPanel => {
+                self.context_menu = None;
+                self.profile_menu_open = false;
+                self.cancel_queue_drag();
                 if self.show_queue && self.queue_tab == QueueTab::Lyrics {
-                    return Task::batch([art_task, self.ensure_lyrics_for_current_track()]);
+                    self.show_queue = false;
+                    self.right_panel_anim.set_target(0.0);
+                    if self.settings.scripts_enabled || self.companion_server.is_some() {
+                        self.push_script_state_and_event(None);
+                    }
+                    return Task::none();
                 }
-                art_task
+                self.show_queue = true;
+                self.queue_tab = QueueTab::Lyrics;
+                self.queue_scroll_y = 0.0;
+                self.lyrics_last_active_idx = None;
+                self.right_panel_anim.set_target(1.0);
+                if self.settings.scripts_enabled || self.companion_server.is_some() {
+                    self.push_script_state_and_event(None);
+                }
+                Task::batch([
+                    self.queue_visible_queue_artwork_fetches(),
+                    self.ensure_lyrics_for_current_track(),
+                ])
             }
             Message::SetQueueTab(tab) => {
                 self.cancel_queue_drag();
                 self.queue_tab = tab;
+                self.last_queue_art_window = None;
                 self.queue_scroll_y = 0.0;
                 self.lyrics_last_active_idx = None;
                 let art_task = self.queue_visible_queue_artwork_fetches();
@@ -4824,6 +5271,7 @@ impl App {
             }
             Message::QueueSearchChanged(val) => {
                 self.queue_search = val;
+                self.last_queue_art_window = None;
                 self.queue_scroll_y = 0.0;
                 self.queue_visible_queue_artwork_fetches()
             }
@@ -4895,12 +5343,43 @@ impl App {
                 self.context_menu = None;
                 self.main_scroll_y = vp.absolute_offset().y;
                 self.main_viewport_h = vp.bounds().height.max(120.0);
+                let len = self.displayed_main_tracks().len();
+                let win = compute_visible_window(
+                    len,
+                    TRACK_ROW_HEIGHT,
+                    self.main_scroll_y,
+                    self.main_viewport_h,
+                    OVERSCAN_ROWS + 6,
+                );
+                if self
+                    .last_main_art_window
+                    .as_ref()
+                    .is_some_and(|(nav, s, e)| {
+                        *nav == self.active_nav && *s == win.start && *e == win.end
+                    })
+                {
+                    return Task::none();
+                }
                 self.queue_visible_artwork_fetches()
             }
             Message::QueueListScrolled(vp) => {
                 self.context_menu = None;
                 self.queue_scroll_y = vp.absolute_offset().y;
                 self.queue_viewport_h = vp.bounds().height.max(120.0);
+                if !self.show_queue || self.queue_tab != QueueTab::Queue {
+                    return Task::none();
+                }
+                let len = self.visible_queue().len();
+                let win = compute_visible_window(
+                    len,
+                    QUEUE_ROW_HEIGHT,
+                    self.queue_scroll_y,
+                    self.queue_viewport_h,
+                    OVERSCAN_ROWS + 6,
+                );
+                if self.last_queue_art_window == Some((win.start, win.end)) {
+                    return Task::none();
+                }
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::SelectTheme(mode) => {
@@ -4939,11 +5418,284 @@ impl App {
                 Task::none()
             }
             Message::ToggleGlobalHotkeys => {
+                self.stop_hotkey_recording();
                 self.settings.global_hotkeys_enabled = !self.settings.global_hotkeys_enabled;
                 if let Some(p) = &self.platform {
-                    p.set_hotkeys_enabled(self.settings.global_hotkeys_enabled);
+                    p.update_hotkeys(
+                        self.settings.global_hotkeys_enabled,
+                        self.settings.global_hotkey_bindings.clone(),
+                    );
                 }
                 self.persist_settings();
+                Task::none()
+            }
+            Message::StartRecordingHotkey(action) => {
+                self.recording_hotkey = Some(action);
+                HOTKEY_RECORDING_ACTIVE.store(true, Ordering::Relaxed);
+                if let Some(p) = &self.platform {
+                    p.update_hotkeys(false, self.settings.global_hotkey_bindings.clone());
+                }
+                Task::none()
+            }
+            Message::CancelRecordingHotkey => {
+                self.stop_hotkey_recording();
+                Task::none()
+            }
+            Message::HotkeyKeyCaptured {
+                canonical,
+                cancel,
+                clear,
+            } => {
+                let Some(action) = self.recording_hotkey else {
+                    HOTKEY_RECORDING_ACTIVE.store(false, Ordering::Relaxed);
+                    return Task::none();
+                };
+                if cancel {
+                    self.stop_hotkey_recording();
+                    return Task::none();
+                }
+                if clear {
+                    self.settings.global_hotkey_bindings.set(action, None);
+                    self.hotkey_registration_errors.remove(&action);
+                    self.stop_hotkey_recording();
+                    self.persist_settings();
+                    return Task::none();
+                }
+                if let Some(combo) = canonical {
+                    let norm = combo.to_ascii_lowercase();
+                    let duplicate = HotkeyAction::all().iter().copied().any(|other| {
+                        other != action
+                            && self
+                                .settings
+                                .global_hotkey_bindings
+                                .get(other)
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&norm))
+                    });
+                    if duplicate {
+                        let msg = self.tr().hotkey_conflict_duplicate;
+                        self.stop_hotkey_recording();
+                        self.show_toast(msg);
+                        return Task::none();
+                    }
+                    self.settings
+                        .global_hotkey_bindings
+                        .set(action, Some(combo));
+                    self.hotkey_registration_errors.remove(&action);
+                    self.stop_hotkey_recording();
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+            Message::ClearHotkeyBinding(action) => {
+                self.stop_hotkey_recording();
+                self.settings.global_hotkey_bindings.set(action, None);
+                self.hotkey_registration_errors.remove(&action);
+                if let Some(p) = &self.platform {
+                    p.update_hotkeys(
+                        self.settings.global_hotkeys_enabled,
+                        self.settings.global_hotkey_bindings.clone(),
+                    );
+                }
+                self.persist_settings();
+                Task::none()
+            }
+            Message::ResetDefaultHotkeys => {
+                self.stop_hotkey_recording();
+                self.settings.global_hotkey_bindings = GlobalHotkeyBindings::default();
+                self.hotkey_registration_errors.clear();
+                if let Some(p) = &self.platform {
+                    p.update_hotkeys(
+                        self.settings.global_hotkeys_enabled,
+                        self.settings.global_hotkey_bindings.clone(),
+                    );
+                }
+                self.persist_settings();
+                Task::none()
+            }
+            Message::CycleRepeatMode => {
+                self.settings.repeat_mode = self.settings.repeat_mode.cycle();
+                self.invalidate_standby();
+                self.persist_settings();
+                let toast = match self.settings.repeat_mode {
+                    RepeatMode::Off => self.tr().toast_repeat_off,
+                    RepeatMode::All => self.tr().toast_repeat_all,
+                    RepeatMode::One => self.tr().toast_repeat_one,
+                };
+                self.show_toast(toast);
+                self.maybe_preload_standby()
+            }
+            Message::OpenArtist { id, name } => {
+                if id == 0 {
+                    return Task::none();
+                }
+                self.context_menu = None;
+                self.error_popover_open = false;
+                self.profile_menu_open = false;
+                self.output_device_popover_open = false;
+                self.fullscreen_now_playing = false;
+                self.set_dj_chat_open(false);
+                let nav_task = self.navigate_to(ActiveNav::Artist { id, name }, true);
+                if self.loaded_artists.contains_key(&id) {
+                    return Task::batch([
+                        nav_task,
+                        self.ensure_pinned_and_hero_artwork(),
+                        self.queue_visible_artwork_fetches(),
+                    ]);
+                }
+                self.loading = true;
+                Task::batch([
+                    nav_task,
+                    Task::perform(fetch_artist_data(id), move |result| Message::ArtistLoaded {
+                        user_id: id,
+                        result,
+                    }),
+                ])
+            }
+            Message::ArtistLoaded { user_id, result } => {
+                self.loading = false;
+                match result {
+                    Ok((profile, tracks, playlists)) => {
+                        let artist_name = profile.username.clone();
+                        self.loaded_artist_order.retain(|&aid| aid != user_id);
+                        self.loaded_artist_order.push_back(user_id);
+                        self.loaded_artists.insert(
+                            user_id,
+                            ArtistPageData {
+                                profile,
+                                tracks,
+                                playlists,
+                            },
+                        );
+                        while self.loaded_artists.len() > MAX_LOADED_ARTISTS {
+                            let Some(evict_idx) = self.loaded_artist_order.iter().position(|&aid| {
+                                !matches!(&self.active_nav, ActiveNav::Artist { id, .. } if *id == aid)
+                            }) else {
+                                break;
+                            };
+                            if let Some(old_id) = self.loaded_artist_order.remove(evict_idx) {
+                                self.loaded_artists.remove(&old_id);
+                            } else {
+                                break;
+                            }
+                        }
+                        if matches!(&self.active_nav, ActiveNav::Artist { id, .. } if *id == user_id)
+                        {
+                            if !artist_name.is_empty() {
+                                self.active_nav = ActiveNav::Artist {
+                                    id: user_id,
+                                    name: artist_name,
+                                };
+                            }
+                            self.main_order_cache.borrow_mut().take();
+                            self.last_main_art_window = None;
+                        }
+                        return Task::batch([
+                            self.ensure_pinned_and_hero_artwork(),
+                            self.queue_visible_artwork_fetches(),
+                        ]);
+                    }
+                    Err(err) => {
+                        crate::diagnostics::warn(
+                            "api",
+                            format!("artist fetch id={user_id} failed: {err}"),
+                        );
+                        self.status_line = format!("Artist load error: {err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::StartTrackRadio(seed) => {
+                self.context_menu = None;
+                self.error_popover_open = false;
+                self.profile_menu_open = false;
+                self.output_device_popover_open = false;
+                let msg = self.tr().toast_radio_loading;
+                self.show_toast(msg);
+                let seed_id = seed.id;
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .fetch_related_tracks(seed_id, 40)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::TrackRadioLoaded { seed, result },
+                )
+            }
+            Message::TrackRadioLoaded { seed, result } => {
+                match result {
+                    Ok(related) => {
+                        let mut seen = HashSet::new();
+                        let mut radio_tracks = Vec::with_capacity(related.len() + 1);
+                        seen.insert(seed.id);
+                        radio_tracks.push(seed.clone());
+                        for tr in related {
+                            if tr.id > 0 && !self.queue.is_blocked(&tr) && seen.insert(tr.id) {
+                                radio_tracks.push(tr);
+                            }
+                        }
+                        if radio_tracks.len() <= 1 {
+                            let msg = self.tr().toast_radio_empty;
+                            self.show_toast(msg);
+                            return Task::none();
+                        }
+                        let radio_label = format!("Radio · {}", truncate_chars(&seed.title, 22));
+                        let keep_playing_seed =
+                            self.current_track.as_ref().is_some_and(|c| c.id == seed.id);
+                        self.deactivate_dj_radio();
+                        self.queue.set_shuffle_enabled(false);
+                        self.queue.replace_source(
+                            SourceId::TrackRadio(seed.id),
+                            radio_label,
+                            radio_tracks,
+                            Some(seed.id),
+                        );
+                        self.last_queue_art_window = None;
+                        self.invalidate_standby();
+                        self.persist_queue();
+                        let msg = format!(
+                            "{}: {}",
+                            self.tr().toast_radio_started,
+                            truncate_chars(&seed.title, 26)
+                        );
+                        self.show_toast(msg);
+                        if keep_playing_seed {
+                            return Task::batch([
+                                self.maybe_preload_standby(),
+                                self.queue_visible_queue_artwork_fetches(),
+                            ]);
+                        }
+                        return Task::batch([
+                            self.start_playing_track(seed),
+                            self.queue_visible_queue_artwork_fetches(),
+                        ]);
+                    }
+                    Err(err) => {
+                        crate::diagnostics::warn(
+                            "api",
+                            format!("track radio failed (seed_id={}): {err}", seed.id),
+                        );
+                        let msg = format!("{}: {err}", self.tr().toast_radio_empty);
+                        self.show_toast(msg);
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleOutputDevicePopover => {
+                self.context_menu = None;
+                self.error_popover_open = false;
+                self.profile_menu_open = false;
+                self.set_dj_chat_open(false);
+                self.output_device_popover_open = !self.output_device_popover_open;
+                if self.output_device_popover_open {
+                    self.output_devices = sc_audio::list_output_devices();
+                }
+                Task::none()
+            }
+            Message::CloseOutputDevicePopover => {
+                self.output_device_popover_open = false;
                 Task::none()
             }
             Message::ToggleAutostart => {
@@ -5043,6 +5795,7 @@ impl App {
                 Task::none()
             }
             Message::SelectOutputDevice(dev) => {
+                self.output_device_popover_open = false;
                 crate::diagnostics::record_breadcrumb(format!(
                     "select output device: {}",
                     dev.as_deref().unwrap_or("system default")
@@ -5141,11 +5894,31 @@ impl App {
                     self.cancel_queue_drag();
                     return Task::none();
                 }
+                if self.recording_hotkey.is_some() {
+                    self.stop_hotkey_recording();
+                    return Task::none();
+                }
+                if self.output_device_popover_open {
+                    self.output_device_popover_open = false;
+                    return Task::none();
+                }
                 if self.context_menu.take().is_some() {
                     return Task::none();
                 }
                 if self.error_popover_open {
                     self.error_popover_open = false;
+                    return Task::none();
+                }
+                if self.profile_menu_open {
+                    self.profile_menu_open = false;
+                    return Task::none();
+                }
+                if self.dj_chat_open {
+                    self.set_dj_chat_open(false);
+                    return Task::none();
+                }
+                if self.active_nav == ActiveNav::Settings && !self.settings_search.is_empty() {
+                    self.settings_search.clear();
                     return Task::none();
                 }
                 if self.onboarding_open {
@@ -5161,11 +5934,14 @@ impl App {
                 if self.list_filter_open || !self.list_filter.is_empty() {
                     self.list_filter_open = false;
                     self.list_filter.clear();
+                    self.main_order_cache.borrow_mut().take();
+                    self.last_main_art_window = None;
                     self.main_scroll_y = 0.0;
                     return self.queue_visible_artwork_fetches();
                 }
                 if !self.queue_search.is_empty() {
                     self.queue_search.clear();
+                    self.last_queue_art_window = None;
                     self.queue_scroll_y = 0.0;
                     return self.queue_visible_queue_artwork_fetches();
                 } else {
@@ -5418,6 +6194,7 @@ impl App {
                 Task::none()
             }
             Message::OpenExternalUrl(url) => {
+                self.profile_menu_open = false;
                 if let Err(err) = sc_platform::open_external_url(&url) {
                     crate::diagnostics::warn("platform", format!("open_external_url failed: {err}"));
                     self.status_line = format!("Could not open URL: {err}");
@@ -5458,6 +6235,9 @@ impl App {
             }
             Message::ToggleErrorPopover => {
                 self.context_menu = None;
+                self.profile_menu_open = false;
+                self.output_device_popover_open = false;
+                self.set_dj_chat_open(false);
                 self.error_popover_open = !self.error_popover_open;
                 Task::none()
             }
@@ -5475,6 +6255,8 @@ impl App {
             }
             Message::IgnoreOverlayClick => Task::none(),
             Message::OpenOnboarding => {
+                self.profile_menu_open = false;
+                self.set_dj_chat_open(false);
                 self.onboarding_open = true;
                 self.onboarding_step = OnboardingStep::Appearance;
                 self.onboarding_auth_error = None;
@@ -5986,6 +6768,13 @@ impl App {
                     .unwrap_or_else(|| "SoundCloud True Shuffle".to_string());
                 self.update(Message::OpenActionWindow(url, title))
             }
+            PlatformEvent::HotkeyRegistrationStatus(errors) => {
+                self.hotkey_registration_errors.clear();
+                for (action, err) in errors {
+                    self.hotkey_registration_errors.insert(action, err);
+                }
+                Task::none()
+            }
             PlatformEvent::Quit => self.shutdown_and_exit(),
         }
     }
@@ -6000,10 +6789,28 @@ impl App {
         }
     }
 
+    fn stop_hotkey_recording(&mut self) {
+        if self.recording_hotkey.take().is_some() {
+            HOTKEY_RECORDING_ACTIVE.store(false, Ordering::Relaxed);
+            if let Some(p) = &self.platform {
+                p.update_hotkeys(
+                    self.settings.global_hotkeys_enabled,
+                    self.settings.global_hotkey_bindings.clone(),
+                );
+            }
+        }
+    }
+
     fn shutdown_and_exit(&mut self) -> Task<Message> {
+        self.recording_hotkey = None;
+        HOTKEY_RECORDING_ACTIVE.store(false, Ordering::Relaxed);
         crate::diagnostics::info("shutdown", "shutdown requested");
         crate::diagnostics::flush();
         self.flush_dirty_settings();
+        drop(self.persist_tx.take());
+        if let Some(handle) = self.persist_handle.take() {
+            let _ = handle.join();
+        }
         self.stop_companion_server();
         self.script_manager.shutdown();
         self.pending_script_cmds.clear();
@@ -6013,8 +6820,13 @@ impl App {
         self.drm_deck.shutdown();
         self.engine = None;
         if let Some(st) = &self.storage
-            && let Ok(guard) = st.lock()
+            && let Ok(mut guard) = st.lock()
         {
+            guard
+                .artwork
+                .set_max_bytes(self.settings.artwork_cache_max_mb.saturating_mul(1024 * 1024));
+            let _ = guard.db.save_settings(&self.settings, now_unix());
+            let _ = guard.db.save_queue(&self.queue.to_snapshot(now_unix()));
             let _ = guard.db.checkpoint();
         }
         if let Some(p) = self.platform.take() {
@@ -6065,6 +6877,16 @@ impl App {
         self.dj_pending_cold_open = false;
         self.dj_pending_preview = false;
         self.dj_last_spoken_line = None;
+        self.dj_transcript.clear();
+        self.set_dj_chat_open(false);
+        self.dj_chat_anim.snap(0.0);
+        self.dj_last_transcript_chapter = None;
+        self.dj_detected_genres_cache.clear();
+        self.main_order_cache.borrow_mut().take();
+        self.last_main_art_window = None;
+        self.last_queue_art_window = None;
+        self.dj_prompt_discovery.clear();
+        self.dj_prompt_fetching = None;
         self.playback_api_client = new_playback_api_client();
         self.drm_deck.shutdown();
         self.drm_telemetry = DrmTelemetry::default();
@@ -6099,6 +6921,10 @@ impl App {
         self.dj_playlists_preloaded = false;
         self.loaded_playlists.clear();
         self.loaded_playlist_order.clear();
+        self.loaded_artists.clear();
+        self.loaded_artist_order.clear();
+        self.output_device_popover_open = false;
+        self.stop_hotkey_recording();
         self.script_loading_playlists.clear();
         self.pending_mix_playlists.clear();
         self.pending_mix_autoplay = false;
@@ -6133,6 +6959,10 @@ impl App {
         self.list_filter_open = false;
         self.queue_search.clear();
         self.active_nav = ActiveNav::Likes;
+        self.nav_back_stack.clear();
+        self.nav_forward_stack.clear();
+        self.profile_menu_open = false;
+        self.settings_search.clear();
         self.last_smtc_push = None;
         self.dock_anim.set_target(0.0);
         self.artwork_cache.set_pinned(HashSet::new());
@@ -6197,6 +7027,25 @@ impl App {
         if !self.settings.true_dj_enabled || !self.settings.dj_voice_enabled {
             return;
         }
+        let hour = ((now_unix() / 3600) % 24) as u8;
+        if self.settings.dj_auto_skip_voice && reason != DjAnnounceReason::VoicePreview {
+            let line = self.dj_script_gen.build_line(
+                reason,
+                self.settings.dj_archetype,
+                self.settings.dj_voice_id,
+                track,
+                hour,
+            );
+            self.push_dj_transcript(None, &line.subtitle);
+            if self.settings.scripts_enabled || self.companion_server.is_some() {
+                self.emit_script_event_only(ScriptEvent::DjSpoke {
+                    text: line.subtitle,
+                    voice: self.settings.dj_voice_id.id().to_string(),
+                    track_id: track.map(|t| t.id),
+                });
+            }
+            return;
+        }
         let can_dispatch = matches!(self.dj_voice_status, DjVoiceStatus::Ready { .. })
             || (self.dj_voice_client.is_running()
                 && self.dj_voice_client.has_been_ready()
@@ -6204,7 +7053,6 @@ impl App {
         if !can_dispatch {
             return;
         }
-        let hour = ((now_unix() / 3600) % 24) as u8;
         let line = self.dj_script_gen.build_line(
             reason,
             self.settings.dj_archetype,
@@ -6212,22 +7060,25 @@ impl App {
             track,
             hour,
         );
+        let is_preview = reason == DjAnnounceReason::VoicePreview;
         if let Some(id) = self
             .dj_voice_client
             .request_synthesis(&line.speech_text, self.settings.dj_voice_id)
         {
             self.dj_pending_subtitle = Some((
                 id,
+                None,
                 line.subtitle,
                 self.settings.dj_voice_id.id().to_string(),
                 track.map(|t| t.id),
+                is_preview,
             ));
         }
     }
 
     fn maybe_announce_natural_transition(&mut self, incoming: &Track) {
         if self.dj_radio.is_active() {
-            let _ = self.on_dj_radio_track_advanced(incoming);
+            let _ = self.on_dj_radio_track_advanced(incoming, false);
             return;
         }
         if !self.settings.true_dj_enabled || !self.settings.dj_voice_enabled {
@@ -6426,6 +7277,7 @@ impl App {
     }
 
     fn handle_tick(&mut self) -> Task<Message> {
+        self.anim_now = Instant::now();
         let inner_task = self.handle_tick_inner();
         let script_task = self.tick_scripts();
         let lyrics_task = self.tick_lyrics_autoscroll();
@@ -7925,9 +8777,11 @@ impl App {
                 if let Some(id) = self.dj_voice_client.request_synthesis(&clipped, voice_id) {
                     self.dj_pending_subtitle = Some((
                         id,
+                        None,
                         clipped,
                         voice_id.id().to_string(),
                         self.current_track.as_ref().map(|t| t.id),
+                        false,
                     ));
                 }
                 Task::none()
@@ -8138,10 +8992,18 @@ impl App {
                     self.dj_pending_chapter_announce = None;
                     let cur = self.current_track.clone();
                     self.trigger_dj_announcement(DjAnnounceReason::VoicePreview, cur.as_ref());
-                } else if let Some((chapter, is_skip)) = self.dj_pending_chapter_announce.take() {
+                } else if let Some((chapter, is_skip, is_open, prev_track)) =
+                    self.dj_pending_chapter_announce.take()
+                {
                     self.dj_pending_cold_open = false;
                     let cur = self.current_track.clone();
-                    self.trigger_dj_chapter_announcement(&chapter, is_skip, cur.as_ref());
+                    self.trigger_dj_chapter_announcement(
+                        &chapter,
+                        is_skip,
+                        is_open,
+                        prev_track.as_ref(),
+                        cur.as_ref(),
+                    );
                 } else if self.dj_pending_cold_open {
                     self.dj_pending_cold_open = false;
                     let cur = self.current_track.clone();
@@ -8160,9 +9022,20 @@ impl App {
                     detail: format!("{} ready on device", self.settings.dj_voice_model.subtitle()),
                 };
             }
-            if let Some((pid, subtitle, voice, track_id)) = self.dj_pending_subtitle.take() {
+            let mut clip_is_preview = false;
+            if let Some((pid, back_announce, subtitle, voice, track_id, is_preview)) =
+                self.dj_pending_subtitle.take()
+            {
                 if pid == clip.id {
-                    self.dj_last_spoken_line = Some(subtitle.clone());
+                    clip_is_preview = is_preview;
+                    if is_preview {
+                        let main = subtitle.trim();
+                        if !main.is_empty() {
+                            self.dj_last_spoken_line = Some(main.to_string());
+                        }
+                    } else {
+                        self.push_dj_transcript(back_announce.as_deref(), &subtitle);
+                    }
                     if self.settings.scripts_enabled || self.companion_server.is_some() {
                         self.emit_script_event_only(ScriptEvent::DjSpoke {
                             text: subtitle,
@@ -8171,10 +9044,13 @@ impl App {
                         });
                     }
                 } else {
-                    self.dj_pending_subtitle = Some((pid, subtitle, voice, track_id));
+                    self.dj_pending_subtitle =
+                        Some((pid, back_announce, subtitle, voice, track_id, is_preview));
                 }
             }
-            if let Some(engine) = self.engine.as_mut() {
+            if (!self.settings.dj_auto_skip_voice || self.dj_pending_preview || clip_is_preview)
+                && let Some(engine) = self.engine.as_mut()
+            {
                 let _ = engine.play_voice_overlay(
                     &clip.mono_f32,
                     clip.sample_rate,
@@ -8431,9 +9307,14 @@ impl App {
                     return sync_task;
                 }
                 let policy = self.effective_shuffle_drm_policy();
-                if let Some(next) = self.advance_queue_next(policy) {
+                let cur_id_drm = self.current_track.as_ref().map(|t| t.id);
+                if let Some(next) = self.advance_queue_next_for_mode(policy, false) {
+                    let looping_same =
+                        self.settings.repeat_mode == RepeatMode::One && cur_id_drm == Some(next.id);
                     self.persist_queue();
-                    self.maybe_announce_natural_transition(&next);
+                    if !looping_same {
+                        self.maybe_announce_natural_transition(&next);
+                    }
                     if self.standby_track_id == Some(next.id)
                         && !is_drm_only_track(&next)
                         && self
@@ -8486,7 +9367,7 @@ impl App {
             } else {
                 f64::MAX
             };
-            let peeked_next = self.queue.peek_next_playable(policy).cloned();
+            let peeked_next = self.peek_next_for_playback(policy);
             let has_standby_decoder = self
                 .engine
                 .as_ref()
@@ -8512,13 +9393,16 @@ impl App {
             {
                 let out_gen = self.playback_generation;
                 let expected_id = self.standby_track_id;
+                let cur_id_xf = self.current_track.as_ref().map(|t| t.id);
                 self.crossfade_triggered_for_gen = Some(out_gen);
-                let Some(next) = self.advance_queue_next(policy) else {
+                let Some(next) = self.advance_queue_next_for_mode(policy, false) else {
                     return sync_task;
                 };
                 self.emit_track_ended_if_needed(true, false);
                 self.persist_queue();
-                self.maybe_announce_natural_transition(&next);
+                if !(self.settings.repeat_mode == RepeatMode::One && cur_id_xf == Some(next.id)) {
+                    self.maybe_announce_natural_transition(&next);
+                }
                 let curve = self.settings.crossfade_curve.clone();
                 let swapped = expected_id == Some(next.id)
                     && self
@@ -8923,7 +9807,7 @@ impl App {
         }
 
         let policy = self.effective_shuffle_drm_policy();
-        let peeked_next = self.queue.peek_next_playable(policy).cloned();
+        let peeked_next = self.peek_next_for_playback(policy);
         let has_standby_decoder = self
             .engine
             .as_ref()
@@ -8999,16 +9883,16 @@ impl App {
         {
             let expected_id = self.standby_track_id;
             self.crossfade_triggered_for_gen = Some(self.playback_generation);
-            let prev_round = self.queue.round();
-            let Some(next) = self.queue.advance_next(policy).cloned() else {
+            let Some(next) = self.advance_queue_next_for_mode(policy, false) else {
                 return sync_task;
             };
-            if self.queue.round() != prev_round {
-                self.cancel_queue_drag();
-            }
+            let looping_same =
+                self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
             self.emit_track_ended_if_needed(true, false);
             self.persist_queue();
-            self.maybe_announce_natural_transition(&next);
+            if !looping_same {
+                self.maybe_announce_natural_transition(&next);
+            }
             if expected_id == Some(next.id)
                 && self
                     .engine
@@ -9041,16 +9925,16 @@ impl App {
             let expected_id = self.drm_standby_track_id;
             let expected_cue_gen = self.drm_standby_gen;
             self.crossfade_triggered_for_gen = Some(self.playback_generation);
-            let prev_round = self.queue.round();
-            let Some(next) = self.queue.advance_next(policy).cloned() else {
+            let Some(next) = self.advance_queue_next_for_mode(policy, false) else {
                 return sync_task;
             };
-            if self.queue.round() != prev_round {
-                self.cancel_queue_drag();
-            }
+            let looping_same =
+                self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
             self.emit_track_ended_if_needed(true, false);
             self.persist_queue();
-            self.maybe_announce_natural_transition(&next);
+            if !looping_same {
+                self.maybe_announce_natural_transition(&next);
+            }
             if expected_id == Some(next.id)
                 && self.drm_standby_cued
                 && self.drm_deck.is_running()
@@ -9077,11 +9961,9 @@ impl App {
             return Task::batch([sync_task, self.start_playing_track(next)]);
         } else if should_trigger_native_eof(remaining, dur_secs, decoder_eof_drained) {
             self.emit_track_ended_if_needed(true, false);
-            let prev_round = self.queue.round();
-            if let Some(next) = self.queue.advance_next(policy).cloned() {
-                if self.queue.round() != prev_round {
-                    self.cancel_queue_drag();
-                }
+            if let Some(next) = self.advance_queue_next_for_mode(policy, false) {
+                let looping_same =
+                    self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
                 if !has_dur || remaining > 0.05 {
                     crate::diagnostics::record_breadcrumb(format!(
                         "eof-advance (track_id={})",
@@ -9089,7 +9971,9 @@ impl App {
                     ));
                 }
                 self.persist_queue();
-                self.maybe_announce_natural_transition(&next);
+                if !looping_same {
+                    self.maybe_announce_natural_transition(&next);
+                }
                 if self.standby_track_id == Some(next.id)
                     && has_standby_decoder
                     && !is_drm_only_track(&next)
@@ -9186,6 +10070,25 @@ impl App {
         out
     }
 
+    fn refresh_dj_detected_genres(&mut self) {
+        let playlist_tracks = self.collect_playlist_tracks();
+        let lib = DjRadioLibrary {
+            likes: &self.likes,
+            feed: &self.feed,
+            playlist_tracks: &playlist_tracks,
+            discovery_pool: &self.dj_discovery_pool,
+            genre_discovery: &self.dj_genre_discovery,
+            prompt_discovery: &self.dj_prompt_discovery,
+            discovery_seed: self.dj_discovery_seed_info.clone(),
+            play_stats: &self.dj_play_stats_cache,
+            blocked_tracks: self.queue.blocked_tracks(),
+            blocked_artists: self.queue.blocked_artists(),
+            drm_policy: self.effective_shuffle_drm_policy(),
+            include_discovery: self.settings.dj_radio_include_discovery,
+        };
+        self.dj_detected_genres_cache = DjRadioSession::detected_genres(&lib, 6);
+    }
+
     fn deactivate_dj_radio(&mut self) {
         if self.dj_radio.is_active() {
             self.dj_radio.stop();
@@ -9219,6 +10122,7 @@ impl App {
             playlist_tracks: &playlist_tracks,
             discovery_pool: &self.dj_discovery_pool,
             genre_discovery: &self.dj_genre_discovery,
+            prompt_discovery: &self.dj_prompt_discovery,
             discovery_seed: self.dj_discovery_seed_info.clone(),
             play_stats: &self.dj_play_stats_cache,
             blocked_tracks: self.queue.blocked_tracks(),
@@ -9270,6 +10174,7 @@ impl App {
             playlist_tracks: &playlist_tracks,
             discovery_pool: &self.dj_discovery_pool,
             genre_discovery: &self.dj_genre_discovery,
+            prompt_discovery: &self.dj_prompt_discovery,
             discovery_seed: self.dj_discovery_seed_info.clone(),
             play_stats: &self.dj_play_stats_cache,
             blocked_tracks: self.queue.blocked_tracks(),
@@ -9354,13 +10259,153 @@ impl App {
         )
     }
 
+    fn push_dj_transcript(&mut self, back: Option<&str>, line: &str) {
+        const MAX_DJ_TRANSCRIPT: usize = 32;
+        let now = Instant::now();
+        self.anim_now = now;
+        let current_chapter = self
+            .dj_radio
+            .current_chapter()
+            .map(|c| c.kind.display_title());
+        let mut chapter_tag = None;
+        if let Some(ch_title) = current_chapter
+            && self.dj_last_transcript_chapter.as_deref() != Some(ch_title.as_str())
+        {
+            self.dj_last_transcript_chapter = Some(ch_title.clone());
+            chapter_tag = Some(ch_title);
+        }
+        if let Some(b) = back.map(str::trim).filter(|s| !s.is_empty()) {
+            self.dj_transcript.push_back(DjChatEntry {
+                text: b.to_string(),
+                from_user: false,
+                born_at: now,
+                chapter_tag: chapter_tag.take(),
+            });
+        }
+        let main = line.trim();
+        if !main.is_empty() {
+            self.dj_transcript.push_back(DjChatEntry {
+                text: main.to_string(),
+                from_user: false,
+                born_at: now,
+                chapter_tag,
+            });
+            self.dj_last_spoken_line = Some(main.to_string());
+        }
+        while self.dj_transcript.len() > MAX_DJ_TRANSCRIPT {
+            self.dj_transcript.pop_front();
+        }
+    }
+
+    fn push_dj_user_message(&mut self, prompt: &str) {
+        const MAX_DJ_TRANSCRIPT: usize = 32;
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.anim_now = now;
+        self.dj_transcript.push_back(DjChatEntry {
+            text: trimmed.to_string(),
+            from_user: true,
+            born_at: now,
+            chapter_tag: None,
+        });
+        while self.dj_transcript.len() > MAX_DJ_TRANSCRIPT {
+            self.dj_transcript.pop_front();
+        }
+    }
+
+    fn submit_dj_radio_prompt(&mut self) -> Task<Message> {
+        let raw = std::mem::take(&mut self.dj_prompt_input);
+        let trimmed = raw.trim().to_string();
+        let playlist_tracks = self.collect_playlist_tracks();
+        let lib = DjRadioLibrary {
+            likes: &self.likes,
+            feed: &self.feed,
+            playlist_tracks: &playlist_tracks,
+            discovery_pool: &self.dj_discovery_pool,
+            genre_discovery: &self.dj_genre_discovery,
+            prompt_discovery: &self.dj_prompt_discovery,
+            discovery_seed: self.dj_discovery_seed_info.clone(),
+            play_stats: &self.dj_play_stats_cache,
+            blocked_tracks: self.queue.blocked_tracks(),
+            blocked_artists: self.queue.blocked_artists(),
+            drm_policy: self.effective_shuffle_drm_policy(),
+            include_discovery: self.settings.dj_radio_include_discovery,
+        };
+        let intent = self.dj_radio.interpret_prompt(&trimmed, &lib);
+        drop(lib);
+        if !trimmed.is_empty() {
+            let display = if matches!(intent, DjPromptIntent::AutoPick)
+                && trimmed.eq_ignore_ascii_case("let dj pick")
+            {
+                "Let DJ pick".to_string()
+            } else {
+                trimmed.clone()
+            };
+            self.push_dj_user_message(&display);
+        }
+        match intent {
+            DjPromptIntent::AutoPick => self.start_or_switch_dj_radio(None, true),
+            DjPromptIntent::Chapter(kind) => self.start_or_switch_dj_radio(Some(kind), true),
+            DjPromptIntent::Custom {
+                query,
+                needs_remote_search,
+            } => {
+                if !needs_remote_search {
+                    return self.start_or_switch_dj_radio(
+                        Some(DjChapterKind::CustomPrompt { query }),
+                        true,
+                    );
+                }
+                self.dj_prompt_fetching = Some(query.clone());
+                self.status_line = format!("DJ is digging for \"{query}\"...");
+                self.show_toast(format!("Finding \"{query}\"..."));
+                let q_search = query.clone();
+                Task::perform(
+                    async move {
+                        let mut client = ScClient::new(KeyringCredentialStore::default())
+                            .map_err(|e| e.to_string())?;
+                        client
+                            .search_tracks(&q_search, 25)
+                            .await
+                            .map(|p| p.items)
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::DjRadioPromptFetched { query, result },
+                )
+            }
+        }
+    }
+
     fn trigger_dj_chapter_announcement(
         &mut self,
         chapter: &DjChapterKind,
         is_user_skip: bool,
+        is_session_open: bool,
+        prev_track: Option<&Track>,
         track: Option<&Track>,
     ) {
-        if !self.settings.dj_voice_enabled {
+        let hour = ((now_unix() / 3600) % 24) as u8;
+        let line = self.dj_script_gen.build_chapter_line_with_context(
+            chapter,
+            is_user_skip,
+            is_session_open,
+            self.settings.dj_voice_id,
+            prev_track,
+            track,
+            hour,
+        );
+        if !self.settings.dj_voice_enabled || self.settings.dj_auto_skip_voice {
+            self.push_dj_transcript(line.back_announce.as_deref(), &line.subtitle);
+            if self.settings.scripts_enabled || self.companion_server.is_some() {
+                self.emit_script_event_only(ScriptEvent::DjSpoke {
+                    text: line.subtitle,
+                    voice: self.settings.dj_voice_id.id().to_string(),
+                    track_id: track.map(|t| t.id),
+                });
+            }
             return;
         }
         let can_dispatch = matches!(self.dj_voice_status, DjVoiceStatus::Ready { .. })
@@ -9368,26 +10413,25 @@ impl App {
                 && self.dj_voice_client.has_been_ready()
                 && matches!(self.dj_voice_status, DjVoiceStatus::Downloading { .. }));
         if !can_dispatch {
-            self.dj_pending_chapter_announce = Some((chapter.clone(), is_user_skip));
+            self.dj_pending_chapter_announce = Some((
+                chapter.clone(),
+                is_user_skip,
+                is_session_open,
+                prev_track.cloned(),
+            ));
             return;
         }
-        let hour = ((now_unix() / 3600) % 24) as u8;
-        let line = self.dj_script_gen.build_chapter_line(
-            chapter,
-            is_user_skip,
-            self.settings.dj_voice_id,
-            track,
-            hour,
-        );
         if let Some(id) = self
             .dj_voice_client
             .request_synthesis(&line.speech_text, self.settings.dj_voice_id)
         {
             self.dj_pending_subtitle = Some((
                 id,
+                line.back_announce,
                 line.subtitle,
                 self.settings.dj_voice_id.id().to_string(),
                 track.map(|t| t.id),
+                false,
             ));
         }
     }
@@ -9397,6 +10441,7 @@ impl App {
         requested: Option<DjChapterKind>,
         is_user_skip: bool,
     ) -> Task<Message> {
+        let is_session_open = !self.dj_radio.is_active() && !is_user_skip;
         self.refresh_dj_play_stats();
         if matches!(requested, Some(DjChapterKind::FreshDiscovery { .. }))
             && self.dj_discovery_pool.len() < 2
@@ -9418,6 +10463,7 @@ impl App {
             playlist_tracks: &playlist_tracks,
             discovery_pool: &self.dj_discovery_pool,
             genre_discovery: &self.dj_genre_discovery,
+            prompt_discovery: &self.dj_prompt_discovery,
             discovery_seed: self.dj_discovery_seed_info.clone(),
             play_stats: &self.dj_play_stats_cache,
             blocked_tracks: self.queue.blocked_tracks(),
@@ -9494,7 +10540,13 @@ impl App {
         self.show_toast(label);
 
         let first = primary.tracks[0].clone();
-        self.trigger_dj_chapter_announcement(&primary.kind, is_user_skip, Some(&first));
+        self.trigger_dj_chapter_announcement(
+            &primary.kind,
+            is_user_skip,
+            is_session_open,
+            None,
+            Some(&first),
+        );
         let mut batch = vec![
             self.start_playing_track(first),
             self.maybe_prefetch_dj_discovery(),
@@ -9507,10 +10559,19 @@ impl App {
         Task::batch(batch)
     }
 
-    fn on_dj_radio_track_advanced(&mut self, incoming: &Track) -> Task<Message> {
+    fn on_dj_radio_track_advanced(
+        &mut self,
+        incoming: &Track,
+        is_manual_skip: bool,
+    ) -> Task<Message> {
         if !self.dj_radio.is_active() {
             return Task::none();
         }
+        let prev_track = if !is_manual_skip {
+            self.current_track.clone()
+        } else {
+            None
+        };
         let playlist_tracks = self.collect_playlist_tracks();
         let hour = ((now_unix() / 3600) % 24) as u8;
         let lib = DjRadioLibrary {
@@ -9519,6 +10580,7 @@ impl App {
             playlist_tracks: &playlist_tracks,
             discovery_pool: &self.dj_discovery_pool,
             genre_discovery: &self.dj_genre_discovery,
+            prompt_discovery: &self.dj_prompt_discovery,
             discovery_seed: self.dj_discovery_seed_info.clone(),
             play_stats: &self.dj_play_stats_cache,
             blocked_tracks: self.queue.blocked_tracks(),
@@ -9558,7 +10620,13 @@ impl App {
         self.last_dj_status = Some(label.clone());
         self.status_line = label;
         self.persist_queue();
-        self.trigger_dj_chapter_announcement(&promoted_kind, false, Some(incoming));
+        self.trigger_dj_chapter_announcement(
+            &promoted_kind,
+            is_manual_skip,
+            false,
+            prev_track.as_ref(),
+            Some(incoming),
+        );
         if self.settings.dj_radio_include_discovery && self.dj_discovery_pool.len() < 8 {
             self.dj_discovery_needs_prefetch = true;
         }
@@ -10138,17 +11206,14 @@ impl App {
         {
             return Task::none();
         }
-        let Some(next) = self
-            .queue
-            .peek_next_playable(self.effective_shuffle_drm_policy())
-            .cloned()
-        else {
+        let Some(next) = self.peek_next_for_playback(self.effective_shuffle_drm_policy()) else {
             return Task::none();
         };
         if is_drm_only_track(&next) {
             return Task::none();
         }
-        if self.current_track.as_ref().is_some_and(|c| c.id == next.id)
+        let allow_same_repeat = self.settings.repeat_mode == RepeatMode::One;
+        if (!allow_same_repeat && self.current_track.as_ref().is_some_and(|c| c.id == next.id))
             || self.standby_track_id == Some(next.id)
             || self.standby_failed_for == Some((self.playback_generation, next.id))
         {
@@ -10191,6 +11256,14 @@ impl App {
                     )
                 }
             }
+            ActiveNav::Artist { id, name } => {
+                let tracks = self
+                    .loaded_artists
+                    .get(id)
+                    .map(|a| a.tracks.clone())
+                    .unwrap_or_default();
+                (SourceId::UserTracks(*id), name.clone(), tracks)
+            }
             ActiveNav::Search => (
                 SourceId::Search(self.search_query.clone()),
                 format!("Search: {}", self.search_query),
@@ -10217,6 +11290,11 @@ impl App {
                 .get(pid)
                 .map(|p| p.tracks.as_slice())
                 .unwrap_or(&[]),
+            ActiveNav::Artist { id, .. } => self
+                .loaded_artists
+                .get(id)
+                .map(|a| a.tracks.as_slice())
+                .unwrap_or(&[]),
             ActiveNav::Search => &self.search_results,
             ActiveNav::PasteUrl => &self.resolved_tracks,
         }
@@ -10236,6 +11314,12 @@ impl App {
                 .map(|p| p.permalink_url.clone())
                 .filter(|u| u.starts_with("https://soundcloud.com"))
                 .unwrap_or_else(|| "https://soundcloud.com/you/sets".to_string()),
+            ActiveNav::Artist { id, .. } => self
+                .loaded_artists
+                .get(id)
+                .map(|a| a.profile.permalink_url.clone())
+                .filter(|u| u.starts_with("https://soundcloud.com"))
+                .unwrap_or_else(|| "https://soundcloud.com".to_string()),
             ActiveNav::Search => "https://soundcloud.com/search".to_string(),
             ActiveNav::PasteUrl => self
                 .resolved_url
@@ -10245,37 +11329,67 @@ impl App {
         }
     }
 
-    fn displayed_main_tracks(&self) -> Vec<Track> {
+    fn displayed_main_tracks(&self) -> DisplayedTracks<'_> {
         let source = self.current_source_tracks();
         let needle = self.list_filter.trim().to_lowercase();
-        let mut tracks: Vec<Track> = if needle.is_empty() {
-            source.to_vec()
-        } else {
-            source
-                .iter()
-                .filter(|t| {
-                    t.title.to_lowercase().contains(&needle)
-                        || t.artist_name().to_lowercase().contains(&needle)
-                })
-                .cloned()
-                .collect()
-        };
-        match self.track_sort {
-            TrackSort::Default => {}
-            TrackSort::TitleAsc => {
-                tracks.sort_by_cached_key(|t| t.title.to_lowercase());
-            }
-            TrackSort::TitleDesc => {
-                tracks.sort_by_cached_key(|t| std::cmp::Reverse(t.title.to_lowercase()));
-            }
-            TrackSort::DurationAsc => {
-                tracks.sort_by_key(|t| t.duration);
-            }
-            TrackSort::DurationDesc => {
-                tracks.sort_by_key(|t| std::cmp::Reverse(t.duration));
-            }
+        if needle.is_empty() && self.track_sort == TrackSort::Default {
+            return DisplayedTracks::Slice(source);
         }
-        tracks
+        let source_ptr = source.as_ptr() as usize;
+        let source_len = source.len();
+        let cache_hit = {
+            let guard = self.main_order_cache.borrow();
+            guard.as_ref().is_some_and(|c| {
+                c.nav == self.active_nav
+                    && c.filter == needle
+                    && c.sort == self.track_sort
+                    && c.source_len == source_len
+                    && c.source_ptr == source_ptr
+            })
+        };
+        if !cache_hit {
+            let mut indices: Vec<usize> = if needle.is_empty() {
+                (0..source.len()).collect()
+            } else {
+                source
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        t.title.to_lowercase().contains(&needle)
+                            || t.artist_name().to_lowercase().contains(&needle)
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            match self.track_sort {
+                TrackSort::Default => {}
+                TrackSort::TitleAsc => {
+                    indices.sort_by_cached_key(|&i| source[i].title.to_lowercase());
+                }
+                TrackSort::TitleDesc => {
+                    indices
+                        .sort_by_cached_key(|&i| std::cmp::Reverse(source[i].title.to_lowercase()));
+                }
+                TrackSort::DurationAsc => {
+                    indices.sort_by_key(|&i| source[i].duration);
+                }
+                TrackSort::DurationDesc => {
+                    indices.sort_by_key(|&i| std::cmp::Reverse(source[i].duration));
+                }
+            }
+            *self.main_order_cache.borrow_mut() = Some(MainOrderCache {
+                nav: self.active_nav.clone(),
+                filter: needle,
+                sort: self.track_sort,
+                source_len,
+                source_ptr,
+                indices,
+            });
+        }
+        let indices = std::cell::Ref::map(self.main_order_cache.borrow(), |opt| {
+            opt.as_ref().map(|c| c.indices.as_slice()).unwrap_or(&[])
+        });
+        DisplayedTracks::Indexed { source, indices }
     }
 
     fn queue_stats_artwork_fetches(&mut self) -> Task<Message> {
@@ -10295,18 +11409,22 @@ impl App {
     }
 
     fn queue_visible_artwork_fetches(&mut self) -> Task<Message> {
-        let tracks = self.displayed_main_tracks();
-        let win = compute_visible_window(
-            tracks.len(),
-            TRACK_ROW_HEIGHT,
-            self.main_scroll_y,
-            self.main_viewport_h,
-            OVERSCAN_ROWS + 6,
-        );
-        let raw_urls: Vec<String> = tracks[win.start..win.end]
-            .iter()
-            .filter_map(|t| t.effective_artwork_url().map(str::to_string))
-            .collect();
+        let (win, raw_urls) = {
+            let tracks = self.displayed_main_tracks();
+            let win = compute_visible_window(
+                tracks.len(),
+                TRACK_ROW_HEIGHT,
+                self.main_scroll_y,
+                self.main_viewport_h,
+                OVERSCAN_ROWS + 6,
+            );
+            let raw_urls: Vec<String> = tracks
+                .iter_range(win.start, win.end)
+                .filter_map(|t| t.effective_artwork_url().map(str::to_string))
+                .collect();
+            (win, raw_urls)
+        };
+        self.last_main_art_window = Some((self.active_nav.clone(), win.start, win.end));
         let mut tasks = Vec::new();
         for raw in raw_urls {
             tasks.push(self.fetch_artwork_if_needed(Some(&raw), false));
@@ -10314,19 +11432,29 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn visible_queue_indices(&self) -> Vec<usize> {
-        let filtered = self.queue.filtered_indices(&self.queue_search);
-        if self.queue_search.trim().is_empty()
-            && self.current_track.is_some()
-            && let Some(ci) = self.queue.current_index()
-        {
-            return if self.queue.is_current_removed() {
-                filtered.into_iter().filter(|&idx| idx >= ci).collect()
+    fn visible_queue(&self) -> VisibleQueue {
+        if self.queue_search.trim().is_empty() {
+            let end = self.queue.len();
+            let start = if self.current_track.is_some()
+                && let Some(ci) = self.queue.current_index()
+            {
+                if self.queue.is_current_removed() {
+                    ci.min(end)
+                } else {
+                    ci.saturating_add(1).min(end)
+                }
             } else {
-                filtered.into_iter().filter(|&idx| idx > ci).collect()
+                0
             };
+            VisibleQueue::Range { start, end }
+        } else {
+            VisibleQueue::Filtered(self.queue.filtered_indices(&self.queue_search))
         }
-        filtered
+    }
+
+    #[cfg(test)]
+    fn visible_queue_indices(&self) -> Vec<usize> {
+        self.visible_queue().into_vec()
     }
 
     fn queue_min_movable(&self) -> usize {
@@ -10349,6 +11477,28 @@ impl App {
         self.queue_drag_from = None;
         self.queue_drag_over = None;
         self.queue_drag_track_id = None;
+    }
+
+    fn peek_next_for_playback(&self, policy: DrmPolicy) -> Option<Track> {
+        self.queue
+            .peek_next_playable_with_repeat(policy, self.settings.repeat_mode)
+            .cloned()
+    }
+
+    fn advance_queue_next_for_mode(
+        &mut self,
+        policy: DrmPolicy,
+        user_initiated: bool,
+    ) -> Option<Track> {
+        let prev_round = self.queue.round();
+        let next = self
+            .queue
+            .advance_next_with_repeat(policy, self.settings.repeat_mode, user_initiated)
+            .cloned();
+        if self.queue.round() != prev_round {
+            self.cancel_queue_drag();
+        }
+        next
     }
 
     fn advance_queue_next(&mut self, policy: DrmPolicy) -> Option<Track> {
@@ -10427,23 +11577,27 @@ impl App {
         }
         match self.queue_tab {
             QueueTab::Queue => {
-                let indices = self.visible_queue_indices();
-                let win = compute_visible_window(
-                    indices.len(),
-                    QUEUE_ROW_HEIGHT,
-                    self.queue_scroll_y,
-                    self.queue_viewport_h,
-                    OVERSCAN_ROWS + 6,
-                );
-                let raw_urls: Vec<String> = indices[win.start..win.end]
-                    .iter()
-                    .filter_map(|&qi| {
-                        self.queue
-                            .track_at(qi)
-                            .and_then(|t| t.effective_artwork_url())
-                            .map(str::to_string)
-                    })
-                    .collect();
+                let (win, raw_urls) = {
+                    let indices = self.visible_queue();
+                    let win = compute_visible_window(
+                        indices.len(),
+                        QUEUE_ROW_HEIGHT,
+                        self.queue_scroll_y,
+                        self.queue_viewport_h,
+                        OVERSCAN_ROWS + 6,
+                    );
+                    let raw_urls: Vec<String> = indices
+                        .iter_range(win.start, win.end)
+                        .filter_map(|qi| {
+                            self.queue
+                                .track_at(qi)
+                                .and_then(|t| t.effective_artwork_url())
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    (win, raw_urls)
+                };
+                self.last_queue_art_window = Some((win.start, win.end));
                 let mut tasks = Vec::new();
                 for raw in raw_urls {
                     tasks.push(self.fetch_artwork_if_needed(Some(&raw), false));
@@ -10481,10 +11635,8 @@ impl App {
                     tasks.push(self.fetch_large_artwork_if_needed(Some(&raw), false));
                 }
                 if let Some(raw) = self
-                    .queue
-                    .peek_next_playable(self.effective_shuffle_drm_policy())
-                    .and_then(|t| t.effective_artwork_url())
-                    .map(str::to_string)
+                    .peek_next_for_playback(self.effective_shuffle_drm_policy())
+                    .and_then(|t| t.effective_artwork_url().map(str::to_string))
                 {
                     tasks.push(self.fetch_artwork_if_needed(Some(&raw), false));
                 }
@@ -10539,6 +11691,11 @@ impl App {
                         .and_then(|p| playlist_cover_url(p, None))
                 })
                 .map(str::to_string),
+            ActiveNav::Artist { id, .. } => self
+                .loaded_artists
+                .get(id)
+                .and_then(|a| a.profile.avatar_url.as_deref())
+                .map(str::to_string),
             ActiveNav::Likes => None,
             _ => self
                 .current_source_tracks()
@@ -10582,6 +11739,11 @@ impl App {
                 break;
             }
         }
+        if matches!(&self.active_nav, ActiveNav::Playlist(active_id) if *active_id == pid) {
+            self.main_order_cache.borrow_mut().take();
+            self.last_main_art_window = None;
+        }
+        self.refresh_dj_detected_genres();
     }
 
     fn pin_current_track_artwork(&mut self, raw_url: Option<&str>) {
@@ -10605,7 +11767,7 @@ impl App {
             return Task::none();
         }
         let fallbacks = artwork_fallback_urls(raw, false);
-        fetch_artwork_task(self.http.clone(), self.storage.clone(), key, fallbacks)
+        fetch_artwork_task(self.http.clone(), self.storage.clone(), key, fallbacks, false)
     }
 
     fn fetch_large_artwork_if_needed(&mut self, raw_url: Option<&str>, pin: bool) -> Task<Message> {
@@ -10620,7 +11782,7 @@ impl App {
             return Task::none();
         }
         let fallbacks = artwork_fallback_urls(raw, true);
-        fetch_artwork_task(self.http.clone(), self.storage.clone(), key, fallbacks)
+        fetch_artwork_task(self.http.clone(), self.storage.clone(), key, fallbacks, true)
     }
 
     fn mark_settings_dirty(&mut self) {
@@ -10634,20 +11796,64 @@ impl App {
     }
 
     fn persist_settings(&self) {
+        let max_artwork_bytes = self.settings.artwork_cache_max_mb.saturating_mul(1024 * 1024);
+        let op = PersistOp::Settings {
+            settings: Box::new(self.settings.clone()),
+            max_artwork_bytes,
+            now_unix: now_unix(),
+        };
+        if let Some(tx) = &self.persist_tx {
+            match tx.send(op) {
+                Ok(()) => return,
+                Err(err) => {
+                    let PersistOp::Settings {
+                        settings,
+                        max_artwork_bytes,
+                        now_unix,
+                    } = err.0
+                    else {
+                        unreachable!();
+                    };
+                    if let Some(storage) = &self.storage
+                        && let Ok(mut st) = storage.lock()
+                    {
+                        st.artwork.set_max_bytes(max_artwork_bytes);
+                        let _ = st.db.save_settings(&settings, now_unix);
+                    }
+                    return;
+                }
+            }
+        }
         if let Some(storage) = &self.storage
             && let Ok(mut st) = storage.lock()
         {
-            st.artwork
-                .set_max_bytes(self.settings.artwork_cache_max_mb.saturating_mul(1024 * 1024));
+            st.artwork.set_max_bytes(max_artwork_bytes);
             let _ = st.db.save_settings(&self.settings, now_unix());
         }
     }
 
     fn persist_queue(&self) {
+        let snapshot = self.queue.to_snapshot(now_unix());
+        if let Some(tx) = &self.persist_tx {
+            match tx.send(PersistOp::Queue(snapshot)) {
+                Ok(()) => return,
+                Err(err) => {
+                    let PersistOp::Queue(snapshot) = err.0 else {
+                        unreachable!();
+                    };
+                    if let Some(storage) = &self.storage
+                        && let Ok(st) = storage.lock()
+                    {
+                        let _ = st.db.save_queue(&snapshot);
+                    }
+                    return;
+                }
+            }
+        }
         if let Some(storage) = &self.storage
             && let Ok(st) = storage.lock()
         {
-            let _ = st.db.save_queue(&self.queue.to_snapshot(now_unix()));
+            let _ = st.db.save_queue(&snapshot);
         }
     }
 
@@ -10657,11 +11863,11 @@ impl App {
         let sidebar_t = self.sidebar_anim.value();
         let right_t = self.right_panel_anim.value();
         let expanded_sidebar_w = if w < 1040.0 {
-            196.0
+            210.0
         } else if w < 1440.0 {
-            214.0
-        } else {
             228.0
+        } else {
+            244.0
         };
         let sidebar_w = COLLAPSED_SIDEBAR_W + (expanded_sidebar_w - COLLAPSED_SIDEBAR_W) * sidebar_t;
         let right_panel_w: f32 = if w < 1080.0 {
@@ -10680,17 +11886,16 @@ impl App {
             32.0
         };
         let hero_cover_sz = if main_stage_w < 640.0 {
-            96.0
+            104.0
         } else if main_stage_w < 860.0 {
-            116.0
+            124.0
         } else {
-            128.0
+            140.0
         };
         let now_playing_art = (right_panel_w - 32.0)
             .min((h - 340.0).max(150.0))
             .clamp(150.0, 248.0);
         let omnibar_w = (w * 0.23).clamp(180.0, 320.0);
-        let show_titlebar_crumb = w >= 1040.0;
         let dock_left_w = (w * 0.22).clamp(200.0, 286.0);
         let vol_slider_w = if w < 1040.0 {
             64.0
@@ -10705,14 +11910,13 @@ impl App {
             right_panel_w,
             now_playing_art,
             omnibar_w,
-            show_titlebar_crumb,
             dock_left_w,
             vol_slider_w,
             hero_cover_sz,
             main_pad_x,
-            track_text_px: (main_stage_w - main_pad_x * 2.0 - 166.0).max(150.0),
+            track_text_px: (main_stage_w - main_pad_x * 2.0 - 170.0).max(150.0),
             hero_text_px: (main_stage_w - main_pad_x * 2.0 - hero_cover_sz - 34.0).max(180.0),
-            sidebar_text_px: (expanded_sidebar_w - 38.0 - 40.0).max(88.0),
+            sidebar_text_px: (expanded_sidebar_w - 46.0 - 40.0).max(88.0),
             dock_text_px: (dock_left_w - 96.0).max(80.0),
             queue_text_px: (right_panel_w - 118.0).max(96.0),
             now_playing_text_px: (right_panel_w - 86.0).max(96.0),
@@ -10725,7 +11929,6 @@ impl App {
         }
         let m = self.layout_metrics();
         let main_area = match self.active_nav {
-            ActiveNav::DjRadio => self.view_dj_radio(),
             ActiveNav::Studio => self.view_studio(),
             ActiveNav::Stats => self.view_stats(),
             ActiveNav::Settings => self.view_settings(),
@@ -10755,7 +11958,9 @@ impl App {
             .height(Length::Fill)
             .clip(matches!(
                 layout,
-                theme::ThemeLayout::LiquidGlass | theme::ThemeLayout::Spotify
+                theme::ThemeLayout::LiquidGlass
+                    | theme::ThemeLayout::Spotify
+                    | theme::ThemeLayout::StudioMatte
             ))
             .style(theme::main_stage_surface);
 
@@ -10782,7 +11987,7 @@ impl App {
                         .height(Length::Fill),
                 ];
                 if dock_t > 0.01 {
-                    let dock_height = (72.0 * dock_t).max(1.0);
+                    let dock_height = (76.0 * dock_t).max(1.0);
                     let dock_content: Element<'_, Message> = if dock_t >= 0.45 {
                         self.view_player_bar(dock_height)
                     } else {
@@ -10845,7 +12050,7 @@ impl App {
                         .height(Length::Fill),
                 ];
                 if dock_t > 0.01 {
-                    let dock_height = (72.0 * dock_t).max(1.0);
+                    let dock_height = (76.0 * dock_t).max(1.0);
                     let dock_content: Element<'_, Message> = if dock_t >= 0.45 {
                         self.view_player_bar(dock_height)
                     } else {
@@ -10858,29 +12063,25 @@ impl App {
                 col
             }
             theme::ThemeLayout::StudioMatte => {
-                let mut upper = row![
-                    self.view_sidebar(),
-                    container(Space::new().width(1).height(Length::Fill))
-                        .style(theme::hairline_divider),
-                    center_stage,
-                ]
-                .spacing(0);
+                let mut upper = row![self.view_sidebar(), center_stage].spacing(6);
                 if right_t > 0.01 {
                     upper = upper
-                        .push(
-                            container(Space::new().width(1).height(Length::Fill))
-                                .style(theme::hairline_divider),
-                        )
                         .push(self.view_queue_panel(m.right_panel_w * right_t, right_t >= 0.25));
                 }
                 let mut col = column![
                     self.view_title_bar(),
-                    container(Space::new().height(1).width(Length::Fill))
-                        .style(theme::hairline_divider),
-                    container(upper).width(Length::Fill).height(Length::Fill),
+                    container(upper)
+                        .padding(iced::Padding {
+                            top: 2.0,
+                            right: 6.0,
+                            bottom: 6.0,
+                            left: 6.0,
+                        })
+                        .width(Length::Fill)
+                        .height(Length::Fill),
                 ];
                 if dock_t > 0.01 {
-                    let dock_height = (72.0 * dock_t).max(1.0);
+                    let dock_height = (76.0 * dock_t).max(1.0);
                     let dock_content: Element<'_, Message> = if dock_t >= 0.45 {
                         self.view_player_bar(dock_height)
                     } else {
@@ -10888,12 +12089,7 @@ impl App {
                             .style(theme::floating_dock)
                             .into()
                     };
-                    col = col
-                        .push(
-                            container(Space::new().height(1).width(Length::Fill))
-                                .style(theme::hairline_divider),
-                        )
-                        .push(dock_content);
+                    col = col.push(dock_content);
                 }
                 col
             }
@@ -10910,6 +12106,9 @@ impl App {
             .then(|| self.view_fullscreen_now_playing());
         let onboarding_overlay = self.view_onboarding();
         let error_popover = self.view_error_popover();
+        let profile_menu = self.view_profile_menu();
+        let output_device_popover = self.view_output_device_popover();
+        let dj_chat_popover = self.view_dj_chat_popover();
         let toast_overlay = self.view_toast();
         let ctx_menu = self.view_context_menu();
 
@@ -10923,6 +12122,15 @@ impl App {
             }
             if let Some(ep) = error_popover {
                 s = s.push(ep);
+            }
+            if let Some(pm) = profile_menu {
+                s = s.push(pm);
+            }
+            if let Some(od) = output_device_popover {
+                s = s.push(od);
+            }
+            if let Some(dj) = dj_chat_popover {
+                s = s.push(dj);
             }
             if let Some(t) = toast_overlay {
                 s = s.push(t);
@@ -11015,6 +12223,15 @@ impl App {
         s = s.push(resize_overlay);
         if let Some(ep) = error_popover {
             s = s.push(ep);
+        }
+        if let Some(pm) = profile_menu {
+            s = s.push(pm);
+        }
+        if let Some(od) = output_device_popover {
+            s = s.push(od);
+        }
+        if let Some(dj) = dj_chat_popover {
+            s = s.push(dj);
         }
         if let Some(t) = toast_overlay {
             s = s.push(t);
@@ -11202,7 +12419,29 @@ impl App {
                     Some(Message::PlayNextTrack(track.clone())),
                     false,
                 ));
-                items_count += 2;
+                menu_col = menu_col.push(make_item(
+                    p,
+                    item_h,
+                    u_icon(UiIconKind::Radio, p.text_muted),
+                    t.ctx_start_track_radio,
+                    Some(Message::StartTrackRadio(track.clone())),
+                    false,
+                ));
+                items_count += 3;
+                if let Some(artist) = track.user.as_ref().filter(|u| u.id > 0) {
+                    menu_col = menu_col.push(make_item(
+                        p,
+                        item_h,
+                        u_icon(UiIconKind::UserArtist, p.text_muted),
+                        t.ctx_go_to_artist,
+                        Some(Message::OpenArtist {
+                            id: artist.id,
+                            name: artist.username.clone(),
+                        }),
+                        false,
+                    ));
+                    items_count += 1;
+                }
                 menu_col = push_divider(menu_col, &mut divs_count);
                 menu_col = menu_col.push(make_item(
                     p,
@@ -11297,7 +12536,29 @@ impl App {
                     can_down.then(|| Message::MoveQueueItem(*index, index + 1)),
                     false,
                 ));
-                items_count += 3;
+                menu_col = menu_col.push(make_item(
+                    p,
+                    item_h,
+                    u_icon(UiIconKind::Radio, p.text_muted),
+                    t.ctx_start_track_radio,
+                    Some(Message::StartTrackRadio(track.clone())),
+                    false,
+                ));
+                items_count += 4;
+                if let Some(artist) = track.user.as_ref().filter(|u| u.id > 0) {
+                    menu_col = menu_col.push(make_item(
+                        p,
+                        item_h,
+                        u_icon(UiIconKind::UserArtist, p.text_muted),
+                        t.ctx_go_to_artist,
+                        Some(Message::OpenArtist {
+                            id: artist.id,
+                            name: artist.username.clone(),
+                        }),
+                        false,
+                    ));
+                    items_count += 1;
+                }
                 menu_col = push_divider(menu_col, &mut divs_count);
                 menu_col = menu_col.push(make_item(
                     p,
@@ -11377,7 +12638,29 @@ impl App {
                     Some(Message::PlayNextTrack(track.clone())),
                     false,
                 ));
-                items_count += 2;
+                menu_col = menu_col.push(make_item(
+                    p,
+                    item_h,
+                    u_icon(UiIconKind::Radio, p.text_muted),
+                    t.ctx_start_track_radio,
+                    Some(Message::StartTrackRadio(track.clone())),
+                    false,
+                ));
+                items_count += 3;
+                if let Some(artist) = track.user.as_ref().filter(|u| u.id > 0) {
+                    menu_col = menu_col.push(make_item(
+                        p,
+                        item_h,
+                        u_icon(UiIconKind::UserArtist, p.text_muted),
+                        t.ctx_go_to_artist,
+                        Some(Message::OpenArtist {
+                            id: artist.id,
+                            name: artist.username.clone(),
+                        }),
+                        false,
+                    ));
+                    items_count += 1;
+                }
                 menu_col = push_divider(menu_col, &mut divs_count);
                 menu_col = menu_col.push(make_item(
                     p,
@@ -11757,7 +13040,7 @@ impl App {
             if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic {
                 55.0
             } else {
-                43.0
+                49.0
             };
         let popover = container(card)
             .width(Length::Fill)
@@ -11772,6 +13055,1184 @@ impl App {
             });
 
         Some(stack![backdrop, popover].into())
+    }
+
+    fn view_profile_menu(&self) -> Option<Element<'_, Message>> {
+        if !self.profile_menu_open {
+            return None;
+        }
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let menu_w = 236.0_f32;
+        let item_h = 34.0_f32;
+
+        let make_divider = || {
+            container(
+                container(Space::new().height(1).width(Length::Fill))
+                    .style(theme::hairline_divider),
+            )
+            .padding([4, 8])
+            .width(Length::Fill)
+        };
+
+        fn make_item<'a>(
+            p: theme::ThemePalette,
+            item_h: f32,
+            icon: Element<'a, Message>,
+            label: &'static str,
+            hint: Option<&'static str>,
+            msg: Message,
+        ) -> Element<'a, Message> {
+            let mut row_el = row![
+                container(icon)
+                    .width(Length::Fixed(18.0))
+                    .align_x(Alignment::Center),
+                text(label)
+                    .size(12)
+                    .font(FONT_MEDIUM)
+                    .color(p.text_primary)
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+            ]
+            .spacing(10)
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+            if let Some(h) = hint {
+                row_el = row_el.push(
+                    text(h)
+                        .size(10)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
+                );
+            }
+            button(row_el)
+                .on_press(msg)
+                .style(move |th, s| theme::btn_context_menu_item(th, false, s))
+                .padding([0, 10])
+                .height(Length::Fixed(item_h))
+                .width(Length::Fill)
+                .into()
+        }
+
+        let (hdr_title, hdr_sub) = if let Some(me) = &self.me {
+            (me.username.clone(), "SoundCloud".to_string())
+        } else {
+            (t.account_sign_in_title.to_string(), "True Shuffle".to_string())
+        };
+        let header = container(
+            column![
+                text(truncate_chars(&hdr_title, 26))
+                    .size(12)
+                    .font(FONT_SEMIBOLD)
+                    .color(p.text_primary)
+                    .wrapping(text::Wrapping::None),
+                text(hdr_sub).size(10).color(p.text_muted),
+            ]
+            .spacing(2),
+        )
+        .padding([10, 12])
+        .width(Length::Fill);
+
+        let settings_hint = if cfg!(target_os = "macos") {
+            "⌘,"
+        } else {
+            "Ctrl+P"
+        };
+
+        let mut menu_col = column![header, make_divider()].spacing(0).width(Length::Fill);
+        if let Some(me) = &self.me {
+            let profile_url = if me.permalink_url.starts_with("https://soundcloud.com")
+                || me.permalink_url.starts_with("https://www.soundcloud.com")
+            {
+                me.permalink_url.clone()
+            } else {
+                "https://soundcloud.com/you".to_string()
+            };
+            menu_col = menu_col.push(make_item(
+                p,
+                item_h,
+                canvas(UiIcon {
+                    kind: UiIconKind::ExternalLink,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.menu_account_profile,
+                None,
+                Message::OpenExternalUrl(profile_url),
+            ));
+        }
+        menu_col = menu_col
+            .push(make_item(
+                p,
+                item_h,
+                canvas(NavIcon {
+                    kind: NavIconKind::Stats,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.nav_stats,
+                None,
+                Message::SelectNav(ActiveNav::Stats),
+            ))
+            .push(make_item(
+                p,
+                item_h,
+                canvas(NavIcon {
+                    kind: NavIconKind::Studio,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.nav_studio,
+                None,
+                Message::SelectNav(ActiveNav::Studio),
+            ))
+            .push(make_item(
+                p,
+                item_h,
+                canvas(UiIcon {
+                    kind: UiIconKind::Refresh,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.lbl_setup_wizard,
+                None,
+                Message::OpenOnboarding,
+            ))
+            .push(make_item(
+                p,
+                item_h,
+                canvas(NavIcon {
+                    kind: NavIconKind::Settings,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.nav_settings,
+                Some(settings_hint),
+                Message::SelectNav(ActiveNav::Settings),
+            ))
+            .push(make_divider());
+
+        if self.me.is_some() {
+            menu_col = menu_col.push(make_item(
+                p,
+                item_h,
+                canvas(UiIcon {
+                    kind: UiIconKind::SignOut,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.btn_sign_out,
+                None,
+                Message::SignOutPressed,
+            ));
+        } else {
+            menu_col = menu_col.push(make_item(
+                p,
+                item_h,
+                canvas(UiIcon {
+                    kind: UiIconKind::User,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .into(),
+                t.btn_sign_in,
+                None,
+                Message::SignInPressed,
+            ));
+        }
+
+        let card = mouse_area(
+            container(menu_col.padding(iced::Padding {
+                top: 0.0,
+                right: 4.0,
+                bottom: 6.0,
+                left: 4.0,
+            }))
+            .width(Length::Fixed(menu_w))
+            .style(theme::context_menu_surface),
+        )
+        .on_press(Message::IgnoreOverlayClick);
+
+        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::CloseProfileMenu)
+            .on_right_press(Message::CloseProfileMenu);
+
+        let top_chrome_h =
+            if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic {
+                55.0
+            } else {
+                49.0
+            };
+        let popover = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .padding(iced::Padding {
+                top: top_chrome_h + 5.0,
+                right: 126.0,
+                bottom: 14.0,
+                left: 14.0,
+            });
+
+        Some(stack![backdrop, popover].into())
+    }
+
+    fn view_dj_chat_popover(&self) -> Option<Element<'_, Message>> {
+        let open_t = self.dj_chat_anim.value();
+        if !self.dj_chat_open && open_t <= 0.03 {
+            return None;
+        }
+        let alpha = open_t.clamp(0.0, 1.0);
+        let slide_px = (1.0 - open_t) * 26.0;
+        let phase = self
+            .anim_now
+            .saturating_duration_since(self.app_started_at)
+            .as_secs_f32();
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let layout = theme::theme_layout(self.settings.theme);
+        let dj_active = self.dj_radio.is_active();
+        let cur_chapter = self.dj_radio.current_chapter();
+        let voice_playing = self.is_dj_voice_speaking();
+        let is_typing = self.is_dj_typing();
+        let card_w = 396.0_f32.min((self.window_size.width - 28.0).max(280.0));
+        let card_h = (self.window_size.height - 150.0).clamp(380.0, 540.0);
+        let header_title_color = if p.is_light {
+            iced::Color { a: alpha, ..p.text_primary }
+        } else {
+            iced::Color::from_rgba(1.0, 1.0, 1.0, alpha)
+        };
+        let header_muted_color = if p.is_light {
+            iced::Color { a: p.text_muted.a * alpha, ..p.text_muted }
+        } else {
+            iced::Color::from_rgba(1.0, 1.0, 1.0, 0.70 * alpha)
+        };
+
+        let host = self.settings.dj_voice_id.host_name();
+        let subtitle = if let Some(ch) = cur_chapter {
+            truncate_chars(&ch.kind.display_title(), 26)
+        } else {
+            format!("{host} · Ready")
+        };
+        let title_col = column![
+            text("True DJ")
+                .size(14)
+                .font(FONT_BOLD)
+                .color(header_title_color)
+                .wrapping(text::Wrapping::None),
+            text(subtitle)
+                .size(10.5)
+                .font(FONT_MEDIUM)
+                .color(header_muted_color)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(1);
+
+        let mut header_row = row![
+            canvas(DjOrbIcon {
+                active: dj_active,
+                speaking: voice_playing,
+                phase,
+                alpha,
+            })
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(28.0)),
+            title_col,
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if voice_playing {
+            header_row = header_row.push(
+                button(
+                    text(t.dj_radio_skip_voice_now)
+                        .size(10)
+                        .font(FONT_SEMIBOLD)
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::DjSkipCurrentVoice)
+                .style(move |th, s| theme::btn_dj_chip(th, false, s, alpha))
+                .padding([4, 9]),
+            );
+        }
+        header_row = header_row
+            .push(
+                text(t.dj_radio_auto_skip_voice)
+                    .size(11)
+                    .font(FONT_MEDIUM)
+                    .color(header_muted_color)
+                    .wrapping(text::Wrapping::None),
+            )
+            .push(
+                toggler(self.settings.dj_auto_skip_voice)
+                    .on_toggle(|_| Message::ToggleDjAutoSkipVoice)
+                    .size(16.0)
+                    .style(move |th, s| theme::dj_chat_toggler(th, s, alpha)),
+            )
+            .push(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::ChevronDown,
+                        color: header_muted_color,
+                    })
+                    .width(Length::Fixed(14.0))
+                    .height(Length::Fixed(14.0)),
+                )
+                .on_press(Message::CloseDjChat)
+                .style(theme::btn_icon_toggle)
+                .padding([5, 5]),
+            );
+
+        let header = container(header_row).padding(iced::Padding {
+            top: 13.0,
+            right: 14.0,
+            bottom: 11.0,
+            left: 16.0,
+        });
+
+        let header_divider = container(Space::new().height(1).width(Length::Fill)).style(
+            move |_| container::Style {
+                background: Some(
+                    if p.is_light {
+                        iced::Color {
+                            a: p.border_subtle.a * alpha,
+                            ..p.border_subtle
+                        }
+                    } else {
+                        iced::Color::from_rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            },
+        );
+
+        let mut transcript_col = column![].spacing(0).width(Length::Fill);
+        if self.dj_transcript.is_empty() && !is_typing {
+            let opener = format!(
+                "Hey, it's {host}. Ask for a genre, artist, or mood — or tap Let DJ pick to start a set."
+            );
+            let opener_row = row![
+                canvas(DjOrbIcon {
+                    active: dj_active,
+                    speaking: voice_playing,
+                    phase,
+                    alpha,
+                })
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0)),
+                container(
+                    text(opener)
+                        .size(13.0)
+                        .font(FONT_REGULAR)
+                        .color(header_title_color),
+                )
+                .max_width(278.0)
+                .padding([9, 14])
+                .style(move |th| theme::dj_chat_dj_bubble(th, true, alpha)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::End);
+            transcript_col = transcript_col.push(
+                container(opener_row).padding(iced::Padding {
+                    top: 0.0,
+                    right: 28.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                }),
+            );
+        } else {
+            let len = self.dj_transcript.len();
+            for (idx, entry) in self.dj_transcript.iter().enumerate() {
+                let prev_same = idx > 0
+                    && self.dj_transcript[idx - 1].from_user == entry.from_user
+                    && entry.chapter_tag.is_none();
+                let next_same = self
+                    .dj_transcript
+                    .get(idx + 1)
+                    .is_some_and(|n| n.from_user == entry.from_user && n.chapter_tag.is_none());
+                let is_tail = !next_same;
+
+                if let Some(tag) = &entry.chapter_tag {
+                    transcript_col = transcript_col.push(
+                        container(
+                            container(
+                                text(tag.as_str())
+                                    .size(10.5)
+                                    .font(FONT_SEMIBOLD)
+                                    .color(header_muted_color),
+                            )
+                            .padding([4, 10])
+                            .style(move |th| theme::dj_chat_chapter_pill(th, alpha)),
+                        )
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .padding(iced::Padding {
+                            top: if idx == 0 { 2.0 } else { 10.0 },
+                            right: 0.0,
+                            bottom: 6.0,
+                            left: 0.0,
+                        }),
+                    );
+                }
+
+                let age = self
+                    .anim_now
+                    .saturating_duration_since(entry.born_at)
+                    .as_secs_f32();
+                let u = (age / 0.34).clamp(0.0, 1.0);
+                let spring = ease_out_back(u);
+                let cubic = ease_out_cubic(u);
+                let msg_alpha = (cubic * alpha).clamp(0.0, 1.0);
+                let horiz_slide = ((1.0 - spring) * 14.0).max(0.0);
+                let vert_slide = ((1.0 - cubic) * 10.0).max(0.0);
+                let row_top_gap = if idx == 0 {
+                    0.0
+                } else if entry.chapter_tag.is_some() {
+                    2.0
+                } else if prev_same {
+                    4.0
+                } else {
+                    12.0
+                };
+
+                if entry.from_user {
+                    let bubble = container(
+                        text(entry.text.as_str())
+                            .size(13.0)
+                            .font(FONT_MEDIUM)
+                            .color(iced::Color::from_rgba(1.0, 1.0, 1.0, msg_alpha)),
+                    )
+                    .max_width(262.0)
+                    .padding([9, 14])
+                    .style(move |th| theme::dj_chat_user_bubble(th, is_tail, msg_alpha));
+
+                    transcript_col = transcript_col.push(
+                        container(bubble)
+                            .width(Length::Fill)
+                            .align_x(Alignment::End)
+                            .padding(iced::Padding {
+                                top: row_top_gap + vert_slide,
+                                right: horiz_slide,
+                                bottom: 0.0,
+                                left: 48.0,
+                            }),
+                    );
+                } else {
+                    let is_recent = len.saturating_sub(idx) <= 2;
+                    let text_col = if is_recent {
+                        if p.is_light {
+                            iced::Color {
+                                a: p.text_primary.a * msg_alpha,
+                                ..p.text_primary
+                            }
+                        } else {
+                            iced::Color::from_rgba(1.0, 1.0, 1.0, 0.96 * msg_alpha)
+                        }
+                    } else if p.is_light {
+                        iced::Color {
+                            a: p.text_muted.a * msg_alpha,
+                            ..p.text_muted
+                        }
+                    } else {
+                        iced::Color::from_rgba(1.0, 1.0, 1.0, 0.78 * msg_alpha)
+                    };
+                    let avatar: Element<'_, Message> = if is_tail && !is_typing {
+                        canvas(DjOrbIcon {
+                            active: dj_active,
+                            speaking: voice_playing,
+                            phase,
+                            alpha: msg_alpha,
+                        })
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .into()
+                    } else {
+                        Space::new().width(22).height(1).into()
+                    };
+                    let bubble = container(
+                        text(entry.text.as_str())
+                            .size(13.0)
+                            .font(if is_recent { FONT_MEDIUM } else { FONT_REGULAR })
+                            .color(text_col),
+                    )
+                    .max_width(278.0)
+                    .padding([9, 14])
+                    .style(move |th| theme::dj_chat_dj_bubble(th, is_tail, msg_alpha));
+
+                    transcript_col = transcript_col.push(
+                        container(
+                            row![avatar, bubble]
+                                .spacing(8)
+                                .align_y(Alignment::End),
+                        )
+                        .width(Length::Fill)
+                        .padding(iced::Padding {
+                            top: row_top_gap + vert_slide,
+                            right: 28.0,
+                            bottom: 0.0,
+                            left: horiz_slide,
+                        }),
+                    );
+                }
+            }
+        }
+
+        if is_typing {
+            let dot_color = if p.is_light {
+                iced::Color { a: alpha, ..p.text_muted }
+            } else {
+                iced::Color::from_rgba(1.0, 1.0, 1.0, 0.92 * alpha)
+            };
+            let typing_row = row![
+                canvas(DjOrbIcon {
+                    active: true,
+                    speaking: true,
+                    phase,
+                    alpha,
+                })
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0)),
+                container(
+                    canvas(TypingDotsIcon {
+                        phase,
+                        color: dot_color,
+                    })
+                    .width(Length::Fixed(34.0))
+                    .height(Length::Fixed(14.0)),
+                )
+                .padding([10, 14])
+                .style(move |th| theme::dj_chat_dj_bubble(th, true, alpha)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::End);
+
+            transcript_col = transcript_col.push(
+                container(typing_row)
+                    .width(Length::Fill)
+                    .padding(iced::Padding {
+                        top: if self.dj_transcript.is_empty() {
+                            0.0
+                        } else {
+                            10.0
+                        },
+                        right: 28.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    }),
+            );
+        }
+
+        let body_scroll = scrollable(container(transcript_col).padding(iced::Padding {
+            top: 10.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 14.0,
+        }))
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(3.0)
+                .scroller_width(3.0)
+                .spacing(2.0),
+        ))
+        .anchor_bottom()
+        .height(Length::Shrink)
+        .style(move |th, s| theme::dj_chat_scrollable(th, s, alpha));
+
+        let body = container(body_scroll)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::End);
+
+        let hour = ((now_unix() / 3600) % 24) as u8;
+        let time_chip = match hour {
+            5..=11 => "Melodic techno for a morning",
+            12..=17 => "High energy workout",
+            _ => "Late night deep flow",
+        };
+        let mut quick_chips = row![
+            button(
+                row![
+                    canvas(DjOrbIcon {
+                        active: dj_active,
+                        speaking: voice_playing,
+                        phase,
+                        alpha,
+                    })
+                    .width(Length::Fixed(15.0))
+                    .height(Length::Fixed(15.0)),
+                    text(t.dj_radio_chip_let_dj_pick)
+                        .size(11.5)
+                        .font(FONT_SEMIBOLD)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::DjRadioQuickPrompt("let dj pick".to_string()))
+            .style(move |th, s| theme::btn_dj_chip(th, false, s, alpha))
+            .padding([6, 12]),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if dj_active {
+            quick_chips = quick_chips.push(
+                button(
+                    text(t.dj_radio_btn_stop)
+                        .size(11.5)
+                        .font(FONT_MEDIUM)
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::StopDjRadio)
+                .style(move |th, s| theme::btn_dj_chip(th, false, s, alpha))
+                .padding([6, 12]),
+            );
+        }
+
+        quick_chips = quick_chips
+            .push(
+                button(
+                    text(time_chip)
+                        .size(11.5)
+                        .font(FONT_MEDIUM)
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::DjRadioQuickPrompt(time_chip.to_string()))
+                .style(move |th, s| theme::btn_dj_chip(th, false, s, alpha))
+                .padding([6, 12]),
+            )
+            .push(
+                button(
+                    text("Stuff I haven't heard")
+                        .size(11.5)
+                        .font(FONT_MEDIUM)
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::DjRadioQuickPrompt(
+                    "stuff I haven't heard".to_string(),
+                ))
+                .style(move |th, s| theme::btn_dj_chip(th, false, s, alpha))
+                .padding([6, 12]),
+            );
+
+        if let Some(cur_tr) = &self.current_track {
+            let art = cur_tr.artist_name().trim();
+            if !art.is_empty() && art != "—" && !art.eq_ignore_ascii_case("unknown") {
+                let prompt_txt = format!("More like {art}");
+                quick_chips = quick_chips.push(
+                    button(
+                        text(truncate_chars(&prompt_txt, 26))
+                            .size(11.5)
+                            .font(FONT_MEDIUM)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .on_press(Message::DjRadioQuickPrompt(prompt_txt))
+                    .style(move |th, s| theme::btn_dj_chip(th, false, s, alpha))
+                    .padding([6, 12]),
+                );
+            }
+        }
+
+        let cur_key = cur_chapter.map(|c| c.kind.key());
+        fn push_chapter_chip<'a>(
+            row_el: iced::widget::Row<'a, Message>,
+            cur_key: Option<&str>,
+            label: String,
+            kind: DjChapterKind,
+            alpha: f32,
+        ) -> iced::widget::Row<'a, Message> {
+            let is_cur = cur_key == Some(kind.key().as_str());
+            row_el.push(
+                button(
+                    text(label)
+                        .size(11.5)
+                        .font(if is_cur { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                        .wrapping(text::Wrapping::None),
+                )
+                .on_press(Message::DjRadioPickChapter(kind))
+                .style(move |th, s| theme::btn_dj_chip(th, is_cur, s, alpha))
+                .padding([6, 12]),
+            )
+        }
+
+        for (genre, count) in self.dj_detected_genres_cache.iter().take(6) {
+            quick_chips = push_chapter_chip(
+                quick_chips,
+                cur_key.as_deref(),
+                format!("{genre} ({count})"),
+                DjChapterKind::GenreSpotlight {
+                    genre: genre.clone(),
+                },
+                alpha,
+            );
+        }
+        quick_chips = push_chapter_chip(
+            quick_chips,
+            cur_key.as_deref(),
+            t.dj_radio_chip_heavy.to_string(),
+            DjChapterKind::HeavyRotation,
+            alpha,
+        );
+        quick_chips = push_chapter_chip(
+            quick_chips,
+            cur_key.as_deref(),
+            t.dj_radio_chip_throwbacks.to_string(),
+            DjChapterKind::Throwbacks,
+            alpha,
+        );
+        if self.feed.len() >= 2 {
+            quick_chips = push_chapter_chip(
+                quick_chips,
+                cur_key.as_deref(),
+                t.dj_radio_chip_feed.to_string(),
+                DjChapterKind::FromYourFeed,
+                alpha,
+            );
+        }
+        if self.settings.dj_radio_include_discovery {
+            let (sa, st) = self
+                .dj_discovery_seed_info
+                .clone()
+                .unwrap_or_else(|| (None, "your library".to_string()));
+            quick_chips = push_chapter_chip(
+                quick_chips,
+                cur_key.as_deref(),
+                t.dj_radio_chip_discovery.to_string(),
+                DjChapterKind::FreshDiscovery {
+                    seed_artist: sa,
+                    seed_title: st,
+                },
+                alpha,
+            );
+        }
+
+        let chips_strip = container(
+            scrollable(quick_chips)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new()
+                        .width(3.0)
+                        .scroller_width(3.0)
+                        .spacing(7.0)
+                        .margin(0.0),
+                ))
+                .style(move |th, s| theme::dj_chat_scrollable(th, s, alpha)),
+        )
+        .padding(iced::Padding {
+            top: 6.0,
+            right: 14.0,
+            bottom: 6.0,
+            left: 14.0,
+        })
+        .width(Length::Fill);
+
+        let can_send = !self.dj_prompt_input.trim().is_empty();
+        let input_pill = container(
+            row![
+                text_input(t.dj_radio_ask_placeholder, &self.dj_prompt_input)
+                    .on_input(Message::DjRadioPromptChanged)
+                    .on_submit(Message::DjRadioSubmitPrompt)
+                    .style(move |th, s| theme::dj_chat_text_input(th, s, alpha))
+                    .size(13)
+                    .padding([8, 10])
+                    .width(Length::Fill),
+                button(
+                    container(text("↑").size(15).font(FONT_BOLD))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::DjRadioSubmitPrompt)
+                .style(move |th, s| theme::btn_dj_send(th, can_send, s, alpha))
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(32.0))
+                .padding(0),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(iced::Padding {
+            top: 4.0,
+            right: 5.0,
+            bottom: 4.0,
+            left: 8.0,
+        })
+        .width(Length::Fill)
+        .style(move |th| theme::dj_chat_input_pill(th, alpha));
+
+        let footer = container(input_pill).padding(iced::Padding {
+            top: 4.0,
+            right: 14.0,
+            bottom: 14.0,
+            left: 14.0,
+        });
+
+        let card = mouse_area(
+            container(column![header, header_divider, body, chips_strip, footer])
+                .width(Length::Fixed(card_w))
+                .height(Length::Fixed(card_h))
+                .clip(true)
+                .style(move |th| theme::dj_chat_surface(th, alpha)),
+        )
+        .on_press(Message::IgnoreOverlayClick);
+
+        let (align_y, padding) = if layout == theme::ThemeLayout::AppleMusic {
+            (
+                Alignment::Start,
+                iced::Padding {
+                    top: (60.0 - slide_px).max(34.0),
+                    right: 18.0,
+                    bottom: 14.0,
+                    left: 14.0,
+                },
+            )
+        } else {
+            (
+                Alignment::End,
+                iced::Padding {
+                    top: 14.0,
+                    right: 18.0,
+                    bottom: (88.0 - slide_px).max(40.0),
+                    left: 14.0,
+                },
+            )
+        };
+
+        let popover = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(align_y)
+            .padding(padding);
+
+        if self.dj_chat_open {
+            let backdrop = mouse_area(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .style(move |_| theme::dj_chat_backdrop(alpha)),
+            )
+            .on_press(Message::CloseDjChat)
+            .on_right_press(Message::CloseDjChat);
+            Some(stack![backdrop, popover].into())
+        } else {
+            Some(popover.into())
+        }
+    }
+
+    fn view_output_device_popover(&self) -> Option<Element<'_, Message>> {
+        if !self.output_device_popover_open {
+            return None;
+        }
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let accent = theme::accent_color(self.settings.theme);
+        let selected = self.settings.preferred_output_device.as_deref();
+        let is_apple = theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic;
+
+        let mut list_col = column![].spacing(3).width(Length::Fill);
+        let make_row = |label: String, target: Option<String>, active: bool| -> Element<'_, Message> {
+            let dot_color = if active { accent } else { iced::Color::TRANSPARENT };
+            button(
+                row![
+                    container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                        background: Some(dot_color.into()),
+                        border: iced::Border {
+                            radius: 3.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    container(
+                        text(truncate_chars(&label, 34))
+                            .size(12)
+                            .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                            .color(if active { accent } else { p.text_primary })
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SelectOutputDevice(target))
+            .style(move |th, s| theme::btn_context_menu_item(th, false, s))
+            .padding([7, 10])
+            .width(Length::Fill)
+            .into()
+        };
+
+        list_col = list_col.push(make_row(
+            t.lbl_system_default_device.to_string(),
+            None,
+            selected.is_none(),
+        ));
+        for dev in &self.output_devices {
+            list_col = list_col.push(make_row(
+                dev.clone(),
+                Some(dev.clone()),
+                selected == Some(dev.as_str()),
+            ));
+        }
+
+        let header = row![
+            canvas(UiIcon {
+                kind: UiIconKind::SpeakerDevice,
+                color: accent,
+            })
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0)),
+            text(t.hdr_output_devices)
+                .size(10.5)
+                .font(FONT_SEMIBOLD)
+                .color(p.text_muted)
+                .width(Length::Fill),
+            icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::Refresh,
+                        color: p.text_muted,
+                    })
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0)),
+                )
+                .on_press(Message::RefreshOutputDevices)
+                .style(theme::btn_icon_muted)
+                .padding([4, 5]),
+                t.tip_refresh,
+                tooltip::Position::Top,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding([2, 6]);
+
+        let card = container(
+            column![
+                header,
+                container(Space::new().height(1).width(Length::Fill))
+                    .style(theme::hairline_divider),
+                scrollable(list_col)
+                    .style(theme::scrollable_style)
+                    .height(Length::Shrink),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fixed(272.0))
+        .max_height(300.0)
+        .padding(8)
+        .style(theme::context_menu_surface);
+
+        let (align_y, padding) = if is_apple {
+            (
+                Alignment::Start,
+                iced::Padding {
+                    top: 58.0,
+                    right: 18.0,
+                    bottom: 14.0,
+                    left: 14.0,
+                },
+            )
+        } else {
+            (
+                Alignment::End,
+                iced::Padding {
+                    top: 14.0,
+                    right: 20.0,
+                    bottom: 84.0,
+                    left: 14.0,
+                },
+            )
+        };
+
+        let backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::CloseOutputDevicePopover)
+            .on_right_press(Message::CloseOutputDevicePopover);
+        let popover = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(align_y)
+            .padding(padding);
+        Some(stack![backdrop, popover].into())
+    }
+
+    fn navigate_to(&mut self, nav: ActiveNav, record_history: bool) -> Task<Message> {
+        self.stop_hotkey_recording();
+        self.output_device_popover_open = false;
+        if nav == ActiveNav::DjRadio {
+            self.context_menu = None;
+            self.error_popover_open = false;
+            self.profile_menu_open = false;
+            self.fullscreen_now_playing = false;
+            self.set_dj_chat_open(true);
+            self.refresh_dj_play_stats();
+            self.refresh_dj_detected_genres();
+            return self.maybe_preload_playlists_for_dj();
+        }
+        self.context_menu = None;
+        self.error_popover_open = false;
+        self.profile_menu_open = false;
+        self.fullscreen_now_playing = false;
+        self.list_filter.clear();
+        self.list_filter_open = false;
+        self.track_sort = TrackSort::Default;
+        self.main_order_cache.borrow_mut().take();
+        self.last_main_art_window = None;
+        if self.active_nav != nav {
+            if record_history {
+                self.nav_back_stack.push(self.active_nav.clone());
+                if self.nav_back_stack.len() > 32 {
+                    self.nav_back_stack.remove(0);
+                }
+                self.nav_forward_stack.clear();
+            }
+            if nav == ActiveNav::Settings {
+                self.settings_search.clear();
+            }
+            self.view_enter_anim.reset_and_animate(0.0, 1.0);
+        }
+        self.active_nav = nav.clone();
+        self.main_scroll_y = 0.0;
+        if self.settings.scripts_enabled || self.companion_server.is_some() {
+            self.push_script_state_and_event(None);
+        }
+        let reset_scroll = iced::widget::operation::scroll_to(
+            main_list_scroll_id(),
+            iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+        );
+        if nav == ActiveNav::Settings {
+            self.refresh_storage_stats();
+            return reset_scroll;
+        }
+        if nav == ActiveNav::Stats {
+            self.refresh_listening_stats();
+            return Task::batch([reset_scroll, self.queue_stats_artwork_fetches()]);
+        }
+        if nav == ActiveNav::Studio {
+            self.refresh_current_auto_level();
+            return reset_scroll;
+        }
+        if let ActiveNav::Playlist(pid) = nav
+            && !self.loaded_playlists.contains_key(&pid)
+        {
+            let secret = self
+                .playlists
+                .iter()
+                .find(|p| p.id == pid)
+                .and_then(|p| p.secret_token.clone());
+            self.loading = true;
+            return Task::perform(
+                async move {
+                    let mut client = ScClient::new(KeyringCredentialStore::default())
+                        .map_err(|e| e.to_string())?;
+                    client
+                        .fetch_playlist_full(pid, secret.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                |res| match res {
+                    Ok(playlist) => Message::PlaylistLoaded {
+                        playlist,
+                        action: PlaylistLoadAction::ViewOnly,
+                    },
+                    Err(err) => Message::ApiError(err),
+                },
+            );
+        }
+        Task::batch([
+            self.ensure_pinned_and_hero_artwork(),
+            self.queue_visible_artwork_fetches(),
+        ])
+    }
+
+    fn view_history_nav_buttons(&self) -> Element<'_, Message> {
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let can_back = !self.nav_back_stack.is_empty();
+        let can_fwd = !self.nav_forward_stack.is_empty();
+        let back_color = if can_back {
+            p.text_primary
+        } else {
+            iced::Color {
+                a: 0.30,
+                ..p.text_muted
+            }
+        };
+        let fwd_color = if can_fwd {
+            p.text_primary
+        } else {
+            iced::Color {
+                a: 0.30,
+                ..p.text_muted
+            }
+        };
+        row![
+            icon_tooltip(
+                button(
+                    container(
+                        canvas(UiIcon {
+                            kind: UiIconKind::ChevronLeft,
+                            color: back_color,
+                        })
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .on_press_maybe(can_back.then_some(Message::NavigateBack))
+                .style(move |th, s| theme::btn_nav_history(th, can_back, s))
+                .width(Length::Fixed(26.0))
+                .height(Length::Fixed(26.0))
+                .padding(0),
+                t.tip_nav_back,
+                tooltip::Position::Bottom,
+            ),
+            icon_tooltip(
+                button(
+                    container(
+                        canvas(UiIcon {
+                            kind: UiIconKind::ChevronRight,
+                            color: fwd_color,
+                        })
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .on_press_maybe(can_fwd.then_some(Message::NavigateForward))
+                .style(move |th, s| theme::btn_nav_history(th, can_fwd, s))
+                .width(Length::Fixed(26.0))
+                .height(Length::Fixed(26.0))
+                .padding(0),
+                t.tip_nav_forward,
+                tooltip::Position::Bottom,
+            ),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     fn view_onboarding(&self) -> Option<Element<'_, Message>> {
@@ -12956,7 +15417,7 @@ impl App {
             if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic {
                 55.0
             } else {
-                43.0
+                49.0
             };
         Some(
             container(stack![backdrop, modal])
@@ -12976,66 +15437,102 @@ impl App {
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let m = self.layout_metrics();
-        let crumb = match &self.active_nav {
-            ActiveNav::Likes => t.nav_likes.to_string(),
-            ActiveNav::Feed => t.nav_feed.to_string(),
-            ActiveNav::Playlist(pid) => self
-                .loaded_playlists
-                .get(pid)
-                .or_else(|| self.playlists.iter().find(|p| p.id == *pid))
-                .map(|p| truncate_chars(&p.title, 28))
-                .unwrap_or_else(|| format!("Playlist #{pid}")),
-            ActiveNav::Search => t.nav_search.to_string(),
-            ActiveNav::PasteUrl => t.nav_resolved_url.to_string(),
-            ActiveNav::DjRadio => t.nav_dj_radio.to_string(),
-            ActiveNav::Studio => t.nav_studio.to_string(),
-            ActiveNav::Stats => t.nav_stats.to_string(),
-            ActiveNav::Settings => t.nav_settings.to_string(),
-        };
+        let accent = theme::accent_color(self.settings.theme);
+        let home_active = self.active_nav == ActiveNav::Feed;
 
-        let mut brand_row = row![
-            image(brand_logo_handle())
-                .width(20)
-                .height(20)
-                .border_radius(4.0)
-                .content_fit(ContentFit::Contain),
-            text("True Shuffle")
-                .size(12)
-                .font(FONT_SEMIBOLD)
-                .color(p.text_primary)
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if m.show_titlebar_crumb {
-            brand_row = brand_row
-                .push(text("/").size(12).color(p.text_muted))
-                .push(
-                    text(crumb)
-                        .size(12)
-                        .color(p.text_muted)
-                        .wrapping(text::Wrapping::None),
-                );
-        }
-
-        let left_drag = mouse_area(
-            brand_row
+        let left_drag = row![
+            mouse_area(
+                row![
+                    image(brand_logo_handle())
+                        .width(20)
+                        .height(20)
+                        .border_radius(4.0)
+                        .content_fit(ContentFit::Contain),
+                ]
                 .padding(iced::Padding {
                     top: 0.0,
-                    right: 12.0,
+                    right: 6.0,
                     bottom: 0.0,
-                    left: 18.0,
+                    left: 16.0,
                 })
-                .height(Length::Fill),
-        )
-        .on_press(Message::DragWindow)
-        .on_double_click(Message::ToggleMaximizeWindow);
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::DragWindow)
+            .on_double_click(Message::ToggleMaximizeWindow),
+            self.view_history_nav_buttons(),
+        ]
+        .spacing(4)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
 
         let left_spacer = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Message::DragWindow)
             .on_double_click(Message::ToggleMaximizeWindow);
 
+        let home_btn = icon_tooltip(
+            button(
+                container(
+                    canvas(NavIcon {
+                        kind: NavIconKind::Home,
+                        color: if home_active { accent } else { p.text_primary },
+                    })
+                    .width(Length::Fixed(16.0))
+                    .height(Length::Fixed(16.0)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SelectNav(ActiveNav::Feed))
+            .style(move |th, s| theme::btn_home_circle(th, home_active, s))
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .padding(0),
+            t.nav_home,
+            tooltip::Position::Bottom,
+        );
+
         let search_ph = i18n::format_shortcut_hint(t.search_placeholder);
+        let search_trailing: Element<'_, Message> = if self.omnibar_input.is_empty() {
+            let kbd = if cfg!(target_os = "macos") {
+                "⌘K"
+            } else {
+                "Ctrl+K"
+            };
+            container(
+                text(kbd)
+                    .size(10)
+                    .font(FONT_MEDIUM)
+                    .color(p.text_muted)
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                background: Some(p.overlay(0.06).into()),
+                border: iced::Border {
+                    color: p.border_subtle,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            button(
+                canvas(UiIcon {
+                    kind: UiIconKind::CloseSmall,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(11.0))
+                .height(Length::Fixed(11.0)),
+            )
+            .on_press(Message::OmnibarChanged(String::new()))
+            .style(theme::btn_icon_muted)
+            .padding([3, 4])
+            .into()
+        };
         let omnibar = container(
             row![
                 canvas(NavIcon {
@@ -13049,27 +15546,38 @@ impl App {
                     .on_input(Message::OmnibarChanged)
                     .on_submit(Message::OmnibarSubmitted)
                     .style(theme::omnibar_input)
-                    .size(12)
+                    .size(13)
                     .padding([4, 6])
                     .width(Length::Fixed(m.omnibar_w)),
+                search_trailing,
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([2, 10])
+        .padding([4, 12])
         .style(theme::omnibar_container);
+
+        let center_group = row![home_btn, omnibar]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
         let right_spacer = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Message::DragWindow)
             .on_double_click(Message::ToggleMaximizeWindow);
 
-        let right_controls = self.view_top_right_controls(Vec::new());
+        let right_controls = self.view_top_right_controls(Vec::new(), false);
 
         container(
-            row![left_drag, left_spacer, omnibar, right_spacer, right_controls]
-                .height(Length::Fixed(42.0))
-                .width(Length::Fill)
-                .align_y(Alignment::Center),
+            row![
+                left_drag,
+                left_spacer,
+                center_group,
+                right_spacer,
+                right_controls,
+            ]
+            .height(Length::Fixed(48.0))
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .style(theme::titlebar_surface)
@@ -13079,17 +15587,23 @@ impl App {
     fn view_top_right_controls<'a>(
         &'a self,
         leading: Vec<Element<'a, Message>>,
+        show_queue_btn: bool,
     ) -> Element<'a, Message> {
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
-        let settings_active = self.active_nav == ActiveNav::Settings;
+        let profile_active = self.profile_menu_open
+            || matches!(self.active_nav, ActiveNav::Settings | ActiveNav::Stats);
 
         let queue_btn = icon_tooltip(
             button(
                 canvas(NavIcon {
                     kind: NavIconKind::Queue,
-                    color: if self.show_queue { accent } else { p.text_muted },
+                    color: if self.show_queue && self.queue_tab == QueueTab::Queue {
+                        accent
+                    } else {
+                        p.text_muted
+                    },
                 })
                 .width(Length::Fixed(15.0))
                 .height(Length::Fixed(15.0)),
@@ -13132,7 +15646,7 @@ impl App {
                 })
                 .into()
             };
-            let tip_label = format!("{} · {}", me.username, t.tip_account_settings);
+            let tip_label = format!("{} · {}", me.username, t.nav_settings);
             icon_tooltip(
                 button(
                     container(avatar_inner)
@@ -13140,21 +15654,26 @@ impl App {
                         .height(Length::Fixed(28.0))
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center)
-                        .style(move |t| theme::avatar_ring(t, settings_active)),
+                        .style(move |t| theme::avatar_ring(t, profile_active)),
                 )
-                .on_press(Message::SelectNav(ActiveNav::Settings))
+                .on_press(Message::ToggleProfileMenu)
                 .style(move |t, s| theme::btn_ghost(t, false, s))
                 .padding(0),
                 tip_label,
                 tooltip::Position::Bottom,
             )
         } else {
+            let tip_label = format!("{} · {}", t.nav_settings, t.btn_sign_in);
             icon_tooltip(
                 button(
                     container(
                         canvas(UiIcon {
                             kind: UiIconKind::User,
-                            color: p.text_primary,
+                            color: if profile_active {
+                                accent
+                            } else {
+                                p.text_primary
+                            },
                         })
                         .width(Length::Fixed(14.0))
                         .height(Length::Fixed(14.0)),
@@ -13163,31 +15682,15 @@ impl App {
                     .height(Length::Fixed(28.0))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
-                    .style(move |t| theme::avatar_ring(t, false)),
+                    .style(move |t| theme::avatar_ring(t, profile_active)),
                 )
-                .on_press(Message::SignInPressed)
+                .on_press(Message::ToggleProfileMenu)
                 .style(move |t, s| theme::btn_ghost(t, false, s))
                 .padding(0),
-                t.tip_sign_in,
+                tip_label,
                 tooltip::Position::Bottom,
             )
         };
-
-        let settings_btn = icon_tooltip(
-            button(
-                canvas(NavIcon {
-                    kind: NavIconKind::Settings,
-                    color: if settings_active { accent } else { p.text_muted },
-                })
-                .width(Length::Fixed(16.0))
-                .height(Length::Fixed(16.0)),
-            )
-            .on_press(Message::SelectNav(ActiveNav::Settings))
-            .style(theme::btn_icon_toggle)
-            .padding([6, 7]),
-            t.nav_settings,
-            tooltip::Position::Bottom,
-        );
 
         let divider = container(Space::new().width(1).height(16)).style(theme::hairline_divider);
 
@@ -13325,10 +15828,11 @@ impl App {
             );
             right_controls = right_controls.push(error_btn);
         }
+        if show_queue_btn {
+            right_controls = right_controls.push(queue_btn);
+        }
         right_controls
-            .push(queue_btn)
             .push(profile_btn)
-            .push(settings_btn)
             .push(divider)
             .push(win_min)
             .push(win_max)
@@ -13355,6 +15859,7 @@ impl App {
         };
         let shuffle_on = self.queue.shuffle_enabled();
 
+        let home_active = self.active_nav == ActiveNav::Feed;
         let left_transport = row![
             mouse_area(
                 row![
@@ -13366,7 +15871,7 @@ impl App {
                 ]
                 .padding(iced::Padding {
                     top: 0.0,
-                    right: 6.0,
+                    right: 4.0,
                     bottom: 0.0,
                     left: 14.0,
                 })
@@ -13375,6 +15880,30 @@ impl App {
             )
             .on_press(Message::DragWindow)
             .on_double_click(Message::ToggleMaximizeWindow),
+            self.view_history_nav_buttons(),
+            icon_tooltip(
+                button(
+                    container(
+                        canvas(NavIcon {
+                            kind: NavIconKind::Home,
+                            color: if home_active { accent } else { p.text_primary },
+                        })
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::SelectNav(ActiveNav::Feed))
+                .style(move |th, s| theme::btn_home_circle(th, home_active, s))
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .padding(0),
+                t.nav_home,
+                tooltip::Position::Bottom,
+            ),
             icon_tooltip(
                 button(
                     canvas(TransportIcon {
@@ -13439,6 +15968,28 @@ impl App {
                 t.tip_next,
                 tooltip::Position::Bottom,
             ),
+            {
+                let (rep_kind, rep_tip, rep_active) = match self.settings.repeat_mode {
+                    RepeatMode::Off => (IconKind::Repeat, t.tip_repeat_off, false),
+                    RepeatMode::All => (IconKind::Repeat, t.tip_repeat_all, true),
+                    RepeatMode::One => (IconKind::RepeatOne, t.tip_repeat_one, true),
+                };
+                icon_tooltip(
+                    button(
+                        canvas(TransportIcon {
+                            kind: rep_kind,
+                            color: if rep_active { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(13.0))
+                        .height(Length::Fixed(13.0)),
+                    )
+                    .on_press(Message::CycleRepeatMode)
+                    .style(theme::btn_icon_toggle)
+                    .padding([6, 6]),
+                    rep_tip,
+                    tooltip::Position::Bottom,
+                )
+            },
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -13450,7 +16001,7 @@ impl App {
             .on_press(Message::DragWindow)
             .on_double_click(Message::ToggleMaximizeWindow);
 
-        let lcd_w = (self.window_size.width - 520.0).clamp(220.0, 460.0);
+        let lcd_w = (self.window_size.width - 610.0).clamp(190.0, 440.0);
         let lcd_inner: Element<'_, Message> = if let Some(track) = &self.current_track {
             let art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
                 && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
@@ -13504,14 +16055,16 @@ impl App {
                             .color(p.text_primary)
                             .wrapping(text::Wrapping::None),
                         text("—").size(10.5).color(p.text_muted),
-                        text(truncate_for_width(
-                            track.artist_name(),
-                            title_max_px * 0.38,
+                        artist_link_element(
+                            track,
+                            truncate_for_width(
+                                track.artist_name(),
+                                title_max_px * 0.38,
+                                10.5,
+                            ),
                             10.5,
-                        ))
-                        .size(10.5)
-                        .color(p.text_muted)
-                        .wrapping(text::Wrapping::None),
+                            p.text_muted,
+                        ),
                         Space::new().width(Length::Fill),
                         text(format_duration_secs(dur_secs))
                             .size(9.5)
@@ -13585,43 +16138,97 @@ impl App {
         } else {
             UiIconKind::VolumeHigh
         };
+        let lyrics_active = self.show_queue && self.queue_tab == QueueTab::Lyrics;
+        let studio_active = self.active_nav == ActiveNav::Studio;
+        let dj_orb_active = self.dj_chat_open || self.dj_radio.is_active();
+        let dj_phase = self
+            .anim_now
+            .saturating_duration_since(self.app_started_at)
+            .as_secs_f32();
+        let dj_speaking = self.is_dj_voice_speaking();
+        let dj_orb_tip = if self.dj_radio.is_active() {
+            format!(
+                "DJ · {} · Right-click: {}",
+                self.dj_radio
+                    .current_chapter()
+                    .map(|c| c.kind.display_title())
+                    .unwrap_or_else(|| "Live".to_string()),
+                t.dj_radio_btn_change_vibe
+            )
+        } else {
+            format!("{} · Right-click: Start", t.nav_dj_radio)
+        };
         let mut leading: Vec<Element<'_, Message>> = vec![
             icon_tooltip(
                 mouse_area(
                     button(
-                        canvas(NavIcon {
-                            kind: NavIconKind::Dj,
-                            color: if self.settings.true_dj_enabled {
-                                accent
-                            } else {
-                                p.text_muted
-                            },
+                        canvas(DjOrbIcon {
+                            active: dj_orb_active,
+                            speaking: dj_speaking,
+                            phase: dj_phase,
+                            alpha: 1.0,
                         })
-                        .width(Length::Fixed(15.0))
-                        .height(Length::Fixed(15.0)),
+                        .width(Length::Fixed(20.0))
+                        .height(Length::Fixed(20.0)),
                     )
-                    .on_press(Message::DockDjPressed)
+                    .on_press(Message::ToggleDjChat)
                     .style(theme::btn_icon_toggle)
-                    .padding([6, 6]),
+                    .padding([4, 5]),
                 )
                 .on_right_press(Message::DockDjRightPressed),
-                if self.dj_radio.is_active() {
-                    format!(
-                        "DJ · {} ({})",
-                        self.dj_radio
-                            .current_chapter()
-                            .map(|c| c.kind.display_title())
-                            .unwrap_or_else(|| "Live".to_string()),
-                        t.dj_radio_btn_change_vibe
-                    )
-                } else if self.settings.true_dj_enabled {
-                    format!(
-                        "True DJ · {}",
-                        i18n::dj_archetype_label(t, self.settings.dj_archetype)
-                    )
-                } else {
-                    t.tip_enable_dj.to_string()
-                },
+                dj_orb_tip,
+                tooltip::Position::Bottom,
+            )
+            .into(),
+            icon_tooltip(
+                button(
+                    canvas(NavIcon {
+                        kind: NavIconKind::Lyrics,
+                        color: if lyrics_active { accent } else { p.text_muted },
+                    })
+                    .width(Length::Fixed(14.0))
+                    .height(Length::Fixed(14.0)),
+                )
+                .on_press(Message::ToggleLyricsPanel)
+                .style(theme::btn_icon_toggle)
+                .padding([6, 6]),
+                t.tip_lyrics_panel,
+                tooltip::Position::Bottom,
+            )
+            .into(),
+            icon_tooltip(
+                button(
+                    canvas(NavIcon {
+                        kind: NavIconKind::Studio,
+                        color: if studio_active { accent } else { p.text_muted },
+                    })
+                    .width(Length::Fixed(14.0))
+                    .height(Length::Fixed(14.0)),
+                )
+                .on_press(Message::SelectNav(ActiveNav::Studio))
+                .style(theme::btn_icon_toggle)
+                .padding([6, 6]),
+                t.nav_studio,
+                tooltip::Position::Bottom,
+            )
+            .into(),
+            icon_tooltip(
+                button(
+                    canvas(UiIcon {
+                        kind: UiIconKind::SpeakerDevice,
+                        color: if self.output_device_popover_open {
+                            accent
+                        } else {
+                            p.text_muted
+                        },
+                    })
+                    .width(Length::Fixed(14.0))
+                    .height(Length::Fixed(14.0)),
+                )
+                .on_press(Message::ToggleOutputDevicePopover)
+                .style(theme::btn_icon_toggle)
+                .padding([6, 5]),
+                t.tip_output_devices,
                 tooltip::Position::Bottom,
             )
             .into(),
@@ -13642,7 +16249,7 @@ impl App {
             )
             .into(),
         ];
-        if self.window_size.width >= 980.0 {
+        if self.window_size.width >= 1040.0 {
             leading.push(
                 slider(0.0_f32..=1.0_f32, displayed_vol, Message::VolumeChanged)
                     .step(0.01_f32)
@@ -13651,7 +16258,7 @@ impl App {
                     .into(),
             );
         }
-        let right_controls = self.view_top_right_controls(leading);
+        let right_controls = self.view_top_right_controls(leading, true);
 
         container(
             row![
@@ -13845,6 +16452,446 @@ impl App {
         .into()
     }
 
+    fn spotify_active_dot<'a>(active: bool, accent: iced::Color) -> Element<'a, Message> {
+        if active {
+            container(Space::new().width(4).height(4))
+                .style(move |_| container::Style {
+                    background: Some(accent.into()),
+                    border: iced::Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into()
+        } else {
+            Space::new().width(4).height(4).into()
+        }
+    }
+
+    fn render_theme_preview_card(
+        &self,
+        mode: ThemeMode,
+        card_w: Length,
+    ) -> Element<'_, Message> {
+        let p = theme::palette(self.settings.theme);
+        let t = self.tr();
+        let accent = theme::accent_color(self.settings.theme);
+        let tp = theme::preview_palette(mode);
+        let selected = self.settings.theme == mode;
+        let layout = theme::theme_layout(mode);
+
+        let mini_chrome: Element<'_, Message> = match layout {
+            theme::ThemeLayout::LiquidGlass => container(
+                row![
+                    container(Space::new().width(24).height(Length::Fill)).style(move |_| {
+                        container::Style {
+                            background: Some(
+                                iced::Color {
+                                    r: 0.08,
+                                    g: 0.14,
+                                    b: 0.25,
+                                    a: 0.78,
+                                }
+                                .into(),
+                            ),
+                            border: iced::Border {
+                                color: iced::Color {
+                                    r: 0.84,
+                                    g: 0.94,
+                                    b: 1.0,
+                                    a: 0.24,
+                                },
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                    container(
+                        column![
+                            row![
+                                container(Space::new().width(32).height(4)).style(move |_| {
+                                    container::Style {
+                                        background: Some(tp.accent.into()),
+                                        border: iced::Border {
+                                            radius: 2.0.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                                Space::new().width(Length::Fill),
+                                container(Space::new().width(9).height(9)).style(move |_| {
+                                    container::Style {
+                                        background: Some(tp.play_cta_bg.into()),
+                                        border: iced::Border {
+                                            radius: 4.5.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                            ]
+                            .align_y(Alignment::Center),
+                            container(Space::new().width(56).height(3)).style(move |_| {
+                                container::Style {
+                                    background: Some(tp.text_primary.into()),
+                                    border: iced::Border {
+                                        radius: 1.5.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                            container(Space::new().width(40).height(3)).style(move |_| {
+                                container::Style {
+                                    background: Some(tp.text_muted.into()),
+                                    border: iced::Border {
+                                        radius: 1.5.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                        ]
+                        .spacing(5)
+                        .padding([6, 7]),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(
+                            iced::Color {
+                                r: 0.06,
+                                g: 0.11,
+                                b: 0.21,
+                                a: 0.72,
+                            }
+                            .into(),
+                        ),
+                        border: iced::Border {
+                            color: iced::Color {
+                                r: 0.84,
+                                g: 0.94,
+                                b: 1.0,
+                                a: 0.20,
+                            },
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .spacing(3)
+                .padding(3),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(46.0))
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(tp.bg_top_tint.into()),
+                border: iced::Border {
+                    color: tp.border_strong,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into(),
+            theme::ThemeLayout::AppleMusic => container(
+                column![
+                    container(
+                        row![
+                            container(Space::new().width(10).height(3)).style(move |_| {
+                                container::Style {
+                                    background: Some(tp.accent.into()),
+                                    border: iced::Border {
+                                        radius: 1.5.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                            Space::new().width(Length::Fill),
+                            container(Space::new().width(34).height(6)).style(move |_| {
+                                container::Style {
+                                    background: Some(tp.bg_elevated.into()),
+                                    border: iced::Border {
+                                        radius: 3.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                            Space::new().width(Length::Fill),
+                        ]
+                        .padding([0, 6])
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fixed(12.0))
+                    .style(move |_| container::Style {
+                        background: Some(tp.bg_island.into()),
+                        ..Default::default()
+                    }),
+                    row![
+                        container(Space::new().width(24).height(Length::Fill)).style(move |_| {
+                            container::Style {
+                                background: Some(tp.bg_surface.into()),
+                                ..Default::default()
+                            }
+                        }),
+                        container(
+                            column![
+                                container(Space::new().width(50).height(3)).style(move |_| {
+                                    container::Style {
+                                        background: Some(tp.text_primary.into()),
+                                        border: iced::Border {
+                                            radius: 1.5.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                                container(Space::new().width(26).height(7)).style(move |_| {
+                                    container::Style {
+                                        background: Some(tp.accent.into()),
+                                        border: iced::Border {
+                                            radius: 3.0.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                            ]
+                            .spacing(5)
+                            .padding([7, 7]),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(tp.bg_island.into()),
+                            ..Default::default()
+                        }),
+                    ]
+                    .height(Length::Fill),
+                ]
+                .spacing(0),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(46.0))
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(tp.bg_base.into()),
+                border: iced::Border {
+                    color: tp.border_strong,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into(),
+            _ => container(
+                row![
+                    container(
+                        column![
+                            container(Space::new().width(14).height(3)).style(move |_| {
+                                container::Style {
+                                    background: Some(tp.text_muted.into()),
+                                    border: iced::Border {
+                                        radius: 1.5.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                            container(Space::new().width(10).height(3)).style(move |_| {
+                                container::Style {
+                                    background: Some(tp.overlay(0.28).into()),
+                                    border: iced::Border {
+                                        radius: 1.5.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                        ]
+                        .spacing(4)
+                        .padding([7, 5]),
+                    )
+                    .width(Length::Fixed(26.0))
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(tp.bg_surface.into()),
+                        border: iced::Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    container(
+                        column![
+                            container(
+                                row![
+                                    container(Space::new().width(28).height(4)).style(move |_| {
+                                        container::Style {
+                                            background: Some(tp.accent.into()),
+                                            border: iced::Border {
+                                                radius: 2.0.into(),
+                                                ..Default::default()
+                                            },
+                                            ..Default::default()
+                                        }
+                                    }),
+                                    Space::new().width(Length::Fill),
+                                    container(Space::new().width(10).height(10)).style(move |_| {
+                                        container::Style {
+                                            background: Some(tp.play_cta_bg.into()),
+                                            border: iced::Border {
+                                                radius: 5.0.into(),
+                                                ..Default::default()
+                                            },
+                                            ..Default::default()
+                                        }
+                                    }),
+                                ]
+                                .padding([0, 6])
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .height(Length::Fixed(18.0))
+                            .style(move |_| container::Style {
+                                background: Some(tp.bg_top_tint.into()),
+                                ..Default::default()
+                            }),
+                            column![
+                                container(Space::new().width(58).height(3.5)).style(move |_| {
+                                    container::Style {
+                                        background: Some(tp.text_primary.into()),
+                                        border: iced::Border {
+                                            radius: 1.75.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                                container(Space::new().width(38).height(3)).style(move |_| {
+                                    container::Style {
+                                        background: Some(tp.text_muted.into()),
+                                        border: iced::Border {
+                                            radius: 1.5.into(),
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    }
+                                }),
+                            ]
+                            .spacing(4)
+                            .padding([6, 6]),
+                        ]
+                        .spacing(0),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .style(move |_| container::Style {
+                        background: Some(tp.bg_island.into()),
+                        border: iced::Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .spacing(3)
+                .padding(3),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(46.0))
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(tp.bg_base.into()),
+                border: iced::Border {
+                    color: tp.border_strong,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            })
+            .into(),
+        };
+
+        let tag_label: Option<&str> = match mode {
+            ThemeMode::LiquidGlass => Some(t.onb_tag_glass),
+            ThemeMode::CatppuccinLatte => Some(t.onb_tag_light),
+            ThemeMode::SpotifyDark => Some("Spotify"),
+            ThemeMode::AppleMusic => Some("Apple"),
+            _ => None,
+        };
+        let mut meta_row = row![
+            text(mode.display_name())
+                .size(11.0)
+                .font(if selected { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                .color(p.text_primary)
+                .wrapping(text::Wrapping::None),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if let Some(tag) = tag_label {
+            let is_accent_tag = tp.is_glass || matches!(mode, ThemeMode::SpotifyDark | ThemeMode::AppleMusic);
+            meta_row = meta_row.push(
+                container(
+                    text(tag)
+                        .size(9.0)
+                        .font(FONT_MEDIUM)
+                        .color(if is_accent_tag { tp.accent } else { p.text_muted }),
+                )
+                .padding([1, 5])
+                .style(move |_| container::Style {
+                    background: Some(
+                        if is_accent_tag {
+                            iced::Color { a: 0.14, ..tp.accent }
+                        } else {
+                            p.overlay(0.08)
+                        }
+                        .into(),
+                    ),
+                    border: iced::Border {
+                        color: if is_accent_tag {
+                            iced::Color { a: 0.32, ..tp.accent }
+                        } else {
+                            p.border_subtle
+                        },
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+        if selected {
+            meta_row = meta_row.push(
+                container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                    background: Some(accent.into()),
+                    border: iced::Border {
+                        radius: 3.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        button(column![mini_chrome, meta_row].spacing(7))
+            .on_press(Message::SelectTheme(mode))
+            .style(move |th, s| theme::btn_onboarding_card(th, selected, s))
+            .width(card_w)
+            .padding([8, 8])
+            .into()
+    }
+
     fn view_settings(&self) -> Element<'_, Message> {
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
@@ -13897,6 +16944,55 @@ impl App {
             .width(Length::Fill)
         };
 
+        let query = self.settings_search.trim().to_lowercase();
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let matches_section = |keywords: &str| {
+            if tokens.is_empty() {
+                return true;
+            }
+            let hay = keywords.to_lowercase();
+            tokens.iter().all(|tok| hay.contains(tok))
+        };
+
+        let search_input = container(
+            row![
+                canvas(NavIcon {
+                    kind: NavIconKind::Search,
+                    color: p.text_muted,
+                })
+                .width(Length::Fixed(13.0))
+                .height(Length::Fixed(13.0)),
+                text_input(t.settings_search_placeholder, &self.settings_search)
+                    .on_input(Message::SettingsSearchChanged)
+                    .style(theme::omnibar_input)
+                    .size(12)
+                    .padding([4, 4])
+                    .width(Length::Fill),
+                if !self.settings_search.is_empty() {
+                    Element::from(
+                        button(
+                            canvas(UiIcon {
+                                kind: UiIconKind::CloseSmall,
+                                color: p.text_muted,
+                            })
+                            .width(Length::Fixed(10.0))
+                            .height(Length::Fixed(10.0)),
+                        )
+                        .on_press(Message::SettingsSearchChanged(String::new()))
+                        .style(theme::btn_icon_muted)
+                        .padding([2, 4]),
+                    )
+                } else {
+                    Space::new().width(0).into()
+                },
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 10])
+        .width(Length::Fixed(220.0))
+        .style(theme::omnibar_container);
+
         // Header
         let header = row![
             column![
@@ -13910,6 +17006,7 @@ impl App {
             ]
             .spacing(3)
             .width(Length::Fill),
+            search_input,
             button(text(t.btn_quit).size(12).font(FONT_MEDIUM))
                 .on_press(Message::QuitApp)
                 .style(theme::btn_danger)
@@ -14029,63 +17126,39 @@ impl App {
             .into()
         };
 
-        // Appearance group
-        let tp = theme::palette(self.settings.theme);
-        let active_swatches = row![
-            container(Space::new().width(14).height(14)).style(move |_| container::Style {
-                background: Some(tp.bg_base.into()),
-                border: iced::Border {
-                    color: tp.border_strong,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            }),
-            container(Space::new().width(14).height(14)).style(move |_| container::Style {
-                background: Some(tp.bg_island.into()),
-                border: iced::Border {
-                    color: tp.border_strong,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            }),
-            container(Space::new().width(14).height(14)).style(move |_| container::Style {
-                background: Some(tp.accent.into()),
-                border: iced::Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
+        // Appearance group — 3-column visual theme picker grid for all 13 themes
+        let mut theme_rows = column![].spacing(8).width(Length::Fill);
+        for chunk in ThemeMode::all().chunks(3) {
+            let mut r = row![].spacing(8).width(Length::Fill);
+            for &mode in chunk {
+                r = r.push(self.render_theme_preview_card(mode, Length::FillPortion(1)));
+            }
+            for _ in chunk.len()..3 {
+                r = r.push(Space::new().width(Length::FillPortion(1)));
+            }
+            theme_rows = theme_rows.push(r);
+        }
 
         let appearance_group = container(
             column![
                 container(
-                    row![
-                        column![
-                            text(t.lbl_theme).size(13).font(FONT_MEDIUM).color(p.text_primary),
-                            text(t.desc_theme).size(11).color(p.text_muted),
+                    column![
+                        row![
+                            column![
+                                text(t.lbl_theme).size(13).font(FONT_MEDIUM).color(p.text_primary),
+                                text(t.desc_theme).size(11).color(p.text_muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            text(self.settings.theme.display_name())
+                                .size(11)
+                                .font(FONT_SEMIBOLD)
+                                .color(accent),
                         ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        active_swatches,
-                        pick_list(
-                            ThemeMode::all(),
-                            Some(self.settings.theme),
-                            Message::SelectTheme,
-                        )
-                        .width(Length::Fixed(220.0))
-                        .padding([7, 12])
-                        .text_size(12)
-                        .style(theme::pick_list_style)
-                        .menu_style(theme::pick_list_menu_style),
+                        .align_y(Alignment::Center),
+                        theme_rows,
                     ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                    .spacing(12),
                 )
                 .padding([14, 18])
                 .width(Length::Fill),
@@ -14405,22 +17478,84 @@ impl App {
             Message::ToggleGlobalHotkeys,
         )];
         if self.settings.global_hotkeys_enabled {
-            let mut keycaps = column![].spacing(6);
-            for (idx, spec) in sc_platform::default_hotkey_specs().into_iter().enumerate() {
-                keycaps = keycaps.push(
-                    row![
-                        text(i18n::hotkey_label(t, idx))
-                            .size(12)
-                            .color(p.text_muted)
-                            .width(Length::Fill),
-                        text(spec.shortcut_display)
-                            .size(12)
+            let mut keycaps = column![].spacing(8);
+            for (idx, &action) in HotkeyAction::all().iter().enumerate() {
+                let is_recording = self.recording_hotkey == Some(action);
+                let err_msg = self.hotkey_registration_errors.get(&action);
+                let raw_binding = self.settings.global_hotkey_bindings.get(action);
+                let cap_label = if is_recording {
+                    t.hotkey_press_keys.to_string()
+                } else if let Some(raw) = raw_binding {
+                    sc_platform::format_hotkey_display(raw)
+                } else {
+                    t.hotkey_disabled.to_string()
+                };
+                let has_err = err_msg.is_some() && !is_recording;
+                let mut row_el = row![
+                    text(i18n::hotkey_label(t, idx))
+                        .size(12)
+                        .color(p.text_muted)
+                        .width(Length::Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if has_err {
+                    row_el = row_el.push(
+                        text(t.hotkey_conflict_os)
+                            .size(10.5)
+                            .color(p.danger),
+                    );
+                }
+                row_el = row_el.push(
+                    button(
+                        text(cap_label)
+                            .size(11.5)
                             .font(FONT_MEDIUM)
-                            .color(p.text_primary),
-                    ]
-                    .align_y(Alignment::Center),
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .on_press(if is_recording {
+                        Message::CancelRecordingHotkey
+                    } else {
+                        Message::StartRecordingHotkey(action)
+                    })
+                    .style(move |th, s| theme::btn_hotkey_cap(th, is_recording, has_err, s))
+                    .padding([4, 10]),
                 );
+                if raw_binding.is_some() && !is_recording {
+                    row_el = row_el.push(
+                        button(
+                            canvas(UiIcon {
+                                kind: UiIconKind::CloseSmall,
+                                color: p.text_muted,
+                            })
+                            .width(Length::Fixed(10.0))
+                            .height(Length::Fixed(10.0)),
+                        )
+                        .on_press(Message::ClearHotkeyBinding(action))
+                        .style(theme::btn_icon_muted)
+                        .padding([4, 5]),
+                    );
+                }
+                keycaps = keycaps.push(row_el);
             }
+            keycaps = keycaps.push(
+                row![
+                    text(t.hotkey_hint_rebind)
+                        .size(10.5)
+                        .color(p.text_muted)
+                        .width(Length::Fill),
+                    button(
+                        text(t.hotkey_reset_defaults)
+                            .size(11)
+                            .font(FONT_MEDIUM),
+                    )
+                    .on_press(Message::ResetDefaultHotkeys)
+                    .style(move |th, s| theme::btn_subtle_pill(th, false, s))
+                    .padding([4, 10]),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
             hotkeys_section = hotkeys_section.push(
                 container(keycaps)
                     .padding(iced::Padding {
@@ -15146,18 +18281,84 @@ impl App {
             .width(Length::Fill)
             .style(theme::settings_group);
 
-        let content = column![
-            header,
-            account_card,
-            column![section_header(t.sec_appearance), appearance_group].spacing(10),
-            column![section_header(t.sec_audio_playback), audio_group].spacing(10),
-            column![section_header(t.sec_desktop), desktop_group].spacing(10),
-            column![section_header(t.sec_scripts), scripts_group, companion_group].spacing(10),
-            column![section_header(t.sec_blocklist), blocklist_group].spacing(10),
-            column![section_header(t.sec_storage_about), storage_group].spacing(10),
-        ]
-        .spacing(24)
-        .padding(iced::Padding {
+        let mut content = column![header];
+        let mut matched_any = false;
+        if matches_section("account login sign in out soundcloud profil konto anmelden abmelden") {
+            matched_any = true;
+            content = content.push(account_card);
+        }
+        if matches_section(&format!(
+            "{} appearance theme dark light liquid glass hyperglass apple music spotify language sprache wizard onboarding setup",
+            t.sec_appearance
+        )) {
+            matched_any = true;
+            content = content
+                .push(column![section_header(t.sec_appearance), appearance_group].spacing(10));
+        }
+        if matches_section(&format!(
+            "{} audio playback output device speaker crossfade curve duration auto level lufs loudness normalize drm widevine webview studio eq equalizer reverb speed dj voice",
+            t.sec_audio_playback
+        )) {
+            matched_any = true;
+            content = content
+                .push(column![section_header(t.sec_audio_playback), audio_group].spacing(10));
+        }
+        if matches_section(&format!(
+            "{} desktop tray close hotkeys shortcuts autostart startup discord rpc live sync update version",
+            t.sec_desktop
+        )) {
+            matched_any = true;
+            content =
+                content.push(column![section_header(t.sec_desktop), desktop_group].spacing(10));
+        }
+        if matches_section(&format!(
+            "{} scripts plugins extensions companion api http websocket port token",
+            t.sec_scripts
+        )) {
+            matched_any = true;
+            content = content.push(
+                column![section_header(t.sec_scripts), scripts_group, companion_group].spacing(10),
+            );
+        }
+        if matches_section(&format!(
+            "{} blocklist blocked hidden tracks artists sperrliste blockiert",
+            t.sec_blocklist
+        )) {
+            matched_any = true;
+            content = content
+                .push(column![section_header(t.sec_blocklist), blocklist_group].spacing(10));
+        }
+        if matches_section(&format!(
+            "{} storage cache artwork database logs diagnostic report about version reset speicher",
+            t.sec_storage_about
+        )) {
+            matched_any = true;
+            content = content
+                .push(column![section_header(t.sec_storage_about), storage_group].spacing(10));
+        }
+        if !matched_any {
+            content = content.push(
+                container(
+                    column![
+                        text(t.settings_no_matches)
+                            .size(13)
+                            .font(FONT_MEDIUM)
+                            .color(p.text_muted),
+                        button(text(t.btn_dismiss).size(11).font(FONT_MEDIUM))
+                            .on_press(Message::SettingsSearchChanged(String::new()))
+                            .style(theme::btn_subtle)
+                            .padding([6, 12]),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center),
+                )
+                .padding([36, 24])
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .style(theme::settings_group),
+            );
+        }
+        content = content.spacing(24).padding(iced::Padding {
             top: 26.0,
             right: 32.0,
             bottom: 36.0,
@@ -15197,35 +18398,6 @@ impl App {
         let expanded = self.sidebar_anim.value() >= 0.55;
 
         if !expanded {
-            let collapsed_nav_item =
-                |label: &'static str, icon_kind: NavIconKind, target: ActiveNav| {
-                    let active = self.active_nav == target;
-                    let icon_color = if active { accent } else { p.text_muted };
-                    icon_tooltip(
-                        button(
-                            container(
-                                canvas(NavIcon {
-                                    kind: icon_kind,
-                                    color: icon_color,
-                                })
-                                .width(Length::Fixed(16.0))
-                                .height(Length::Fixed(16.0)),
-                            )
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .align_x(Alignment::Center)
-                            .align_y(Alignment::Center),
-                        )
-                        .on_press(Message::SelectNav(target))
-                        .style(move |t, s| theme::btn_nav(t, active, s))
-                        .width(Length::Fixed(44.0))
-                        .height(Length::Fixed(38.0))
-                        .padding(0),
-                        label,
-                        tooltip::Position::Right,
-                    )
-                };
-
             let mut pl_tiles = column![].spacing(6).align_x(Alignment::Center);
             for pl in &self.playlists {
                 let pid = pl.id;
@@ -15341,12 +18513,30 @@ impl App {
                     tooltip::Position::Right,
                 ));
             }
-            rail_nav = rail_nav
-                .push(collapsed_nav_item(t.nav_likes, NavIconKind::Likes, ActiveNav::Likes))
-                .push(collapsed_nav_item(t.nav_feed, NavIconKind::Feed, ActiveNav::Feed))
-                .push(collapsed_nav_item(t.nav_dj_radio, NavIconKind::Dj, ActiveNav::DjRadio))
-                .push(collapsed_nav_item(t.nav_studio, NavIconKind::Studio, ActiveNav::Studio))
-                .push(collapsed_nav_item(t.nav_stats, NavIconKind::Stats, ActiveNav::Stats));
+            let mode = self.settings.theme;
+            let likes_active = self.active_nav == ActiveNav::Likes;
+            rail_nav = rail_nav.push(icon_tooltip(
+                button(
+                    container(
+                        canvas(TransportIcon {
+                            kind: IconKind::Heart,
+                            color: iced::Color::WHITE,
+                        })
+                        .width(Length::Fixed(17.0))
+                        .height(Length::Fixed(17.0)),
+                    )
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(42.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(move |_| theme::likes_cover_art(mode)),
+                )
+                .on_press(Message::SelectNav(ActiveNav::Likes))
+                .style(move |t, s| theme::btn_collapsed_playlist_tile(t, likes_active, s))
+                .padding(3),
+                format!("{} · {} {}", t.nav_likes, self.likes.len(), t.tracks_word),
+                tooltip::Position::Right,
+            ));
 
             let rail = column![
                 expand_btn,
@@ -15376,31 +18566,10 @@ impl App {
                 .into();
         }
 
-        let pl_art_sz: f32 = 32.0;
-
-        let nav_item = |label: &'static str, icon_kind: NavIconKind, target: ActiveNav| {
-            let active = self.active_nav == target;
-            let icon_color = if active { accent } else { p.text_muted };
-            button(
-                row![
-                    canvas(NavIcon {
-                        kind: icon_kind,
-                        color: icon_color,
-                    })
-                    .width(Length::Fixed(15.0))
-                    .height(Length::Fixed(15.0)),
-                    text(label)
-                        .size(13)
-                        .font(if active { FONT_MEDIUM } else { FONT_REGULAR })
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::SelectNav(target))
-            .style(move |t, s| theme::btn_nav(t, active, s))
-            .padding([8, 12])
-            .width(Length::Fill)
+        let pl_art_sz: f32 = 40.0;
+        let pl_art_radius: f32 = match theme::theme_layout(self.settings.theme) {
+            theme::ThemeLayout::LiquidGlass | theme::ThemeLayout::AppleMusic => 8.0,
+            theme::ThemeLayout::Spotify | theme::ThemeLayout::StudioMatte => 6.0,
         };
 
         let mut pl_col = column![].spacing(4).padding(iced::Padding {
@@ -15426,7 +18595,7 @@ impl App {
                 image(handle.clone())
                     .width(pl_art_sz)
                     .height(pl_art_sz)
-                    .border_radius(3.0)
+                    .border_radius(pl_art_radius)
                     .content_fit(ContentFit::Cover)
                     .into()
             } else {
@@ -15497,9 +18666,11 @@ impl App {
                     container(
                         column![
                             text(truncate_for_width(&pl.title, m.sidebar_text_px, 13.0))
-                                .size(12)
+                                .size(12.5)
                                 .font(if highlighted { FONT_SEMIBOLD } else { FONT_MEDIUM })
-                                .color(if highlighted {
+                                .color(if is_playing_pl {
+                                    accent
+                                } else if active {
                                     p.text_primary
                                 } else {
                                     p.text_muted
@@ -15682,17 +18853,51 @@ impl App {
                 .padding([0, 6]),
             );
         }
-        content = content
-            .push(
+        let mode = self.settings.theme;
+        let likes_active = self.active_nav == ActiveNav::Likes;
+        let pinned_likes = button(
+            row![
+                container(
+                    canvas(TransportIcon {
+                        kind: IconKind::Heart,
+                        color: iced::Color::WHITE,
+                    })
+                    .width(Length::Fixed(14.0))
+                    .height(Length::Fixed(14.0)),
+                )
+                .width(Length::Fixed(pl_art_sz))
+                .height(Length::Fixed(pl_art_sz))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| theme::likes_cover_art(mode)),
                 column![
-                    nav_item(t.nav_likes, NavIconKind::Likes, ActiveNav::Likes),
-                    nav_item(t.nav_feed, NavIconKind::Feed, ActiveNav::Feed),
-                    nav_item(t.nav_dj_radio, NavIconKind::Dj, ActiveNav::DjRadio),
-                    nav_item(t.nav_studio, NavIconKind::Studio, ActiveNav::Studio),
-                    nav_item(t.nav_stats, NavIconKind::Stats, ActiveNav::Stats),
+                    text(t.nav_likes)
+                        .size(12)
+                        .font(if likes_active { FONT_SEMIBOLD } else { FONT_MEDIUM })
+                        .color(if likes_active {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        })
+                        .wrapping(text::Wrapping::None),
+                    text(format!("{} {}", self.likes.len(), t.tracks_word))
+                        .size(11)
+                        .color(p.text_muted)
+                        .wrapping(text::Wrapping::None),
                 ]
-                .spacing(3),
-            )
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::SelectNav(ActiveNav::Likes))
+        .style(move |t, s| theme::btn_playlist_card(t, likes_active, s))
+        .padding([6, 8])
+        .width(Length::Fill);
+
+        content = content
+            .push(pinned_likes)
             .push(
                 container(Space::new().height(1).width(Length::Fill))
                     .style(theme::hairline_divider),
@@ -15854,443 +19059,6 @@ impl App {
             .style(theme::sidebar_surface)
             .clip(true)
             .into()
-    }
-
-    fn view_dj_radio(&self) -> Element<'_, Message> {
-        let p = theme::palette(self.settings.theme);
-        let t = self.tr();
-        let accent = theme::accent_color(self.settings.theme);
-        let active = self.dj_radio.is_active();
-        let cur_chapter = self.dj_radio.current_chapter();
-        let next_chapter = self.dj_radio.next_chapter();
-
-        let section_header = |label: &'static str| {
-            text(label)
-                .size(11)
-                .font(FONT_SEMIBOLD)
-                .color(p.text_muted)
-        };
-
-        let playlist_tracks = self.collect_playlist_tracks();
-        let lib = DjRadioLibrary {
-            likes: &self.likes,
-            feed: &self.feed,
-            playlist_tracks: &playlist_tracks,
-            discovery_pool: &self.dj_discovery_pool,
-            genre_discovery: &self.dj_genre_discovery,
-            discovery_seed: self.dj_discovery_seed_info.clone(),
-            play_stats: &self.dj_play_stats_cache,
-            blocked_tracks: self.queue.blocked_tracks(),
-            blocked_artists: self.queue.blocked_artists(),
-            drm_policy: self.effective_shuffle_drm_policy(),
-            include_discovery: self.settings.dj_radio_include_discovery,
-        };
-        let detected_genres = DjRadioSession::detected_genres(&lib, 8);
-        let lib_count = {
-            let mut seen = HashSet::new();
-            self.likes
-                .iter()
-                .chain(playlist_tracks.iter())
-                .chain(self.feed.iter())
-                .filter(|tr| tr.id > 0 && seen.insert(tr.id))
-                .count()
-        };
-
-        // Card 1 — Live DJ Deck
-        let eyebrow_txt = if active {
-            t.dj_radio_eyebrow_live
-        } else {
-            t.dj_radio_eyebrow_idle
-        };
-        let headline = match cur_chapter {
-            Some(ch) => ch.kind.display_title(),
-            None => t.dj_radio_idle_title.to_string(),
-        };
-        let host = self.settings.dj_voice_id.host_name();
-        let sub_text = if let Some(ch) = cur_chapter {
-            let pos = (self.dj_radio.current_track_pos() + 1).min(ch.tracks.len().max(1));
-            format!("{host} · Track {pos}/{} · Set #{}", ch.tracks.len(), self.dj_radio.chapters_played())
-        } else if lib_count > 0 {
-            format!(
-                "{host} · {lib_count} tracks across Likes, Playlists & Feed{}",
-                if self.settings.dj_radio_include_discovery {
-                    " + Discovery"
-                } else {
-                    ""
-                }
-            )
-        } else {
-            t.dj_radio_empty_library.to_string()
-        };
-
-        let mut action_row = row![].spacing(10).align_y(Alignment::Center);
-        if active {
-            action_row = action_row
-                .push(
-                    button(
-                        row![
-                            canvas(TransportIcon {
-                                kind: IconKind::Next,
-                                color: p.bg_base,
-                            })
-                            .width(Length::Fixed(13.0))
-                            .height(Length::Fixed(13.0)),
-                            text(t.dj_radio_btn_change_vibe).size(13).font(FONT_SEMIBOLD),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::DjRadioSkipVibe)
-                    .style(theme::btn_accent)
-                    .padding([10, 18]),
-                )
-                .push(
-                    button(text(t.dj_radio_btn_stop).size(12).font(FONT_MEDIUM))
-                        .on_press(Message::StopDjRadio)
-                        .style(theme::btn_subtle)
-                        .padding([9, 14]),
-                );
-        } else {
-            action_row = action_row.push(
-                button(
-                    row![
-                        canvas(TransportIcon {
-                            kind: IconKind::Play,
-                            color: p.bg_base,
-                        })
-                        .width(Length::Fixed(13.0))
-                        .height(Length::Fixed(13.0)),
-                        text(t.dj_radio_btn_start).size(13).font(FONT_SEMIBOLD),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::StartDjRadio)
-                .style(theme::btn_accent)
-                .padding([10, 20]),
-            );
-        }
-        if self.dj_discovery_fetching {
-            action_row = action_row.push(
-                text("Digging SoundCloud…")
-                    .size(11)
-                    .color(p.text_muted),
-            );
-        }
-
-        let mut hero_col = column![
-            row![
-                canvas(NavIcon {
-                    kind: NavIconKind::Dj,
-                    color: if active { accent } else { p.text_muted },
-                })
-                .width(Length::Fixed(14.0))
-                .height(Length::Fixed(14.0)),
-                text(eyebrow_txt)
-                    .size(10)
-                    .font(FONT_SEMIBOLD)
-                    .color(if active { accent } else { p.text_muted }),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            text(headline)
-                .size(28)
-                .font(FONT_BOLD)
-                .color(p.text_primary),
-            text(sub_text).size(12).color(p.text_muted),
-        ]
-        .spacing(6);
-
-        if active
-            && let Some(line) = &self.dj_last_spoken_line
-        {
-            hero_col = hero_col.push(
-                text(format!("“{line}”"))
-                    .size(12)
-                    .color(p.text_muted),
-            );
-        }
-
-        hero_col = hero_col
-            .push(Space::new().height(6))
-            .push(action_row)
-            .push(Space::new().height(6))
-            .push(
-                container(Space::new().height(1).width(Length::Fill))
-                    .style(theme::hairline_divider),
-            )
-            .push(
-                row![
-                    column![
-                        text(t.dj_radio_discovery_toggle)
-                            .size(12)
-                            .font(FONT_MEDIUM)
-                            .color(p.text_primary),
-                        text(t.dj_radio_discovery_desc)
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    toggler(self.settings.dj_radio_include_discovery)
-                        .on_toggle(|_| Message::ToggleDjRadioDiscovery)
-                        .size(18.0)
-                        .style(theme::toggler_style),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                row![
-                    text(t.dj_voice_title)
-                        .size(12)
-                        .font(FONT_MEDIUM)
-                        .color(p.text_primary),
-                    Space::new().width(Length::Fill),
-                    pick_list(
-                        DjVoiceId::all(),
-                        Some(self.settings.dj_voice_id),
-                        Message::SelectDjVoiceId,
-                    )
-                    .style(theme::pick_list_style)
-                    .menu_style(theme::pick_list_menu_style)
-                    .text_size(11.0)
-                    .padding([5, 9])
-                    .width(Length::Fixed(190.0)),
-                    toggler(self.settings.dj_voice_enabled)
-                        .on_toggle(|_| Message::ToggleDjVoiceEnabled)
-                        .size(18.0)
-                        .style(theme::toggler_style),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            );
-
-        let hero_card = container(hero_col.spacing(10))
-            .padding([20, 22])
-            .width(Length::Fill)
-            .style(theme::settings_group);
-
-        // Card 2 — Jump to Vibe or Genre
-        let cur_key = cur_chapter.map(|c| c.kind.key());
-        let chip = |label: String, kind: DjChapterKind| {
-            let is_cur = cur_key.as_deref() == Some(kind.key().as_str());
-            button(
-                text(label)
-                    .size(11)
-                    .font(if is_cur { FONT_SEMIBOLD } else { FONT_MEDIUM })
-                    .wrapping(text::Wrapping::None),
-            )
-            .on_press(Message::DjRadioPickChapter(kind))
-            .style(move |th, s| theme::btn_segment(th, is_cur, s))
-            .padding([7, 12])
-        };
-
-        let mut mood_row = row![].spacing(6).align_y(Alignment::Center);
-        mood_row = mood_row
-            .push(chip(
-                t.dj_radio_chip_heavy.to_string(),
-                DjChapterKind::HeavyRotation,
-            ))
-            .push(chip(
-                t.dj_radio_chip_throwbacks.to_string(),
-                DjChapterKind::Throwbacks,
-            ));
-        if self.settings.dj_radio_include_discovery {
-            let (sa, st) = self
-                .dj_discovery_seed_info
-                .clone()
-                .unwrap_or_else(|| (None, "your library".to_string()));
-            mood_row = mood_row.push(chip(
-                t.dj_radio_chip_discovery.to_string(),
-                DjChapterKind::FreshDiscovery {
-                    seed_artist: sa,
-                    seed_title: st,
-                },
-            ));
-        }
-        if self.feed.len() >= 2 {
-            mood_row = mood_row.push(chip(
-                t.dj_radio_chip_feed.to_string(),
-                DjChapterKind::FromYourFeed,
-            ));
-        }
-
-        let mut vibe_col = column![
-            scrollable(mood_row)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::default()
-                ))
-                .style(theme::scrollable_style),
-        ]
-        .spacing(8);
-
-        if !detected_genres.is_empty() {
-            let mut genre_row = row![].spacing(6).align_y(Alignment::Center);
-            for (genre, count) in detected_genres {
-                genre_row = genre_row.push(chip(
-                    format!("{genre} ({count})"),
-                    DjChapterKind::GenreSpotlight { genre },
-                ));
-            }
-            vibe_col = vibe_col.push(
-                scrollable(genre_row)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::default()
-                    ))
-                    .style(theme::scrollable_style),
-            );
-        }
-
-        let vibes_card = container(vibe_col)
-            .padding([14, 16])
-            .width(Length::Fill)
-            .style(theme::settings_group);
-
-        // Card 3 — Current Set Tracklist
-        let playing_id = self.current_track.as_ref().map(|tr| tr.id);
-        let mut set_col = column![].spacing(4);
-        if let Some(ch) = cur_chapter {
-            for (idx, tr) in ch.tracks.iter().enumerate() {
-                let is_cur = playing_id == Some(tr.id);
-                let thumb: Element<'_, Message> = if let Some(raw) = tr.effective_artwork_url()
-                    && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
-                {
-                    image(handle.clone())
-                        .width(36)
-                        .height(36)
-                        .border_radius(4.0)
-                        .content_fit(ContentFit::Cover)
-                        .into()
-                } else {
-                    container(
-                        text(artwork_monogram(&tr.title))
-                            .size(11)
-                            .font(FONT_SEMIBOLD)
-                            .color(p.text_muted),
-                    )
-                    .width(Length::Fixed(36.0))
-                    .height(Length::Fixed(36.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(theme::artwork_placeholder)
-                    .into()
-                };
-                let index_el: Element<'_, Message> = if is_cur {
-                    canvas(TransportIcon {
-                        kind: IconKind::Play,
-                        color: accent,
-                    })
-                    .width(Length::Fixed(10.0))
-                    .height(Length::Fixed(10.0))
-                    .into()
-                } else {
-                    text(format!("{}", idx + 1))
-                        .size(11)
-                        .color(p.text_muted)
-                        .into()
-                };
-                let row_btn = button(
-                    row![
-                        container(index_el)
-                            .width(Length::Fixed(18.0))
-                            .align_x(Alignment::Center),
-                        thumb,
-                        column![
-                            text(truncate_chars(&tr.title, 48))
-                                .size(13)
-                                .font(if is_cur { FONT_SEMIBOLD } else { FONT_MEDIUM })
-                                .color(if is_cur { accent } else { p.text_primary })
-                                .wrapping(text::Wrapping::None),
-                            text(truncate_chars(tr.artist_name(), 44))
-                                .size(11)
-                                .color(p.text_muted)
-                                .wrapping(text::Wrapping::None),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        text(format_duration_ms(tr.duration))
-                            .size(11)
-                            .color(p.text_muted),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::DjRadioPlaySetTrack(tr.id))
-                .style(move |th, s| theme::btn_track_row(th, is_cur, s))
-                .padding([7, 10])
-                .width(Length::Fill);
-                set_col = set_col.push(row_btn);
-            }
-            if let Some(lh) = next_chapter {
-                set_col = set_col
-                    .push(Space::new().height(4))
-                    .push(
-                        container(Space::new().height(1).width(Length::Fill))
-                            .style(theme::hairline_divider),
-                    )
-                    .push(Space::new().height(4))
-                    .push(
-                        text(format!(
-                            "{}: {} · {} {}",
-                            t.dj_radio_up_next_set,
-                            lh.kind.display_title(),
-                            lh.tracks.len(),
-                            t.tracks_word
-                        ))
-                        .size(11)
-                        .color(p.text_muted),
-                    );
-            }
-        } else {
-            set_col = set_col.push(
-                text(t.dj_radio_empty_library)
-                    .size(12)
-                    .color(p.text_muted),
-            );
-        }
-
-        let set_card = container(set_col)
-            .padding([14, 16])
-            .width(Length::Fill)
-            .style(theme::settings_group);
-
-        let content = column![
-            hero_card,
-            column![section_header(t.dj_radio_pick_vibe_hdr), vibes_card].spacing(10),
-            column![section_header(t.dj_radio_in_this_set), set_card].spacing(10),
-        ]
-        .spacing(20)
-        .padding(iced::Padding {
-            top: 26.0,
-            right: 32.0,
-            bottom: 36.0,
-            left: 32.0,
-        });
-
-        let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
-        let centered = container(
-            container(content)
-                .max_width(820.0)
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .align_x(Alignment::Center);
-        container(
-            scrollable(centered)
-                .height(Length::Fill)
-                .style(theme::scrollable_style),
-        )
-        .padding(iced::Padding {
-            top: enter_offset,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::panel_main)
-        .into()
     }
 
     fn view_studio(&self) -> Element<'_, Message> {
@@ -16807,6 +19575,27 @@ impl App {
                 .style(theme::hairline_divider),
             row![
                 column![
+                    text(t.dj_radio_discovery_toggle)
+                        .size(14)
+                        .font(FONT_SEMIBOLD)
+                        .color(p.text_primary),
+                    text(t.dj_radio_discovery_desc)
+                        .size(11)
+                        .color(p.text_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                toggler(self.settings.dj_radio_include_discovery)
+                    .on_toggle(|_| Message::ToggleDjRadioDiscovery)
+                    .size(20.0)
+                    .style(theme::toggler_style),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            container(Space::new().height(1).width(Length::Fill))
+                .style(theme::hairline_divider),
+            row![
+                column![
                     text(t.dj_voice_title)
                         .size(14)
                         .font(FONT_SEMIBOLD)
@@ -17215,30 +20004,54 @@ impl App {
         let accent = theme::accent_color(self.settings.theme);
         let playing_id = self.current_track.as_ref().map(|t| t.id);
 
-        let stat_card = |label: &'static str, value: String| {
-            container(
-                column![
+        let stat_card = |label: &'static str, value: String, featured: bool| {
+            let mut inner = column![].spacing(6);
+            if featured {
+                inner = inner.push(
+                    container(Space::new().width(28).height(3)).style(move |_| {
+                        container::Style {
+                            background: Some(accent.into()),
+                            border: iced::Border {
+                                radius: 1.5.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                );
+            }
+            inner = inner
+                .push(
                     text(label)
                         .size(10)
                         .font(FONT_SEMIBOLD)
                         .color(p.text_muted),
+                )
+                .push(
                     text(value)
-                        .size(22)
+                        .size(26)
                         .font(FONT_BOLD)
                         .color(p.text_primary),
-                ]
-                .spacing(5),
-            )
-            .padding([14, 16])
-            .width(Length::Fill)
-            .style(theme::settings_group)
+                );
+            container(inner)
+                .padding([16, 18])
+                .width(Length::Fill)
+                .style(theme::settings_group)
         };
 
         let cards = row![
-            stat_card(t.stat_listening_time, format!("{hours}h {mins}m")),
-            stat_card(t.stat_total_plays, self.stats_summary.total_plays.to_string()),
-            stat_card(t.stat_unique_tracks, self.stats_summary.unique_tracks.to_string()),
-            stat_card(t.stat_queue_round, format!("R{}", self.queue.round())),
+            stat_card(t.stat_listening_time, format!("{hours}h {mins}m"), true),
+            stat_card(
+                t.stat_total_plays,
+                self.stats_summary.total_plays.to_string(),
+                false,
+            ),
+            stat_card(
+                t.stat_unique_tracks,
+                self.stats_summary.unique_tracks.to_string(),
+                false,
+            ),
+            stat_card(t.stat_queue_round, format!("R{}", self.queue.round()), false),
         ]
         .spacing(12);
 
@@ -17275,9 +20088,9 @@ impl App {
                     && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
                 {
                     image(handle.clone())
-                        .width(40)
-                        .height(40)
-                        .border_radius(7.0)
+                        .width(42)
+                        .height(42)
+                        .border_radius(8.0)
                         .content_fit(ContentFit::Cover)
                         .into()
                 } else {
@@ -17287,8 +20100,8 @@ impl App {
                             .font(FONT_SEMIBOLD)
                             .color(p.text_muted),
                     )
-                    .width(Length::Fixed(40.0))
-                    .height(Length::Fixed(40.0))
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(42.0))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
                     .style(theme::artwork_placeholder)
@@ -17448,6 +20261,17 @@ impl App {
                 .or_else(|| self.playlists.iter().find(|p| p.id == *pid))
                 .map(|p| p.title.clone())
                 .unwrap_or_else(|| format!("Playlist #{pid}")),
+            ActiveNav::Artist { id, name } => self
+                .loaded_artists
+                .get(id)
+                .map(|a| {
+                    if a.profile.username.is_empty() {
+                        name.clone()
+                    } else {
+                        a.profile.username.clone()
+                    }
+                })
+                .unwrap_or_else(|| name.clone()),
             ActiveNav::Search => format!("{}: {}", t.nav_search, self.search_query),
             ActiveNav::PasteUrl => self.resolved_title.clone(),
         };
@@ -17458,7 +20282,19 @@ impl App {
 
         let total_ms: u64 = all_tracks.iter().map(|t| t.duration).sum();
         let total_mins = total_ms / 60_000;
-        let subtitle = if total_mins >= 60 {
+        let subtitle = if let ActiveNav::Artist { id, .. } = &self.active_nav
+            && let Some(artist) = self.loaded_artists.get(id)
+        {
+            format!(
+                "{} {} · {} {} · {} {}",
+                artist.profile.followers_count,
+                t.lbl_followers_word,
+                all_count,
+                t.tracks_word,
+                artist.playlists.len(),
+                t.lbl_artist_playlists.to_lowercase(),
+            )
+        } else if total_mins >= 60 {
             format!(
                 "{} {} · {}h {}m{}",
                 all_count,
@@ -17489,6 +20325,11 @@ impl App {
                         .and_then(|p| playlist_cover_url(p, None))
                 })
                 .map(str::to_string),
+            ActiveNav::Artist { id, .. } => self
+                .loaded_artists
+                .get(id)
+                .and_then(|a| a.profile.avatar_url.as_deref())
+                .map(str::to_string),
             ActiveNav::Likes => None,
             _ => tracks
                 .first()
@@ -17500,17 +20341,26 @@ impl App {
         let hero_cover_radius = match hero_layout {
             theme::ThemeLayout::AppleMusic => 10.0,
             theme::ThemeLayout::LiquidGlass => 12.0,
-            theme::ThemeLayout::Spotify => 6.0,
-            theme::ThemeLayout::StudioMatte => 4.0,
+            theme::ThemeLayout::Spotify | theme::ThemeLayout::StudioMatte => 8.0,
         };
-        let hero_cover: Element<'_, Message> = if self.active_nav == ActiveNav::Likes {
+        let hero_dominant: Option<[u8; 3]> = if self.active_nav == ActiveNav::Likes {
+            let c = p.likes_grad.0;
+            Some([(c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8])
+        } else {
+            hero_art_url.as_deref().and_then(|raw| {
+                self.artwork_cache
+                    .dominant_color(&large_artwork_url(raw))
+                    .or_else(|| self.artwork_cache.dominant_color(&thumbnail_url(raw)))
+            })
+        };
+        let hero_cover_inner: Element<'_, Message> = if self.active_nav == ActiveNav::Likes {
             container(
                 canvas(TransportIcon {
                     kind: IconKind::Heart,
                     color: iced::Color::WHITE,
                 })
-                .width(Length::Fixed(if m.hero_cover_sz < 104.0 { 28.0 } else { 36.0 }))
-                .height(Length::Fixed(if m.hero_cover_sz < 104.0 { 28.0 } else { 36.0 })),
+                .width(Length::Fixed(if m.hero_cover_sz < 112.0 { 30.0 } else { 40.0 }))
+                .height(Length::Fixed(if m.hero_cover_sz < 112.0 { 30.0 } else { 40.0 })),
             )
             .width(Length::Fixed(m.hero_cover_sz))
             .height(Length::Fixed(m.hero_cover_sz))
@@ -17533,7 +20383,7 @@ impl App {
         } else {
             container(
                 text(artwork_monogram(&header_title))
-                    .size(if m.hero_cover_sz < 104.0 { 22 } else { 28 })
+                    .size(if m.hero_cover_sz < 112.0 { 24 } else { 32 })
                     .font(FONT_BOLD)
                     .color(p.text_muted),
             )
@@ -17544,20 +20394,25 @@ impl App {
             .style(theme::artwork_placeholder)
             .into()
         };
+        let hero_cover: Element<'_, Message> = container(hero_cover_inner)
+            .style(move |_| theme::hero_cover_frame(mode))
+            .into();
 
         let hero_eyebrow = match &self.active_nav {
             ActiveNav::Feed => t.eyebrow_feed,
             ActiveNav::Playlist(_) => t.eyebrow_playlist,
+            ActiveNav::Artist { .. } => t.eyebrow_artist,
             ActiveNav::Search => t.eyebrow_search,
             ActiveNav::PasteUrl => t.eyebrow_url,
             _ => t.eyebrow_likes,
         };
-        let hero_title_size: f32 = if m.hero_cover_sz < 108.0 { 28.0 } else { 36.0 };
+        let hero_title_size: f32 = if m.hero_cover_sz < 116.0 { 30.0 } else { 38.0 };
         let playing_this_source = self.is_playing()
             && self.queue.active_sources().iter().any(|(s, _)| match &self.active_nav {
                 ActiveNav::Likes => *s == SourceId::Likes,
                 ActiveNav::Feed => *s == SourceId::Feed,
                 ActiveNav::Playlist(pid) => *s == SourceId::Playlist(*pid),
+                ActiveNav::Artist { id, .. } => *s == SourceId::UserTracks(*id),
                 ActiveNav::Search => *s == SourceId::Search(self.search_query.clone()),
                 ActiveNav::PasteUrl => *s == SourceId::Search(self.resolved_title.clone()),
                 _ => false,
@@ -17568,13 +20423,33 @@ impl App {
             Message::PlayFromActiveSource(None, false)
         };
         let shuffle_on = self.queue.shuffle_enabled();
+        let filter_active = self.list_filter_open || !self.list_filter.is_empty();
+        let dj_orb_active = self.dj_chat_open || self.dj_radio.is_active();
+        let dj_phase = self
+            .anim_now
+            .saturating_duration_since(self.app_started_at)
+            .as_secs_f32();
+        let dj_speaking = self.is_dj_voice_speaking();
+        let dj_orb_tip = if self.dj_radio.is_active() {
+            format!(
+                "DJ · {} · Right-click: {}",
+                self.dj_radio
+                    .current_chapter()
+                    .map(|c| c.kind.display_title())
+                    .unwrap_or_else(|| "Live".to_string()),
+                t.dj_radio_btn_change_vibe
+            )
+        } else {
+            format!("{} · Right-click: Start", t.nav_dj_radio)
+        };
         let mut hero_actions = row![]
             .spacing(if hero_layout == theme::ThemeLayout::AppleMusic {
                 8
             } else {
-                6
+                8
             })
-            .align_y(Alignment::Center);
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
         if hero_layout == theme::ThemeLayout::AppleMusic {
             hero_actions = hero_actions
                 .push(
@@ -17629,9 +20504,9 @@ impl App {
                 );
         } else {
             let play_sz = if hero_layout == theme::ThemeLayout::Spotify {
-                48.0
+                52.0
             } else {
-                40.0
+                46.0
             };
             hero_actions = hero_actions
                 .push(icon_tooltip(
@@ -17645,8 +20520,8 @@ impl App {
                                 },
                                 color: p.play_cta_fg,
                             })
-                            .width(Length::Fixed(if play_sz > 44.0 { 18.0 } else { 16.0 }))
-                            .height(Length::Fixed(if play_sz > 44.0 { 18.0 } else { 16.0 })),
+                            .width(Length::Fixed(if play_sz > 48.0 { 20.0 } else { 18.0 }))
+                            .height(Length::Fixed(if play_sz > 48.0 { 20.0 } else { 18.0 })),
                         )
                         .width(Length::Fill)
                         .height(Length::Fill)
@@ -17662,101 +20537,95 @@ impl App {
                     tooltip::Position::Bottom,
                 ))
                 .push(icon_tooltip(
-                    button(
-                        canvas(TransportIcon {
-                            kind: IconKind::Shuffle,
-                            color: if shuffle_on { accent } else { p.text_muted },
-                        })
-                        .width(Length::Fixed(16.0))
-                        .height(Length::Fixed(16.0)),
-                    )
-                    .on_press(Message::ToggleShuffle)
-                    .style(theme::btn_icon_toggle)
-                    .padding([8, 9]),
+                    column![
+                        button(
+                            canvas(TransportIcon {
+                                kind: IconKind::Shuffle,
+                                color: if shuffle_on { accent } else { p.text_muted },
+                            })
+                            .width(Length::Fixed(17.0))
+                            .height(Length::Fixed(17.0)),
+                        )
+                        .on_press(Message::ToggleShuffle)
+                        .style(theme::btn_icon_toggle)
+                        .padding([8, 9]),
+                        Self::spotify_active_dot(shuffle_on, accent),
+                    ]
+                    .spacing(1)
+                    .align_x(Alignment::Center),
                     t.tip_shuffle,
                     tooltip::Position::Bottom,
                 ));
         }
-        hero_actions = hero_actions.push(
-            icon_tooltip(
+        hero_actions = hero_actions
+            .push(icon_tooltip(
                 mouse_area(
                     button(
-                        canvas(NavIcon {
-                            kind: NavIconKind::Dj,
-                            color: if self.settings.true_dj_enabled {
-                                accent
-                            } else {
-                                p.text_muted
-                            },
+                        canvas(DjOrbIcon {
+                            active: dj_orb_active,
+                            speaking: dj_speaking,
+                            phase: dj_phase,
+                            alpha: 1.0,
                         })
-                        .width(Length::Fixed(16.0))
-                        .height(Length::Fixed(16.0)),
+                        .width(Length::Fixed(20.0))
+                        .height(Length::Fixed(20.0)),
                     )
-                    .on_press(Message::DockDjPressed)
+                    .on_press(Message::ToggleDjChat)
                     .style(theme::btn_icon_toggle)
-                    .padding([8, 9]),
+                    .padding([7, 7]),
                 )
                 .on_right_press(Message::DockDjRightPressed),
-                if self.dj_radio.is_active() {
-                    format!(
-                        "DJ · {} ({})",
-                        self.dj_radio
-                            .current_chapter()
-                            .map(|c| c.kind.display_title())
-                            .unwrap_or_else(|| "Live".to_string()),
-                        t.dj_radio_btn_change_vibe
-                    )
-                } else if self.settings.true_dj_enabled {
-                    format!(
-                        "True DJ · {}",
-                        i18n::dj_archetype_label(t, self.settings.dj_archetype)
-                    )
-                } else {
-                    t.tip_enable_dj.to_string()
-                },
+                dj_orb_tip,
                 tooltip::Position::Bottom,
-            ),
-        )
-        .push(
-            icon_tooltip(
+            ))
+            .push(icon_tooltip(
                 button(
-                    canvas(UiIcon {
-                        kind: UiIconKind::Filter,
-                        color: if self.list_filter_open || !self.list_filter.is_empty() {
-                            accent
-                        } else {
-                            p.text_muted
-                        },
-                    })
-                    .width(Length::Fixed(15.0))
-                    .height(Length::Fixed(15.0)),
-                )
-                .on_press(Message::ToggleListFilter)
-                .style(theme::btn_icon_toggle)
-                .padding([8, 9]),
-                i18n::format_shortcut_hint(t.tip_filter_list),
-                tooltip::Position::Bottom,
-            ),
-        )
-        .push(
-            icon_tooltip(
-                button(
-                    canvas(UiIcon {
-                        kind: UiIconKind::Merge,
-                        color: p.text_muted,
-                    })
-                    .width(Length::Fixed(15.0))
-                    .height(Length::Fixed(15.0)),
+                    row![
+                        canvas(UiIcon {
+                            kind: UiIconKind::Plus,
+                            color: p.text_primary,
+                        })
+                        .width(Length::Fixed(11.0))
+                        .height(Length::Fixed(11.0)),
+                        text("Merge")
+                            .size(11.5)
+                            .font(FONT_MEDIUM)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
                 )
                 .on_press(Message::MergeActiveSource)
-                .style(theme::btn_icon_toggle)
-                .padding([8, 9]),
+                .style(move |th, s| theme::btn_subtle_pill(th, false, s))
+                .padding([6, 12]),
                 t.tip_merge_queue,
                 tooltip::Position::Bottom,
-            ),
-        )
-        .push(
-            icon_tooltip(
+            ))
+            .push(Space::new().width(Length::Fill))
+            .push(icon_tooltip(
+                button(
+                    row![
+                        canvas(UiIcon {
+                            kind: UiIconKind::Filter,
+                            color: if filter_active { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(12.0))
+                        .height(Length::Fixed(12.0)),
+                        text("Filter")
+                            .size(11.5)
+                            .font(FONT_MEDIUM)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::ToggleListFilter)
+                .style(move |th, s| theme::btn_subtle_pill(th, filter_active, s))
+                .padding([6, 12]),
+                i18n::format_shortcut_hint(t.tip_filter_list),
+                tooltip::Position::Bottom,
+            ))
+            .push(icon_tooltip(
                 button(
                     canvas(UiIcon {
                         kind: UiIconKind::Refresh,
@@ -17767,13 +20636,11 @@ impl App {
                 )
                 .on_press(Message::RefreshActiveSource)
                 .style(theme::btn_icon_toggle)
-                .padding([8, 9]),
+                .padding([7, 8]),
                 t.tip_refresh,
                 tooltip::Position::Bottom,
-            ),
-        )
-        .push(
-            icon_tooltip(
+            ))
+            .push(icon_tooltip(
                 button(
                     canvas(UiIcon {
                         kind: UiIconKind::ExternalLink,
@@ -17787,11 +20654,10 @@ impl App {
                     "SoundCloud True Shuffle — SoundCloud".to_string(),
                 ))
                 .style(theme::btn_icon_toggle)
-                .padding([8, 9]),
+                .padding([7, 8]),
                 t.tip_open_soundcloud,
                 tooltip::Position::Bottom,
-            ),
-        );
+            ));
 
         let hero = row![
             hero_cover,
@@ -17852,7 +20718,7 @@ impl App {
                 .style(move |t, s| theme::btn_table_header(t, false, s))
                 .padding(0)
                 .width(Length::Fixed(26.0)),
-            Space::new().width(Length::Fixed(34.0)),
+            Space::new().width(Length::Fixed(38.0)),
             button(text(title_hdr).size(10).font(FONT_SEMIBOLD))
                 .on_press(Message::CycleTrackSort(TrackSortColumn::Title))
                 .style(move |t, s| theme::btn_table_header(t, title_sorted, s))
@@ -17891,6 +20757,76 @@ impl App {
         });
 
         let mut top_section = column![hero].spacing(14);
+        if let ActiveNav::Artist { id, .. } = &self.active_nav
+            && let Some(artist) = self.loaded_artists.get(id)
+            && !artist.playlists.is_empty()
+        {
+            let mut pl_row = row![].spacing(10);
+            for pl in artist.playlists.iter().take(12) {
+                let pl_cover: Element<'_, Message> = if let Some(raw) =
+                    playlist_cover_url(pl, self.loaded_playlists.get(&pl.id))
+                    && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
+                {
+                    image(handle.clone())
+                        .width(42)
+                        .height(42)
+                        .border_radius(6.0)
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                } else {
+                    container(
+                        text(artwork_monogram(&pl.title))
+                            .size(12)
+                            .font(FONT_SEMIBOLD)
+                            .color(p.text_muted),
+                    )
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(42.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::artwork_placeholder)
+                    .into()
+                };
+                pl_row = pl_row.push(
+                    button(
+                        row![
+                            pl_cover,
+                            column![
+                                text(truncate_chars(&pl.title, 20))
+                                    .size(12)
+                                    .font(FONT_MEDIUM)
+                                    .color(p.text_primary)
+                                    .wrapping(text::Wrapping::None),
+                                text(format!("{} {}", pl.track_count, t.tracks_word))
+                                    .size(10.5)
+                                    .color(p.text_muted)
+                                    .wrapping(text::Wrapping::None),
+                            ]
+                            .spacing(2),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::SelectNav(ActiveNav::Playlist(pl.id)))
+                    .style(move |th, s| theme::btn_subtle_pill(th, false, s))
+                    .padding([6, 10]),
+                );
+            }
+            top_section = top_section
+                .push(
+                    text(t.lbl_artist_playlists)
+                        .size(10)
+                        .font(FONT_SEMIBOLD)
+                        .color(p.text_muted),
+                )
+                .push(
+                    scrollable(pl_row)
+                        .direction(scrollable::Direction::Horizontal(
+                            scrollable::Scrollbar::default(),
+                        ))
+                        .style(theme::scrollable_style),
+                );
+        }
         if self.list_filter_open || !self.list_filter.is_empty() {
             top_section = top_section.push(
                 row![
@@ -17949,22 +20885,28 @@ impl App {
                 bottom: 0.0,
                 left: 0.0,
             });
-        for (idx, track) in tracks[win.start..win.end].iter().enumerate() {
+        let row_thumb_radius = match hero_layout {
+            theme::ThemeLayout::StudioMatte => 5.0,
+            theme::ThemeLayout::Spotify
+            | theme::ThemeLayout::LiquidGlass
+            | theme::ThemeLayout::AppleMusic => 6.0,
+        };
+        for (idx, track) in tracks.iter_range(win.start, win.end).enumerate() {
             let abs_idx = win.start + idx;
             let is_playing = playing_id == Some(track.id);
             let thumb: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
                 && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
             {
                 image(handle.clone())
-                    .width(34)
-                    .height(34)
-                    .border_radius(3.0)
+                    .width(38)
+                    .height(38)
+                    .border_radius(row_thumb_radius)
                     .content_fit(ContentFit::Cover)
                     .into()
             } else {
                 container(text(artwork_monogram(&track.title)).size(11).color(p.text_muted))
-                    .width(Length::Fixed(34.0))
-                    .height(Length::Fixed(34.0))
+                    .width(Length::Fixed(38.0))
+                    .height(Length::Fixed(38.0))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
                     .style(theme::artwork_placeholder)
@@ -18012,14 +20954,16 @@ impl App {
                     column![
                         text(truncate_for_width(&track.title, row_title_px, 13.0))
                             .size(13)
-                            .font(FONT_MEDIUM)
+                            .font(if is_playing { FONT_SEMIBOLD } else { FONT_MEDIUM })
                             .line_height(1.2)
-                            .color(p.text_primary)
+                            .color(if is_playing { accent } else { p.text_primary })
                             .wrapping(text::Wrapping::None),
-                        text(truncate_for_width(track.artist_name(), row_title_px, 11.0))
-                            .size(11)
-                            .color(p.text_muted)
-                            .wrapping(text::Wrapping::None),
+                        artist_link_element(
+                            track,
+                            truncate_for_width(track.artist_name(), row_title_px, 11.0),
+                            11.0,
+                            p.text_muted,
+                        ),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -18105,7 +21049,7 @@ impl App {
         }))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| theme::main_hero_wash(mode))
+            .style(move |_| theme::main_hero_wash(mode, hero_dominant))
             .into()
     }
 
@@ -18154,31 +21098,27 @@ impl App {
             icon_tooltip(
                 button(
                     text(label)
-                        .size(11)
+                        .size(11.5)
                         .font(if active { FONT_SEMIBOLD } else { FONT_MEDIUM })
                         .wrapping(text::Wrapping::None),
                 )
                 .on_press(Message::SetQueueTab(tab))
-                .style(move |t, s| theme::btn_segment(t, active, s))
-                .padding([5, 5]),
+                .style(move |t, s| theme::btn_panel_tab(t, active, s))
+                .padding([6, 9]),
                 tip,
                 tooltip::Position::Bottom,
             )
         };
 
         let header = row![
-            container(
-                row![
-                    seg_btn(t.tab_queue, QueueTab::Queue, t.tab_queue),
-                    seg_btn(t.tab_history, QueueTab::History, t.tab_history),
-                    seg_btn(t.tab_now, QueueTab::NowPlaying, t.tip_open_now_playing),
-                    seg_btn(t.tab_lyrics, QueueTab::Lyrics, t.tab_lyrics),
-                ]
-                .spacing(2)
-                .align_y(Alignment::Center),
-            )
-            .padding(3)
-            .style(theme::segmented_track),
+            row![
+                seg_btn(t.tab_queue, QueueTab::Queue, t.tab_queue),
+                seg_btn(t.tab_history, QueueTab::History, t.tab_history),
+                seg_btn(t.tab_now, QueueTab::NowPlaying, t.tip_open_now_playing),
+                seg_btn(t.tab_lyrics, QueueTab::Lyrics, t.tab_lyrics),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
             Space::new().width(Length::Fill),
             icon_tooltip(
                 button(
@@ -18208,21 +21148,21 @@ impl App {
                         row![
                             button(
                                 row![
-                                    make_thumb(track, 36.0, 3.0),
+                                    make_thumb(track, 42.0, 6.0),
                                     container(
                                         column![
                                             text(truncate_for_width(
                                                 &track.title,
-                                                m.now_playing_text_px - 28.0,
-                                                12.0,
+                                                m.now_playing_text_px - 34.0,
+                                                12.5,
                                             ))
-                                            .size(12)
+                                            .size(12.5)
                                             .font(FONT_SEMIBOLD)
-                                            .color(p.text_primary)
+                                            .color(accent)
                                             .wrapping(text::Wrapping::None),
                                             text(truncate_for_width(
                                                 track.artist_name(),
-                                                m.now_playing_text_px - 28.0,
+                                                m.now_playing_text_px - 34.0,
                                                 11.0,
                                             ))
                                             .size(11)
@@ -18264,7 +21204,7 @@ impl App {
                         .spacing(2)
                         .align_y(Alignment::Center),
                     )
-                    .padding(4)
+                    .padding(6)
                     .width(Length::Fill)
                     .style(theme::queue_now_playing_card);
 
@@ -18301,7 +21241,7 @@ impl App {
                     );
                 }
 
-                let visible = self.visible_queue_indices();
+                let visible = self.visible_queue();
                 let section_label = if self.queue_search.trim().is_empty() {
                     format!("{} · {}", t.hdr_next_up, visible.len())
                 } else {
@@ -18362,35 +21302,6 @@ impl App {
                         tooltip::Position::Bottom,
                     ))
                     .push(icon_tooltip(
-                        mouse_area(
-                            button(
-                                canvas(NavIcon {
-                                    kind: NavIconKind::Dj,
-                                    color: if self.settings.true_dj_enabled {
-                                        accent
-                                    } else {
-                                        p.text_muted
-                                    },
-                                })
-                                .width(Length::Fixed(13.0))
-                                .height(Length::Fixed(13.0)),
-                            )
-                            .on_press(Message::DockDjPressed)
-                            .style(theme::btn_icon_toggle)
-                            .padding([4, 5]),
-                        )
-                        .on_right_press(Message::DockDjRightPressed),
-                        if self.settings.true_dj_enabled {
-                            format!(
-                                "True DJ · {}",
-                                i18n::dj_archetype_label(t, self.settings.dj_archetype)
-                            )
-                        } else {
-                            t.tip_enable_dj.to_string()
-                        },
-                        tooltip::Position::Bottom,
-                    ))
-                    .push(icon_tooltip(
                         button(
                             canvas(TransportIcon {
                                 kind: IconKind::Shuffle,
@@ -18418,24 +21329,6 @@ impl App {
                         .style(theme::btn_icon_muted)
                         .padding([4, 5]),
                         t.tip_export_links,
-                        tooltip::Position::Bottom,
-                    ))
-                    .push(icon_tooltip(
-                        button(
-                            canvas(UiIcon {
-                                kind: UiIconKind::ExternalLink,
-                                color: p.text_muted,
-                            })
-                            .width(Length::Fixed(13.0))
-                            .height(Length::Fixed(13.0)),
-                        )
-                        .on_press(Message::OpenActionWindow(
-                            "https://soundcloud.com/you/sets".to_string(),
-                            "SoundCloud True Shuffle — Playlists".to_string(),
-                        ))
-                        .style(theme::btn_icon_muted)
-                        .padding([4, 5]),
-                        t.tip_open_playlists,
                         tooltip::Position::Bottom,
                     ));
 
@@ -18471,11 +21364,27 @@ impl App {
                     );
                 }
                 col_top = col_top.push(
-                    text_input(t.filter_queue_placeholder, &self.queue_search)
-                        .on_input(Message::QueueSearchChanged)
-                        .style(theme::queue_search_input)
-                        .size(11)
-                        .padding([6, 10]),
+                    container(
+                        row![
+                            canvas(NavIcon {
+                                kind: NavIconKind::Search,
+                                color: p.text_muted,
+                            })
+                            .width(Length::Fixed(12.0))
+                            .height(Length::Fixed(12.0)),
+                            text_input(t.filter_queue_placeholder, &self.queue_search)
+                                .on_input(Message::QueueSearchChanged)
+                                .style(theme::omnibar_input)
+                                .size(11.5)
+                                .padding([5, 4])
+                                .width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([1, 10])
+                    .width(Length::Fill)
+                    .style(theme::omnibar_container),
                 );
 
                 let queue_list: Element<'_, Message> = if visible.is_empty() {
@@ -18486,11 +21395,26 @@ impl App {
                     } else {
                         t.queue_end
                     };
-                    container(text(msg).size(12).color(p.text_muted))
-                        .padding([20, 8])
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center)
-                        .into()
+                    container(
+                        column![
+                            canvas(NavIcon {
+                                kind: NavIconKind::Queue,
+                                color: iced::Color {
+                                    a: 0.45,
+                                    ..p.text_muted
+                                },
+                            })
+                            .width(Length::Fixed(22.0))
+                            .height(Length::Fixed(22.0)),
+                            text(msg).size(12).color(p.text_muted),
+                        ]
+                        .spacing(8)
+                        .align_x(Alignment::Center),
+                    )
+                    .padding([32, 12])
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .into()
                 } else {
                     let win = compute_visible_window(
                         visible.len(),
@@ -18510,7 +21434,7 @@ impl App {
                             left: 0.0,
                         });
                     let max_index = self.queue.len().saturating_sub(1);
-                    for &q_idx in &visible[win.start..win.end] {
+                    for q_idx in visible.iter_range(win.start, win.end) {
                         let Some(track) = self.queue.track_at(q_idx) else {
                             continue;
                         };
@@ -18551,7 +21475,7 @@ impl App {
                             .spacing(8)
                             .height(Length::Fill)
                             .align_y(Alignment::Center)
-                            .push(make_thumb(track, 34.0, 3.0))
+                            .push(make_thumb(track, 38.0, 5.0))
                             .push(
                                 container(
                                     column![
@@ -18570,7 +21494,7 @@ impl App {
                                         } else {
                                             FONT_MEDIUM
                                         })
-                                        .color(p.text_primary)
+                                        .color(if is_current { accent } else { p.text_primary })
                                         .wrapping(text::Wrapping::None),
                                         text(truncate_for_width(
                                             track.artist_name(),
@@ -18795,20 +21719,37 @@ impl App {
                                     .font(FONT_SEMIBOLD)
                                     .color(p.text_primary)
                                     .wrapping(text::Wrapping::None),
-                                    text(truncate_for_width(
-                                        track.artist_name(),
-                                        m.now_playing_text_px,
+                                    artist_link_element(
+                                        track,
+                                        truncate_for_width(
+                                            track.artist_name(),
+                                            m.now_playing_text_px,
+                                            13.0,
+                                        ),
                                         13.0,
-                                    ))
-                                    .size(13)
-                                    .color(p.text_muted)
-                                    .wrapping(text::Wrapping::None),
+                                        p.text_muted,
+                                    ),
                                 ]
                                 .spacing(3)
                                 .width(Length::Fill),
                             )
                             .width(Length::Fill)
                             .clip(true),
+                            icon_tooltip(
+                                button(
+                                    canvas(UiIcon {
+                                        kind: UiIconKind::Radio,
+                                        color: p.text_muted,
+                                    })
+                                    .width(Length::Fixed(14.0))
+                                    .height(Length::Fixed(14.0)),
+                                )
+                                .on_press(Message::StartTrackRadio(track.clone()))
+                                .style(theme::btn_icon_muted)
+                                .padding([6, 6]),
+                                t.btn_track_radio,
+                                tooltip::Position::Left,
+                            ),
                             icon_tooltip(
                                 button(
                                     canvas(UiIcon {
@@ -18855,8 +21796,7 @@ impl App {
                     });
 
                     if let Some(next) = self
-                        .queue
-                        .peek_next_playable(self.effective_shuffle_drm_policy())
+                        .peek_next_for_playback(self.effective_shuffle_drm_policy())
                     {
                         showcase = showcase
                             .push(
@@ -18873,7 +21813,7 @@ impl App {
                                 container(
                                     button(
                                         row![
-                                            make_thumb(next, 40.0, 6.0),
+                                            make_thumb(&next, 40.0, 6.0),
                                             container(
                                                 column![
                                                     text(truncate_for_width(
@@ -18959,6 +21899,8 @@ impl App {
             }
         }
         self.queue.set_blocklist(tracks, artists);
+        self.last_queue_art_window = None;
+        self.refresh_dj_detected_genres();
     }
 
     fn reset_lyrics_state(&mut self) {
@@ -19564,7 +22506,12 @@ impl App {
                         .size(24)
                         .font(FONT_BOLD)
                         .color(p.text_primary),
-                    text(track.artist_name()).size(15).color(p.text_muted),
+                    artist_link_element(
+                        track,
+                        track.artist_name().to_string(),
+                        15.0,
+                        p.text_muted,
+                    ),
                 ]
                 .spacing(4)
                 .width(Length::Fill),
@@ -19647,10 +22594,12 @@ impl App {
                     .font(FONT_BOLD)
                     .color(p.text_primary)
                     .wrapping(text::Wrapping::None),
-                text(track.artist_name())
-                    .size(12)
-                    .color(p.text_muted)
-                    .wrapping(text::Wrapping::None),
+                artist_link_element(
+                    track,
+                    track.artist_name().to_string(),
+                    12.0,
+                    p.text_muted,
+                ),
             ]
             .spacing(2);
             if let Some(sub) = meta_sub {
@@ -19829,6 +22778,28 @@ impl App {
                 t.tip_next,
                 tooltip::Position::Top,
             ),
+            {
+                let (rep_kind, rep_tip, rep_active) = match self.settings.repeat_mode {
+                    RepeatMode::Off => (IconKind::Repeat, t.tip_repeat_off, false),
+                    RepeatMode::All => (IconKind::Repeat, t.tip_repeat_all, true),
+                    RepeatMode::One => (IconKind::RepeatOne, t.tip_repeat_one, true),
+                };
+                icon_tooltip(
+                    button(
+                        canvas(TransportIcon {
+                            kind: rep_kind,
+                            color: if rep_active { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(16.0))
+                        .height(Length::Fixed(16.0)),
+                    )
+                    .on_press(Message::CycleRepeatMode)
+                    .style(theme::btn_icon_toggle)
+                    .padding([8, 9]),
+                    rep_tip,
+                    tooltip::Position::Top,
+                )
+            },
             icon_tooltip(
                 button(
                     canvas(UiIcon {
@@ -19909,14 +22880,19 @@ impl App {
         };
 
         let accent = theme::accent_color(self.settings.theme);
+        let dock_art_radius = if theme::theme_layout(self.settings.theme) == theme::ThemeLayout::LiquidGlass {
+            8.0
+        } else {
+            6.0
+        };
         let now_art: Element<'_, Message> = if let Some(track) = &self.current_track
             && let Some(raw) = track.effective_artwork_url()
             && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
         {
             image(handle.clone())
-                .width(44)
-                .height(44)
-                .border_radius(3.0)
+                .width(48)
+                .height(48)
+                .border_radius(dock_art_radius)
                 .content_fit(ContentFit::Cover)
                 .into()
         } else {
@@ -19926,8 +22902,8 @@ impl App {
                 .map(|t| artwork_monogram(&t.title))
                 .unwrap_or_else(|| "SC".to_string());
             container(text(label).size(12).font(FONT_SEMIBOLD).color(p.text_muted))
-                .width(Length::Fixed(44.0))
-                .height(Length::Fixed(44.0))
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(48.0))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(theme::artwork_placeholder)
@@ -19937,13 +22913,22 @@ impl App {
         let bar_title = self
             .current_track
             .as_ref()
-            .map(|t| truncate_for_width(&t.title, m.dock_text_px, 13.0))
+            .map(|t| truncate_for_width(&t.title, m.dock_text_px, 13.5))
             .unwrap_or_else(|| t.nothing_playing.to_string());
-        let bar_artist = self
-            .current_track
-            .as_ref()
-            .map(|t| truncate_for_width(t.artist_name(), m.dock_text_px, 11.0))
-            .unwrap_or_else(|| t.select_track.to_string());
+        let bar_artist_el: Element<'_, Message> = if let Some(track) = &self.current_track {
+            artist_link_element(
+                track,
+                truncate_for_width(track.artist_name(), m.dock_text_px, 11.5),
+                11.5,
+                p.text_muted,
+            )
+        } else {
+            text(t.select_track)
+                .size(11.5)
+                .color(p.text_muted)
+                .wrapping(text::Wrapping::None)
+                .into()
+        };
 
         let left = row![
             icon_tooltip(
@@ -19953,14 +22938,11 @@ impl App {
                         container(
                             column![
                                 text(bar_title)
-                                    .size(13)
-                                    .font(FONT_MEDIUM)
+                                    .size(13.5)
+                                    .font(FONT_SEMIBOLD)
                                     .color(p.text_primary)
                                     .wrapping(text::Wrapping::None),
-                                text(bar_artist)
-                                    .size(11)
-                                    .color(p.text_muted)
-                                    .wrapping(text::Wrapping::None),
+                                bar_artist_el,
                             ]
                             .spacing(2)
                             .width(Length::Fill),
@@ -20014,17 +22996,22 @@ impl App {
                 .color(p.text_muted)
                 .width(Length::Fixed(34.0)),
             icon_tooltip(
-                button(
-                    canvas(TransportIcon {
-                        kind: IconKind::Shuffle,
-                        color: if shuffle_on { accent } else { p.text_muted },
-                    })
-                    .width(Length::Fixed(14.0))
-                    .height(Length::Fixed(14.0)),
-                )
-                .on_press(Message::ToggleShuffle)
-                .style(theme::btn_icon_toggle)
-                .padding(if compact_bar { [5, 5] } else { [6, 7] }),
+                column![
+                    button(
+                        canvas(TransportIcon {
+                            kind: IconKind::Shuffle,
+                            color: if shuffle_on { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(14.0))
+                        .height(Length::Fixed(14.0)),
+                    )
+                    .on_press(Message::ToggleShuffle)
+                    .style(theme::btn_icon_toggle)
+                    .padding(if compact_bar { [4, 5] } else { [5, 7] }),
+                    Self::spotify_active_dot(shuffle_on, accent),
+                ]
+                .spacing(1)
+                .align_x(Alignment::Center),
                 t.tip_shuffle,
                 tooltip::Position::Top,
             ),
@@ -20065,8 +23052,8 @@ impl App {
                 .on_press(Message::TogglePlayPause)
                 .style(theme::btn_play_primary)
                 .padding(0)
-                .width(Length::Fixed(34.0))
-                .height(Length::Fixed(34.0)),
+                .width(Length::Fixed(36.0))
+                .height(Length::Fixed(36.0)),
                 if playing { t.tip_pause } else { t.tip_play },
                 tooltip::Position::Top,
             ),
@@ -20085,6 +23072,33 @@ impl App {
                 t.tip_next,
                 tooltip::Position::Top,
             ),
+            {
+                let (rep_kind, rep_tip, rep_active) = match self.settings.repeat_mode {
+                    RepeatMode::Off => (IconKind::Repeat, t.tip_repeat_off, false),
+                    RepeatMode::All => (IconKind::Repeat, t.tip_repeat_all, true),
+                    RepeatMode::One => (IconKind::RepeatOne, t.tip_repeat_one, true),
+                };
+                icon_tooltip(
+                    column![
+                        button(
+                            canvas(TransportIcon {
+                                kind: rep_kind,
+                                color: if rep_active { accent } else { p.text_muted },
+                            })
+                            .width(Length::Fixed(14.0))
+                            .height(Length::Fixed(14.0)),
+                        )
+                        .on_press(Message::CycleRepeatMode)
+                        .style(theme::btn_icon_toggle)
+                        .padding(if compact_bar { [4, 5] } else { [5, 7] }),
+                        Self::spotify_active_dot(rep_active, accent),
+                    ]
+                    .spacing(1)
+                    .align_x(Alignment::Center),
+                    rep_tip,
+                    tooltip::Position::Top,
+                )
+            },
             text(format_duration_secs(dur_secs))
                 .size(11)
                 .color(p.text_muted)
@@ -20109,6 +23123,8 @@ impl App {
 
         let mini_open = self.mini_window.is_some();
         let studio_active = self.active_nav == ActiveNav::Studio;
+        let lyrics_active = self.show_queue && self.queue_tab == QueueTab::Lyrics;
+        let queue_active = self.show_queue && self.queue_tab == QueueTab::Queue;
         let displayed_vol = if self.muted { 0.0 } else { self.volume_anim.value() };
         let mut right = row![]
             .spacing(if compact_bar { 3 } else { 8 })
@@ -20133,13 +23149,111 @@ impl App {
         } else {
             UiIconKind::VolumeHigh
         };
+        let dj_orb_active = self.dj_chat_open || self.dj_radio.is_active();
+        let dj_phase = self
+            .anim_now
+            .saturating_duration_since(self.app_started_at)
+            .as_secs_f32();
+        let dj_speaking = self.is_dj_voice_speaking();
+        let dj_orb_tip = if self.dj_radio.is_active() {
+            format!(
+                "DJ · {} · Right-click: {}",
+                self.dj_radio
+                    .current_chapter()
+                    .map(|c| c.kind.display_title())
+                    .unwrap_or_else(|| "Live".to_string()),
+                t.dj_radio_btn_change_vibe
+            )
+        } else {
+            format!("{} · Right-click: Start", t.nav_dj_radio)
+        };
         right = right
             .push(icon_tooltip(
                 mouse_area(
                     button(
+                        canvas(DjOrbIcon {
+                            active: dj_orb_active,
+                            speaking: dj_speaking,
+                            phase: dj_phase,
+                            alpha: 1.0,
+                        })
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0)),
+                    )
+                    .on_press(Message::ToggleDjChat)
+                    .style(theme::btn_icon_toggle)
+                    .padding(if compact_bar { [3, 3] } else { [4, 4] }),
+                )
+                .on_right_press(Message::DockDjRightPressed),
+                dj_orb_tip,
+                tooltip::Position::Top,
+            ))
+            .push(icon_tooltip(
+                column![
+                    button(
                         canvas(NavIcon {
-                            kind: NavIconKind::Dj,
-                            color: if self.settings.true_dj_enabled {
+                            kind: NavIconKind::Lyrics,
+                            color: if lyrics_active { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(15.0))
+                        .height(Length::Fixed(15.0)),
+                    )
+                    .on_press(Message::ToggleLyricsPanel)
+                    .style(theme::btn_icon_toggle)
+                    .padding(bar_btn_pad),
+                    Self::spotify_active_dot(lyrics_active, accent),
+                ]
+                .spacing(1)
+                .align_x(Alignment::Center),
+                t.tip_lyrics_panel,
+                tooltip::Position::Top,
+            ))
+            .push(icon_tooltip(
+                column![
+                    button(
+                        canvas(NavIcon {
+                            kind: NavIconKind::Queue,
+                            color: if queue_active { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(15.0))
+                        .height(Length::Fixed(15.0)),
+                    )
+                    .on_press(Message::ToggleQueuePanel)
+                    .style(theme::btn_icon_toggle)
+                    .padding(bar_btn_pad),
+                    Self::spotify_active_dot(queue_active, accent),
+                ]
+                .spacing(1)
+                .align_x(Alignment::Center),
+                t.tip_queue_panel,
+                tooltip::Position::Top,
+            ))
+            .push(icon_tooltip(
+                column![
+                    button(
+                        canvas(NavIcon {
+                            kind: NavIconKind::Studio,
+                            color: if studio_active { accent } else { p.text_muted },
+                        })
+                        .width(Length::Fixed(15.0))
+                        .height(Length::Fixed(15.0)),
+                    )
+                    .on_press(Message::SelectNav(ActiveNav::Studio))
+                    .style(theme::btn_icon_toggle)
+                    .padding(bar_btn_pad),
+                    Self::spotify_active_dot(studio_active, accent),
+                ]
+                .spacing(1)
+                .align_x(Alignment::Center),
+                t.nav_studio,
+                tooltip::Position::Top,
+            ))
+            .push(icon_tooltip(
+                column![
+                    button(
+                        canvas(UiIcon {
+                            kind: UiIconKind::SpeakerDevice,
+                            color: if self.output_device_popover_open {
                                 accent
                             } else {
                                 p.text_muted
@@ -20148,43 +23262,14 @@ impl App {
                         .width(Length::Fixed(15.0))
                         .height(Length::Fixed(15.0)),
                     )
-                    .on_press(Message::DockDjPressed)
+                    .on_press(Message::ToggleOutputDevicePopover)
                     .style(theme::btn_icon_toggle)
                     .padding(bar_btn_pad),
-                )
-                .on_right_press(Message::DockDjRightPressed),
-                if self.dj_radio.is_active() {
-                    format!(
-                        "DJ · {} ({})",
-                        self.dj_radio
-                            .current_chapter()
-                            .map(|c| c.kind.display_title())
-                            .unwrap_or_else(|| "Live".to_string()),
-                        t.dj_radio_btn_change_vibe
-                    )
-                } else if self.settings.true_dj_enabled {
-                    format!(
-                        "True DJ · {}",
-                        i18n::dj_archetype_label(t, self.settings.dj_archetype)
-                    )
-                } else {
-                    t.tip_enable_dj.to_string()
-                },
-                tooltip::Position::Top,
-            ))
-            .push(icon_tooltip(
-                button(
-                    canvas(NavIcon {
-                        kind: NavIconKind::Studio,
-                        color: if studio_active { accent } else { p.text_muted },
-                    })
-                    .width(Length::Fixed(15.0))
-                    .height(Length::Fixed(15.0)),
-                )
-                .on_press(Message::SelectNav(ActiveNav::Studio))
-                .style(theme::btn_icon_toggle)
-                .padding(bar_btn_pad),
-                t.nav_studio,
+                    Self::spotify_active_dot(self.output_device_popover_open, accent),
+                ]
+                .spacing(1)
+                .align_x(Alignment::Center),
+                t.tip_output_devices,
                 tooltip::Position::Top,
             ))
             .push(icon_tooltip(
@@ -20214,25 +23299,6 @@ impl App {
             )
             .push(icon_tooltip(
                 button(
-                    canvas(UiIcon {
-                        kind: UiIconKind::Expand,
-                        color: if self.fullscreen_now_playing {
-                            accent
-                        } else {
-                            p.text_muted
-                        },
-                    })
-                    .width(Length::Fixed(15.0))
-                    .height(Length::Fixed(15.0)),
-                )
-                .on_press(Message::ToggleFullscreenNowPlaying)
-                .style(theme::btn_icon_toggle)
-                .padding(bar_btn_pad),
-                t.tip_fullscreen_now_playing,
-                tooltip::Position::Top,
-            ))
-            .push(icon_tooltip(
-                button(
                     canvas(NavIcon {
                         kind: NavIconKind::Mini,
                         color: if mini_open { accent } else { p.text_muted },
@@ -20248,17 +23314,21 @@ impl App {
             ))
             .push(icon_tooltip(
                 button(
-                    canvas(NavIcon {
-                        kind: NavIconKind::Queue,
-                        color: if self.show_queue { accent } else { p.text_muted },
+                    canvas(UiIcon {
+                        kind: UiIconKind::Expand,
+                        color: if self.fullscreen_now_playing {
+                            accent
+                        } else {
+                            p.text_muted
+                        },
                     })
                     .width(Length::Fixed(15.0))
                     .height(Length::Fixed(15.0)),
                 )
-                .on_press(Message::ToggleQueuePanel)
+                .on_press(Message::ToggleFullscreenNowPlaying)
                 .style(theme::btn_icon_toggle)
                 .padding(bar_btn_pad),
-                t.tip_queue_panel,
+                t.tip_fullscreen_now_playing,
                 tooltip::Position::Top,
             ));
 
@@ -20508,7 +23578,6 @@ struct ResponsiveMetrics {
     right_panel_w: f32,
     now_playing_art: f32,
     omnibar_w: f32,
-    show_titlebar_crumb: bool,
     dock_left_w: f32,
     vol_slider_w: f32,
     hero_cover_sz: f32,
@@ -20793,6 +23862,7 @@ fn fetch_artwork_task(
     storage: Option<Arc<Mutex<AppStorage>>>,
     cache_key_url: String,
     fallback_urls: Vec<String>,
+    is_large: bool,
 ) -> Task<Message> {
     Task::perform(
         async move {
@@ -20804,14 +23874,14 @@ fn fetch_artwork_task(
                     if !is_valid_image_bytes(&bytes) {
                         return None;
                     }
-                    let dom = extract_dominant_color(&bytes);
-                    Some((bytes, dom))
+                    let (dom, thumb) = decode_artwork_and_color(&bytes, !is_large);
+                    Some((bytes, dom, thumb))
                 })
                 .await
                 .ok()
                 .flatten();
-                if let Some((bytes, dominant_color)) = cached {
-                    return (cache_key_url, Some(bytes), dominant_color);
+                if let Some((bytes, dominant_color, decoded_thumb)) = cached {
+                    return (cache_key_url, Some(bytes), decoded_thumb, dominant_color);
                 }
             }
 
@@ -20851,28 +23921,29 @@ fn fetch_artwork_task(
                 }
             }
 
-            let dominant_color = if let Some(data) = found_bytes.clone() {
+            let (dominant_color, decoded_thumb) = if let Some(data) = found_bytes.clone() {
                 let key = cache_key_url.clone();
                 tokio::task::spawn_blocking(move || {
-                    let dom = extract_dominant_color(&data);
+                    let (dom, thumb) = decode_artwork_and_color(&data, !is_large);
                     if let Some(st) = storage
                         && let Ok(guard) = st.lock()
                     {
                         let _ = guard.artwork.put(&guard.db, &key, &data, now_unix());
                     }
-                    dom
+                    (dom, thumb)
                 })
                 .await
                 .ok()
-                .flatten()
+                .unwrap_or((None, None))
             } else {
-                None
+                (None, None)
             };
-            (cache_key_url, found_bytes, dominant_color)
+            (cache_key_url, found_bytes, decoded_thumb, dominant_color)
         },
-        |(url, bytes, dominant_color)| Message::ArtworkLoaded {
+        |(url, bytes, decoded_thumb, dominant_color)| Message::ArtworkLoaded {
             url,
             bytes,
+            decoded_thumb,
             dominant_color,
         },
     )
@@ -21122,6 +24193,227 @@ fn detect_companion_image_content_type(data: &[u8]) -> Option<&'static str> {
     None
 }
 
+fn artist_link_element<'a>(
+    track: &Track,
+    label: String,
+    size: f32,
+    color_muted: iced::Color,
+) -> Element<'a, Message> {
+    if let Some(artist) = track.user.as_ref().filter(|u| u.id > 0) {
+        button(text(label).size(size).wrapping(text::Wrapping::None))
+            .on_press(Message::OpenArtist {
+                id: artist.id,
+                name: artist.username.clone(),
+            })
+            .style(theme::btn_artist_link)
+            .padding(0)
+            .into()
+    } else {
+        text(label)
+            .size(size)
+            .color(color_muted)
+            .wrapping(text::Wrapping::None)
+            .into()
+    }
+}
+
+async fn fetch_artist_data(
+    user_id: u64,
+) -> Result<(UserProfile, Vec<Track>, Vec<Playlist>), String> {
+    let mut client =
+        ScClient::new(KeyringCredentialStore::default()).map_err(|e| e.to_string())?;
+    let profile = client
+        .fetch_user_profile(user_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let tracks = client
+        .fetch_user_tracks_page(user_id, None, 100)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    let playlists = client
+        .fetch_user_playlists_page(user_id, None, 50)
+        .await
+        .map(|p| p.items)
+        .unwrap_or_default();
+    Ok((profile, tracks, playlists))
+}
+
+fn canonicalize_global_hotkey_capture(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Message {
+    let any_mod =
+        modifiers.control() || modifiers.alt() || modifiers.shift() || modifiers.logo();
+    if !any_mod {
+        if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+            return Message::HotkeyKeyCaptured {
+                canonical: None,
+                cancel: true,
+                clear: false,
+            };
+        }
+        if matches!(
+            key,
+            keyboard::Key::Named(keyboard::key::Named::Backspace | keyboard::key::Named::Delete)
+        ) {
+            return Message::HotkeyKeyCaptured {
+                canonical: None,
+                cancel: false,
+                clear: true,
+            };
+        }
+    }
+    if matches!(
+        key,
+        keyboard::Key::Named(
+            keyboard::key::Named::Control
+                | keyboard::key::Named::Alt
+                | keyboard::key::Named::Shift
+                | keyboard::key::Named::Super
+                | keyboard::key::Named::Meta
+        )
+    ) {
+        return Message::HotkeyKeyCaptured {
+            canonical: None,
+            cancel: false,
+            clear: false,
+        };
+    }
+
+    let token_from_named = match key {
+        keyboard::Key::Named(named) => match named {
+            keyboard::key::Named::F1 => Some(("F1", true)),
+            keyboard::key::Named::F2 => Some(("F2", true)),
+            keyboard::key::Named::F3 => Some(("F3", true)),
+            keyboard::key::Named::F4 => Some(("F4", true)),
+            keyboard::key::Named::F5 => Some(("F5", true)),
+            keyboard::key::Named::F6 => Some(("F6", true)),
+            keyboard::key::Named::F7 => Some(("F7", true)),
+            keyboard::key::Named::F8 => Some(("F8", true)),
+            keyboard::key::Named::F9 => Some(("F9", true)),
+            keyboard::key::Named::F10 => Some(("F10", true)),
+            keyboard::key::Named::F11 => Some(("F11", true)),
+            keyboard::key::Named::F12 => Some(("F12", true)),
+            keyboard::key::Named::ArrowLeft => Some(("Left", false)),
+            keyboard::key::Named::ArrowRight => Some(("Right", false)),
+            keyboard::key::Named::ArrowUp => Some(("Up", false)),
+            keyboard::key::Named::ArrowDown => Some(("Down", false)),
+            keyboard::key::Named::Space => Some(("Space", false)),
+            keyboard::key::Named::Enter => Some(("Enter", false)),
+            keyboard::key::Named::Tab => Some(("Tab", false)),
+            keyboard::key::Named::Home => Some(("Home", false)),
+            keyboard::key::Named::End => Some(("End", false)),
+            keyboard::key::Named::PageUp => Some(("PageUp", false)),
+            keyboard::key::Named::PageDown => Some(("PageDown", false)),
+            keyboard::key::Named::Insert => Some(("Insert", false)),
+            keyboard::key::Named::Delete => Some(("Delete", false)),
+            keyboard::key::Named::MediaPlayPause => Some(("MediaPlayPause", true)),
+            keyboard::key::Named::MediaTrackNext => Some(("MediaTrackNext", true)),
+            keyboard::key::Named::MediaTrackPrevious => Some(("MediaTrackPrevious", true)),
+            keyboard::key::Named::AudioVolumeUp => Some(("AudioVolumeUp", true)),
+            keyboard::key::Named::AudioVolumeDown => Some(("AudioVolumeDown", true)),
+            keyboard::key::Named::AudioVolumeMute => Some(("AudioVolumeMute", true)),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let (key_tok, standalone_ok): (String, bool) = if let Some((tok, ok)) = token_from_named {
+        (tok.to_string(), ok)
+    } else if let keyboard::Key::Character(c) = key
+        && c.len() == 1
+        && let Some(ch) = c.chars().next()
+    {
+        if ch.is_ascii_alphabetic() {
+            (ch.to_ascii_uppercase().to_string(), false)
+        } else if ch.is_ascii_digit() {
+            (ch.to_string(), false)
+        } else {
+            let sym = match ch {
+                '-' => Some("Minus"),
+                '=' => Some("Equal"),
+                '[' => Some("BracketLeft"),
+                ']' => Some("BracketRight"),
+                ',' => Some("Comma"),
+                '.' => Some("Period"),
+                '/' => Some("Slash"),
+                ';' => Some("Semicolon"),
+                _ => None,
+            };
+            match sym {
+                Some(s) => (s.to_string(), false),
+                None => {
+                    return Message::HotkeyKeyCaptured {
+                        canonical: None,
+                        cancel: false,
+                        clear: false,
+                    };
+                }
+            }
+        }
+    } else if let keyboard::key::Physical::Code(code) = physical_key {
+        let mapped = match code {
+            keyboard::key::Code::Numpad0 => Some("Numpad0"),
+            keyboard::key::Code::Numpad1 => Some("Numpad1"),
+            keyboard::key::Code::Numpad2 => Some("Numpad2"),
+            keyboard::key::Code::Numpad3 => Some("Numpad3"),
+            keyboard::key::Code::Numpad4 => Some("Numpad4"),
+            keyboard::key::Code::Numpad5 => Some("Numpad5"),
+            keyboard::key::Code::Numpad6 => Some("Numpad6"),
+            keyboard::key::Code::Numpad7 => Some("Numpad7"),
+            keyboard::key::Code::Numpad8 => Some("Numpad8"),
+            keyboard::key::Code::Numpad9 => Some("Numpad9"),
+            _ => None,
+        };
+        match mapped {
+            Some(s) => (s.to_string(), false),
+            None => {
+                return Message::HotkeyKeyCaptured {
+                    canonical: None,
+                    cancel: false,
+                    clear: false,
+                };
+            }
+        }
+    } else {
+        return Message::HotkeyKeyCaptured {
+            canonical: None,
+            cancel: false,
+            clear: false,
+        };
+    };
+
+    if !any_mod && !standalone_ok {
+        return Message::HotkeyKeyCaptured {
+            canonical: None,
+            cancel: false,
+            clear: false,
+        };
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if modifiers.control() {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers.alt() {
+        parts.push("Alt".to_string());
+    }
+    if modifiers.shift() {
+        parts.push("Shift".to_string());
+    }
+    if modifiers.logo() {
+        parts.push("Super".to_string());
+    }
+    parts.push(key_tok);
+    Message::HotkeyKeyCaptured {
+        canonical: Some(parts.join("+")),
+        cancel: false,
+        clear: false,
+    }
+}
+
 fn canonicalize_iced_script_shortcut(
     key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
@@ -21331,6 +24623,7 @@ fn active_nav_key(nav: &ActiveNav) -> String {
         ActiveNav::Likes => "likes".to_string(),
         ActiveNav::DjRadio => "dj".to_string(),
         ActiveNav::Playlist(id) => format!("playlist:{id}"),
+        ActiveNav::Artist { id, .. } => format!("artist:{id}"),
         ActiveNav::Search => "search".to_string(),
         ActiveNav::PasteUrl => "paste_url".to_string(),
         ActiveNav::Studio => "studio".to_string(),
@@ -22356,7 +25649,17 @@ mod tests {
             resolved_url: None,
             loaded_playlists: std::collections::HashMap::new(),
             loaded_playlist_order: VecDeque::new(),
+            loaded_artists: std::collections::HashMap::new(),
+            loaded_artist_order: VecDeque::new(),
+            output_device_popover_open: false,
+            recording_hotkey: None,
+            hotkey_registration_errors: std::collections::HashMap::new(),
             last_db_checkpoint: Instant::now(),
+            persist_tx: None,
+            persist_handle: None,
+            main_order_cache: std::cell::RefCell::new(None),
+            last_main_art_window: None,
+            last_queue_art_window: None,
             output_devices: Vec::new(),
             artwork_disk_mb: 0.0,
             artwork_disk_entries: 0,
@@ -22421,6 +25724,10 @@ mod tests {
             dj_script_gen: DjScriptGenerator::new(),
             dj_tracks_since_spoke: 0,
             dj_last_spoken_line: None,
+            dj_transcript: VecDeque::new(),
+            dj_prompt_input: String::new(),
+            dj_prompt_discovery: std::collections::HashMap::new(),
+            dj_prompt_fetching: None,
             dj_pending_cold_open: false,
             dj_pending_preview: false,
             dj_pending_subtitle: None,
@@ -22441,6 +25748,13 @@ mod tests {
             dj_genres_needing_prefetch: VecDeque::new(),
             dj_playlist_preload_inflight: false,
             dj_playlists_preloaded: false,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
+            profile_menu_open: false,
+            dj_chat_open: false,
+            dj_last_transcript_chapter: None,
+            dj_detected_genres_cache: Vec::new(),
+            settings_search: String::new(),
             swap_baseline_xfades: None,
             swap_baseline_preempts: None,
             swap_baseline_rejected: None,
@@ -22464,6 +25778,9 @@ mod tests {
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(1.0, 140),
             toast_anim: EasedValue::new(0.0, 160),
+            dj_chat_anim: EasedValue::new(0.0, 180),
+            app_started_at: Instant::now(),
+            anim_now: Instant::now(),
             script_manager: ScriptManagerHandle::new(scripts_dir, None),
             script_shared_state: Arc::new(std::sync::RwLock::new(ScriptStateSnapshot::default())),
             script_event_tx,
@@ -23319,5 +26636,382 @@ mod tests {
         assert!(!app.pending_mix_autoplay);
         assert!(app.pending_mix_playlists.is_empty());
         assert_eq!(app.current_track.as_ref().map(|t| t.id), Some(77));
+    }
+
+    #[test]
+    fn spotify_navigation_shortcuts_and_history_work() {
+        let make_key_event = |key: keyboard::Key,
+                              physical_key: keyboard::key::Physical,
+                              modifiers: keyboard::Modifiers| {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key,
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let win_id = window::Id::unique();
+        let primary_mod = if cfg!(target_os = "macos") {
+            keyboard::Modifiers::COMMAND
+        } else {
+            keyboard::Modifiers::CTRL
+        };
+
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character("p".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+                    primary_mod,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::SelectNav(ActiveNav::Settings))
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character(",".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::Comma),
+                    primary_mod,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::SelectNav(ActiveNav::Settings))
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Character("l".into()),
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyL),
+                    primary_mod,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::FocusOmnibar)
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::ArrowLeft),
+                    keyboard::key::Physical::Code(keyboard::key::Code::ArrowLeft),
+                    keyboard::Modifiers::ALT,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::NavigateBack)
+        ));
+        assert!(matches!(
+            handle_app_event(
+                make_key_event(
+                    keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+                    keyboard::key::Physical::Code(keyboard::key::Code::ArrowRight),
+                    keyboard::Modifiers::ALT,
+                ),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::NavigateForward)
+        ));
+        assert!(matches!(
+            handle_app_event(
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::NavigateBack)
+        ));
+        assert!(matches!(
+            handle_app_event(
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)),
+                event::Status::Ignored,
+                win_id,
+            ),
+            Some(Message::NavigateForward)
+        ));
+
+        let mut app = test_app();
+        assert_eq!(app.active_nav, ActiveNav::Likes);
+        let _ = app.update(Message::SelectNav(ActiveNav::Feed));
+        let _ = app.update(Message::SelectNav(ActiveNav::Settings));
+        assert_eq!(app.active_nav, ActiveNav::Settings);
+        assert_eq!(app.nav_back_stack, vec![ActiveNav::Likes, ActiveNav::Feed]);
+        let _ = app.update(Message::NavigateBack);
+        assert_eq!(app.active_nav, ActiveNav::Feed);
+        let _ = app.update(Message::NavigateBack);
+        assert_eq!(app.active_nav, ActiveNav::Likes);
+        let _ = app.update(Message::NavigateForward);
+        assert_eq!(app.active_nav, ActiveNav::Feed);
+        let _ = app.update(Message::SelectNav(ActiveNav::Studio));
+        assert_eq!(app.active_nav, ActiveNav::Studio);
+        assert!(app.nav_forward_stack.is_empty());
+        assert!(!app.dj_chat_open);
+        let _ = app.update(Message::ToggleDjChat);
+        assert!(app.dj_chat_open);
+        let _ = app.update(Message::ClearQueueSearchOrNotice);
+        assert!(!app.dj_chat_open);
+        let _ = app.update(Message::SelectNav(ActiveNav::DjRadio));
+        assert!(app.dj_chat_open);
+        assert_eq!(app.active_nav, ActiveNav::Studio);
+    }
+
+    #[test]
+    fn displayed_main_tracks_uses_slice_fast_path_and_cached_sort() {
+        let mut app = test_app();
+        let mut t1 = test_track(1, 180_000);
+        t1.title = "Zeta".to_string();
+        let mut t2 = test_track(2, 90_000);
+        t2.title = "Alpha".to_string();
+        let mut t3 = test_track(3, 240_000);
+        t3.title = "Mid".to_string();
+        app.likes = vec![t1, t2, t3];
+        app.active_nav = ActiveNav::Likes;
+
+        {
+            let view = app.displayed_main_tracks();
+            assert!(matches!(view, DisplayedTracks::Slice(_)));
+            assert!(!view.is_empty());
+            assert_eq!(view.len(), 3);
+            assert_eq!(view.first().map(|t| t.id), Some(1));
+        }
+        assert!(app.main_order_cache.borrow().is_none());
+
+        app.track_sort = TrackSort::TitleAsc;
+        {
+            let view = app.displayed_main_tracks();
+            assert!(matches!(view, DisplayedTracks::Indexed { .. }));
+            let ids: Vec<u64> = view.iter_range(0, 3).map(|t| t.id).collect();
+            assert_eq!(ids, vec![2, 3, 1]);
+        }
+        assert!(app.main_order_cache.borrow().is_some());
+
+        let _ = app.update(Message::ListFilterChanged("z".to_string()));
+        assert_eq!(
+            app.main_order_cache
+                .borrow()
+                .as_ref()
+                .map(|c| c.filter.as_str()),
+            Some("z")
+        );
+        let view = app.displayed_main_tracks();
+        let ids: Vec<u64> = view.iter_range(0, view.len()).map(|t| t.id).collect();
+        assert_eq!(ids, vec![1]);
+
+        drop(view);
+        app.track_sort = TrackSort::Default;
+        let _ = app.update(Message::ListFilterChanged(String::new()));
+        let view = app.displayed_main_tracks();
+        assert!(matches!(view, DisplayedTracks::Slice(_)));
+    }
+
+    #[test]
+    fn visible_queue_uses_zero_alloc_range_and_filtered_modes() {
+        let mut app = test_app();
+        let mut t1 = test_track(10, 120_000);
+        t1.title = "First Song".to_string();
+        let mut t2 = test_track(20, 120_000);
+        t2.title = "Second Beat".to_string();
+        let mut t3 = test_track(30, 120_000);
+        t3.title = "Third Beat".to_string();
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![t1.clone(), t2, t3],
+            Some(t1.id),
+        );
+        app.current_track = Some(t1);
+
+        let range = app.visible_queue();
+        assert!(matches!(range, VisibleQueue::Range { start: 1, end: 3 }));
+        assert_eq!(range.len(), 2);
+        assert_eq!(range.iter_range(0, 2).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(range.into_vec(), vec![1, 2]);
+
+        app.queue_search = "second".to_string();
+        let filtered = app.visible_queue();
+        assert!(matches!(filtered, VisibleQueue::Filtered(_)));
+        assert_eq!(filtered.into_vec(), vec![1]);
+    }
+
+    #[test]
+    fn refresh_dj_detected_genres_caches_and_respects_blocklist() {
+        let mut app = test_app();
+        let mut t1 = test_track(101, 180_000);
+        t1.genre = Some("Techno".to_string());
+        let mut t2 = test_track(102, 180_000);
+        t2.genre = Some("Techno".to_string());
+        let mut t3 = test_track(103, 180_000);
+        t3.genre = Some("Ambient".to_string());
+        app.likes = vec![t1.clone(), t2.clone(), t3];
+
+        app.refresh_dj_detected_genres();
+        assert_eq!(
+            app.dj_detected_genres_cache.first().map(|(g, c)| (g.as_str(), *c)),
+            Some(("Techno", 2))
+        );
+
+        app.blocklist.push(BlocklistEntry {
+            kind: BlocklistKind::Track,
+            target_id: 101,
+            label: t1.title,
+            created_at: 0,
+        });
+        app.blocklist.push(BlocklistEntry {
+            kind: BlocklistKind::Track,
+            target_id: 102,
+            label: t2.title,
+            created_at: 0,
+        });
+        app.apply_blocklist_to_queue();
+        assert!(
+            app.dj_detected_genres_cache
+                .iter()
+                .all(|(g, _)| g != "Techno")
+        );
+    }
+
+    #[test]
+    fn repeat_mode_cycles_and_controls_advance_and_peek() {
+        let mut app = test_app();
+        let t1 = test_track(1, 180_000);
+        let t2 = test_track(2, 180_000);
+        app.queue.replace_source(
+            SourceId::Likes,
+            "Likes".to_string(),
+            vec![t1.clone(), t2.clone()],
+            Some(1),
+        );
+        app.current_track = Some(t1);
+        assert_eq!(app.settings.repeat_mode, RepeatMode::All);
+
+        let _ = app.update(Message::CycleRepeatMode);
+        assert_eq!(app.settings.repeat_mode, RepeatMode::One);
+        assert_eq!(
+            app.peek_next_for_playback(DrmPolicy::SkipInShuffle)
+                .map(|t| t.id),
+            Some(1)
+        );
+        assert_eq!(
+            app.advance_queue_next_for_mode(DrmPolicy::SkipInShuffle, false)
+                .map(|t| t.id),
+            Some(1)
+        );
+        assert_eq!(app.queue.current_index(), Some(0));
+
+        let _ = app.update(Message::CycleRepeatMode);
+        assert_eq!(app.settings.repeat_mode, RepeatMode::Off);
+        assert_eq!(
+            app.advance_queue_next_for_mode(DrmPolicy::SkipInShuffle, true)
+                .map(|t| t.id),
+            Some(2)
+        );
+        assert!(
+            app.advance_queue_next_for_mode(DrmPolicy::SkipInShuffle, false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn artist_loaded_and_track_radio_loaded_update_state() {
+        let mut app = test_app();
+        let profile = UserProfile {
+            id: 42,
+            username: "Test Artist".to_string(),
+            permalink_url: "https://soundcloud.com/test-artist".to_string(),
+            followers_count: 1200,
+            ..Default::default()
+        };
+        let t1 = test_track(10, 180_000);
+        let t2 = test_track(20, 200_000);
+        let _ = app.update(Message::OpenArtist {
+            id: 42,
+            name: "Loading".to_string(),
+        });
+        assert!(matches!(app.active_nav, ActiveNav::Artist { id: 42, .. }));
+        let _ = app.update(Message::ArtistLoaded {
+            user_id: 42,
+            result: Ok((profile, vec![t1.clone()], Vec::new())),
+        });
+        assert_eq!(app.current_source_tracks().len(), 1);
+        assert_eq!(app.current_source_tracks()[0].id, 10);
+
+        let _ = app.update(Message::TrackRadioLoaded {
+            seed: t1.clone(),
+            result: Ok(vec![t2.clone(), t1.clone()]),
+        });
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.queue.track_at(0).map(|t| t.id), Some(10));
+        assert_eq!(app.queue.track_at(1).map(|t| t.id), Some(20));
+        assert!(
+            app.queue
+                .active_sources()
+                .iter()
+                .any(|(s, _)| *s == SourceId::TrackRadio(10))
+        );
+    }
+
+    #[test]
+    fn output_device_popover_toggles_and_closes() {
+        let mut app = test_app();
+        assert!(!app.output_device_popover_open);
+        let _ = app.update(Message::ToggleOutputDevicePopover);
+        assert!(app.output_device_popover_open);
+        let _ = app.update(Message::ClearQueueSearchOrNotice);
+        assert!(!app.output_device_popover_open);
+        let _ = app.update(Message::ToggleOutputDevicePopover);
+        assert!(app.output_device_popover_open);
+        let _ = app.update(Message::SelectOutputDevice(None));
+        assert!(!app.output_device_popover_open);
+    }
+
+    #[test]
+    fn hotkey_recording_capture_duplicate_clear_and_reset() {
+        let mut app = test_app();
+        let _ = app.update(Message::StartRecordingHotkey(HotkeyAction::PlayPause));
+        assert_eq!(app.recording_hotkey, Some(HotkeyAction::PlayPause));
+        assert!(HOTKEY_RECORDING_ACTIVE.load(Ordering::Relaxed));
+
+        // Duplicate binding rejected
+        let _ = app.update(Message::HotkeyKeyCaptured {
+            canonical: Some("Ctrl+Alt+Right".to_string()),
+            cancel: false,
+            clear: false,
+        });
+        assert_eq!(
+            app.settings.global_hotkey_bindings.get(HotkeyAction::PlayPause),
+            Some("Ctrl+Alt+P")
+        );
+        assert!(!HOTKEY_RECORDING_ACTIVE.load(Ordering::Relaxed));
+
+        // Rebind to unique combo
+        let _ = app.update(Message::StartRecordingHotkey(HotkeyAction::PlayPause));
+        let _ = app.update(Message::HotkeyKeyCaptured {
+            canonical: Some("Ctrl+Shift+P".to_string()),
+            cancel: false,
+            clear: false,
+        });
+        assert_eq!(
+            app.settings.global_hotkey_bindings.get(HotkeyAction::PlayPause),
+            Some("Ctrl+Shift+P")
+        );
+
+        // Clear and reset
+        let _ = app.update(Message::ClearHotkeyBinding(HotkeyAction::PlayPause));
+        assert_eq!(
+            app.settings.global_hotkey_bindings.get(HotkeyAction::PlayPause),
+            None
+        );
+        let _ = app.update(Message::ResetDefaultHotkeys);
+        assert_eq!(
+            app.settings.global_hotkey_bindings.get(HotkeyAction::PlayPause),
+            Some("Ctrl+Alt+P")
+        );
     }
 }

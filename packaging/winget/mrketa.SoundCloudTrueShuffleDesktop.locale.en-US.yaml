@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: mrketa.SoundCloudTrueShuffleDesktop
+PackageVersion: 0.4.0
+PackageLocale: en-US
+Publisher: mrketa
+PublisherUrl: https://github.com/mrketa
+PublisherSupportUrl: https://github.com/mrketa/soundcloud-true-shuffle-desktop/issues
+PackageName: SoundCloud True Shuffle Desktop
+PackageUrl: https://github.com/mrketa/soundcloud-true-shuffle-desktop
+License: MIT
+LicenseUrl: https://github.com/mrketa/soundcloud-true-shuffle-desktop/blob/main/LICENSE
+ShortDescription: Lightweight native Rust SoundCloud player with True Shuffle, gapless dual-deck audio, and optional local AI DJ.
+Tags:
+  - soundcloud
+  - music
+  - audio-player
+  - shuffle
+  - rust
+ReleaseNotesUrl: https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/tag/v0.4.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -41,12 +41,14 @@ pub fn take_platform_handle() -> Option<PlatformHandle> {
 #[cfg(target_os = "macos")]
 pub fn init_macos_platform(
     hotkeys_enabled: bool,
+    hotkey_bindings: sc_model::GlobalHotkeyBindings,
     discord_enabled: bool,
 ) -> Option<PlatformHandle> {
     let guard_mutex = SINGLE_INSTANCE_GUARD_CELL.get()?;
     let guard = guard_mutex.lock().ok()?;
     let si = guard.as_ref()?;
-    let (handle, rx) = sc_platform::start_platform(si, hotkeys_enabled, discord_enabled).ok()?;
+    let (handle, rx) =
+        sc_platform::start_platform(si, hotkeys_enabled, hotkey_bindings, discord_enabled).ok()?;
     if let Some(cell) = PLATFORM_EVENTS_CELL.get() {
         if let Ok(mut slot) = cell.lock() {
             *slot = Some(rx);
@@ -97,6 +99,7 @@ fn main() -> iced::Result {
         match sc_platform::start_platform(
             &instance_guard,
             settings.global_hotkeys_enabled,
+            settings.global_hotkey_bindings.clone(),
             settings.discord_rpc_enabled,
         ) {
             Ok((handle, rx)) => {

@@ -83,6 +83,7 @@ pub enum DjAnnounceReason {
 pub struct DjScriptLine {
     pub speech_text: String,
     pub subtitle: String,
+    pub back_announce: Option<String>,
 }
 
 struct ScriptTemplate {
@@ -170,25 +171,11 @@ impl DjScriptGenerator {
         };
         let lead_target = artist_speech.clone().unwrap_or_else(|| title_speech.clone());
 
-        let artist_vis = if raw_artist.trim().is_empty()
-            || raw_artist.trim() == "—"
-            || raw_artist.trim().eq_ignore_ascii_case("unknown")
-        {
-            "Unknown Artist"
-        } else {
-            raw_artist.trim()
-        };
-        let title_vis = if raw_title.trim().is_empty() {
-            "Untitled"
-        } else {
-            raw_title.trim()
-        };
-
         let lane = match archetype {
-            DjArchetype::Warmup => "a smooth warmup groove",
-            DjArchetype::PeakEnergy => "a high-energy run",
-            DjArchetype::DeepFlow => "a deep, locked-in flow",
-            DjArchetype::Discovery => "some fresh SoundCloud finds",
+            DjArchetype::Warmup => "something mellow",
+            DjArchetype::PeakEnergy => "some faster tracks",
+            DjArchetype::DeepFlow => "a steady groove",
+            DjArchetype::Discovery => "some stuff you haven't heard",
         };
 
         let templates: Vec<ScriptTemplate> = if voice == DjVoiceId::Ben {
@@ -196,34 +183,34 @@ impl DjScriptGenerator {
                 DjDaypart::Morning => ("Good morning", "good morning"),
                 DjDaypart::Afternoon => ("Good afternoon", "good afternoon"),
                 DjDaypart::Evening => ("Good evening", "good evening"),
-                DjDaypart::Night => ("What's good", "what's good"),
+                DjDaypart::Night => ("Hey, what's going on", "what's going on"),
             };
             match reason {
                 DjAnnounceReason::VoicePreview => vec![
                     ScriptTemplate {
                         key: "ben-preview-1",
-                        speech: "Hey, what's good! Ben here — studio mic's live and ready to keep your queue flowing.".to_string(),
-                        subtitle: "Ben is ready on deck.".to_string(),
+                        speech: "Hey, what's going on. Ben here. Ready whenever you want to play something.".to_string(),
+                        subtitle: "Hey, what's going on. Ben here. Ready whenever you want to play something.".to_string(),
                     },
                     ScriptTemplate {
                         key: "ben-preview-2",
-                        speech: "Hey, Ben here! Soundcheck's crisp and warm — let's spin something good.".to_string(),
-                        subtitle: "Ben · live voice preview.".to_string(),
+                        speech: "Ben here. Soundcheck's good on my end. Let's get into it.".to_string(),
+                        subtitle: "Ben here. Soundcheck's good on my end. Let's get into it.".to_string(),
                     },
                     ScriptTemplate {
                         key: "ben-preview-3",
-                        speech: "What's up, Ben here! Ready to keep your transitions tight and the vibe right.".to_string(),
-                        subtitle: "Ben soundcheck complete.".to_string(),
+                        speech: "Hey, it's Ben. I'll handle the transitions and keep things moving.".to_string(),
+                        subtitle: "Hey, it's Ben. I'll handle the transitions and keep things moving.".to_string(),
                     },
                     ScriptTemplate {
                         key: "ben-preview-4",
-                        speech: "Ben on the mic! Levels are dialed in and I'm ready whenever you want to roll.".to_string(),
-                        subtitle: "Ben · studio check passed.".to_string(),
+                        speech: "Ben on deck. Everything sounds clean, ready when you are.".to_string(),
+                        subtitle: "Ben on deck. Everything sounds clean, ready when you are.".to_string(),
                     },
                     ScriptTemplate {
                         key: "ben-preview-5",
-                        speech: "Testing one, two — Ben here. Everything's sounding clean on my end, let's get a session going.".to_string(),
-                        subtitle: "Ben is standing by.".to_string(),
+                        speech: "One, two. Ben here. Ready to put together a mix for you.".to_string(),
+                        subtitle: "One, two. Ben here. Ready to put together a mix for you.".to_string(),
                     },
                 ],
                 DjAnnounceReason::ColdOpen => {
@@ -231,137 +218,137 @@ impl DjScriptGenerator {
                         vec![
                             ScriptTemplate {
                                 key: "ben-open-1",
-                                speech: format!("Hey, {ben_greeting_lc}! Ben here — got a killer run lined up for you, kicking things off with {pair_comma}."),
-                                subtitle: format!("Ben opening with {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("{ben_greeting}. Ben here. Starting off with {pair_comma}."),
+                                subtitle: format!("{ben_greeting}. Ben here. Starting off with {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-open-2",
-                                speech: format!("{ben_greeting}, Ben here! Let's jump right into your set with {pair_with}."),
-                                subtitle: format!("Opening set · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Hey, {ben_greeting_lc}. It's Ben. First up, {pair_with}."),
+                                subtitle: format!("Hey, {ben_greeting_lc}. It's Ben. First up, {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-open-3",
-                                speech: format!("Hey, it's Ben! Glad you're here — firing up the session with {pair_on}."),
-                                subtitle: format!("Session live · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Hey, it's Ben. Getting things started with {pair_on}."),
+                                subtitle: format!("Hey, it's Ben. Getting things started with {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-open-4",
-                                speech: format!("{ben_greeting}, Ben here! Locking straight into {lane}, starting off strong with {pair_comma}."),
-                                subtitle: format!("Opening {lane} · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("{ben_greeting}, Ben here. Got {lane} lined up, starting with {pair_comma}."),
+                                subtitle: format!("{ben_greeting}, Ben here. Got {lane} lined up, starting with {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-open-5",
-                                speech: format!("Welcome back — Ben in the booth. First track on the board is {pair_with}."),
-                                subtitle: format!("First up · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Good to have you back, Ben here. Opening with {pair_with}."),
+                                subtitle: format!("Good to have you back, Ben here. Opening with {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-open-6",
-                                speech: format!("{ben_greeting}! Ben here, pulling together a fresh mix for you starting with {pair_comma}."),
-                                subtitle: format!("Starting mix · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("{ben_greeting}. Ben here. Put a few together for you, {pair_comma} first."),
+                                subtitle: format!("{ben_greeting}. Ben here. Put a few together for you, {pair_comma} first."),
                             },
                         ]
                     } else {
                         vec![ScriptTemplate {
                             key: "ben-open-empty",
-                            speech: format!("{ben_greeting}, Ben here! True DJ is live — hit play and let's get it moving."),
-                            subtitle: "Ben is ready. Hit play to start.".to_string(),
+                            speech: format!("{ben_greeting}, Ben here. Hit play whenever you're ready."),
+                            subtitle: format!("{ben_greeting}, Ben here. Hit play whenever you're ready."),
                         }]
                     }
                 }
                 DjAnnounceReason::SkipRecalibrate => vec![
                     ScriptTemplate {
                         key: "ben-recal-1",
-                        speech: format!("Alright, I hear you — switching it up! Flipping the vibe right over to {pair_comma}."),
-                        subtitle: format!("Pivoting the vibe · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Got you. Switching it up with {pair_comma}."),
+                        subtitle: format!("Got you. Switching it up with {pair_comma}."),
                     },
                     ScriptTemplate {
                         key: "ben-recal-2",
-                        speech: format!("Got you, let's change lanes! I've got something that hits way harder — here's {pair_with}."),
-                        subtitle: format!("Recalibrating your set · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Alright, let's try a different angle. Here's {pair_with}."),
+                        subtitle: format!("Alright, let's try a different angle. Here's {pair_with}."),
                     },
                     ScriptTemplate {
                         key: "ben-recal-3",
-                        speech: format!("Fair enough, let's flip the energy! Coming in fresh with {lead_target}."),
-                        subtitle: format!("Switching gears · starting with {artist_vis}."),
+                        speech: format!("Fair enough. Moving on, {lead_target} up first."),
+                        subtitle: format!("Fair enough. Moving on, {lead_target} up first."),
                     },
                     ScriptTemplate {
                         key: "ben-recal-4",
-                        speech: format!("Say less, moving past that one. Let's try {pair_comma} instead."),
-                        subtitle: format!("Skipping lane · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Moving past that one. Let's try {pair_comma}."),
+                        subtitle: format!("Moving past that one. Let's try {pair_comma}."),
                     },
                     ScriptTemplate {
                         key: "ben-recal-5",
-                        speech: format!("Not the moment for that track — I got a better angle right here with {pair_on}."),
-                        subtitle: format!("Adjusting flow · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Not feeling that one right now. Here's {pair_on} instead."),
+                        subtitle: format!("Not feeling that one right now. Here's {pair_on} instead."),
                     },
                     ScriptTemplate {
                         key: "ben-recal-6",
-                        speech: format!("Got the message. Let's reset the tempo and roll into {pair_with}."),
-                        subtitle: format!("Tempo reset · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Say less. Going with {pair_with} next."),
+                        subtitle: format!("Say less. Going with {pair_with} next."),
                     },
                 ],
                 DjAnnounceReason::VibeSwitch => vec![
                     ScriptTemplate {
                         key: "ben-switch-1",
-                        speech: format!("Alright, time to switch up the mood! Jumping into {lane}, kicking off with {pair_on}."),
-                        subtitle: format!("Switching up the vibe · {lane}."),
+                        speech: format!("Switching it up. Moving into {lane}, starting with {pair_on}."),
+                        subtitle: format!("Switching it up. Moving into {lane}, starting with {pair_on}."),
                     },
                     ScriptTemplate {
                         key: "ben-switch-2",
-                        speech: format!("Let's shift gears right here! Moving into {lane}, led by {lead_target}."),
-                        subtitle: format!("New chapter · {lane} led by {artist_vis}."),
+                        speech: format!("Let's take it somewhere else. {lane}, {lead_target} first."),
+                        subtitle: format!("Let's take it somewhere else. {lane}, {lead_target} first."),
                     },
                     ScriptTemplate {
                         key: "ben-switch-3",
-                        speech: format!("Taking the room somewhere fresh right now — here's {pair_with} to set it off."),
-                        subtitle: format!("Fresh direction · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Different vibe next. Here's {pair_with}."),
+                        subtitle: format!("Different vibe next. Here's {pair_with}."),
                     },
                     ScriptTemplate {
                         key: "ben-switch-4",
-                        speech: format!("Changing the scenery a bit. Setting up {lane} starting with {pair_comma}."),
-                        subtitle: format!("New mood · {lane}."),
+                        speech: format!("Changing lanes for a few. {lane}, starting with {pair_comma}."),
+                        subtitle: format!("Changing lanes for a few. {lane}, starting with {pair_comma}."),
                     },
                     ScriptTemplate {
                         key: "ben-switch-5",
-                        speech: format!("Time for a new chapter in this mix — dialing into {lane} with {pair_with}."),
-                        subtitle: format!("Shifting into {lane} · {artist_vis}."),
+                        speech: format!("Got {lane} lined up now. {pair_with} kicking things off."),
+                        subtitle: format!("Got {lane} lined up now. {pair_with} kicking things off."),
                     },
                     ScriptTemplate {
                         key: "ben-switch-6",
-                        speech: format!("Let's turn a corner right here. Up next for {lane}, {pair_on}."),
-                        subtitle: format!("Pivoting to {lane} · {artist_vis}."),
+                        speech: format!("Switching over to {lane}. This is {pair_on}."),
+                        subtitle: format!("Switching over to {lane}. This is {pair_on}."),
                     },
                 ],
                 DjAnnounceReason::DiscoveryExpand => vec![
                     ScriptTemplate {
                         key: "ben-disc-1",
-                        speech: format!("I went crate-digging on SoundCloud and dropped a few fresh cuts into your queue! Up next, {pair_comma}."),
-                        subtitle: format!("Discovery expanded · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Pulled a few new ones into your queue. Up next, {pair_comma}."),
+                        subtitle: format!("Pulled a few new ones into your queue. Up next, {pair_comma}."),
                     },
                     ScriptTemplate {
                         key: "ben-disc-2",
-                        speech: format!("Pulled a couple of hidden gems that fit your vibe right now — keep an ear out for {pair_on}."),
-                        subtitle: "Related tracks added to your queue.".to_string(),
+                        speech: format!("Added a couple tracks I don't think you've heard. Listen out for {pair_on}."),
+                        subtitle: format!("Added a couple tracks I don't think you've heard. Listen out for {pair_on}."),
                     },
                     ScriptTemplate {
                         key: "ben-disc-3",
-                        speech: format!("Mixing in something brand new you're gonna love! Up soon, {lead_target}."),
-                        subtitle: format!("Fresh cuts lined up · {artist_vis}."),
+                        speech: format!("Now some stuff I don't think you've heard. {lead_target} up first."),
+                        subtitle: format!("Now some stuff I don't think you've heard. {lead_target} up first."),
                     },
                     ScriptTemplate {
                         key: "ben-disc-4",
-                        speech: format!("Just tossed a handful of fresh SoundCloud finds into the rotation. First taste is {pair_with}."),
-                        subtitle: format!("New finds queued · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Mixed a few fresh finds into the queue. First one is {pair_with}."),
+                        subtitle: format!("Mixed a few fresh finds into the queue. First one is {pair_with}."),
                     },
                     ScriptTemplate {
                         key: "ben-disc-5",
-                        speech: format!("Widening the crate a little with some tracks you might not have heard yet — starting with {pair_comma}."),
-                        subtitle: format!("Fresh rotation · {artist_vis}."),
+                        speech: format!("Got a few new names matching your taste. Starting with {pair_comma}."),
+                        subtitle: format!("Got a few new names matching your taste. Starting with {pair_comma}."),
                     },
                     ScriptTemplate {
                         key: "ben-disc-6",
-                        speech: format!("Found a few new names matching your taste today. Let's check out {pair_on} next."),
-                        subtitle: format!("Discovery added · {artist_vis} — \"{title_vis}\"."),
+                        speech: format!("Brought in some outside picks. Check out {pair_on} next."),
+                        subtitle: format!("Brought in some outside picks. Check out {pair_on} next."),
                     },
                 ],
                 DjAnnounceReason::SetTransition => {
@@ -369,285 +356,285 @@ impl DjScriptGenerator {
                         DjArchetype::Warmup => vec![
                             ScriptTemplate {
                                 key: "ben-trans-warm-1",
-                                speech: format!("Easing right into the groove! Next up, {pair_comma}."),
-                                subtitle: format!("Warmup flow · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Easing it back a bit. Next up, {pair_comma}."),
+                                subtitle: format!("Easing it back a bit. Next up, {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-2",
-                                speech: format!("Loving this pocket we're in — rolling straight into {pair_with}."),
-                                subtitle: format!("Next up · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Keeping it mellow with {pair_with}."),
+                                subtitle: format!("Keeping it mellow with {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-3",
-                                speech: format!("Keeping the warmup feeling smooth and bright! Here's {pair_on}."),
-                                subtitle: format!("Warmup pocket · {artist_vis}."),
+                                speech: format!("More of those laid-back vibes. Here's {pair_on}."),
+                                subtitle: format!("More of those laid-back vibes. Here's {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-4",
-                                speech: format!("Nice and unhurried on this next handoff — {pair_comma}."),
-                                subtitle: format!("Easy groove · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Keeping things easy right here. {pair_comma}."),
+                                subtitle: format!("Keeping things easy right here. {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-5",
-                                speech: format!("Warming the speakers up slowly with {pair_with}."),
-                                subtitle: format!("Warmup selection · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Slowing the pace a touch with {pair_with}."),
+                                subtitle: format!("Slowing the pace a touch with {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-6",
-                                speech: format!("Taking our time getting there. Coming up right now, {lead_target}."),
-                                subtitle: format!("Steady warmup · {artist_vis}."),
+                                speech: format!("Taking it easy. Coming up, {lead_target}."),
+                                subtitle: format!("Taking it easy. Coming up, {lead_target}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-7",
-                                speech: format!("Soft glide into the next tempo with {pair_on}."),
-                                subtitle: format!("Smooth glide · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Soft handoff into {pair_on}."),
+                                subtitle: format!("Soft handoff into {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-8",
-                                speech: format!("Letting this session breathe a bit — here's {pair_comma}."),
-                                subtitle: format!("Open warmup · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Something calmer next. This is {pair_comma}."),
+                                subtitle: format!("Something calmer next. This is {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-9",
-                                speech: format!("Good energy without rushing anything. Next track is {pair_with}."),
-                                subtitle: format!("Warmup mix · {artist_vis}."),
+                                speech: format!("No rush on this stretch. Next is {pair_with}."),
+                                subtitle: format!("No rush on this stretch. Next is {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-warm-10",
-                                speech: format!("Slipping another easygoing cut into the mix — {pair_on}."),
-                                subtitle: format!("Chill transition · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Another easygoing one here, {pair_on}."),
+                                subtitle: format!("Another easygoing one here, {pair_on}."),
                             },
                         ],
                         DjArchetype::PeakEnergy => vec![
                             ScriptTemplate {
                                 key: "ben-trans-peak-1",
-                                speech: format!("Alright, turning it all the way up! Here's {pair_with}."),
-                                subtitle: format!("Peak energy · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Picking the pace up. Here's {pair_with}."),
+                                subtitle: format!("Picking the pace up. Here's {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-2",
-                                speech: format!("Energy's electric right now — keeping it moving with {lead_target}."),
-                                subtitle: format!("Up-tempo momentum · {artist_vis}."),
+                                speech: format!("Keeping it moving with {lead_target}."),
+                                subtitle: format!("Keeping it moving with {lead_target}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-3",
-                                speech: format!("Shifting into high gear! Coming in hot with {pair_on}."),
-                                subtitle: format!("Peak push · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Turning it up a bit. {pair_on} next."),
+                                subtitle: format!("Turning it up a bit. {pair_on} next."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-4",
-                                speech: format!("No letting up here. Dropping {pair_comma} into the mix."),
-                                subtitle: format!("High gear · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Got a faster one next. {pair_comma}."),
+                                subtitle: format!("Got a faster one next. {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-5",
-                                speech: format!("Right on cue for the loud part of the set — {pair_with}."),
-                                subtitle: format!("Peak run · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Keeping the energy up with {pair_with}."),
+                                subtitle: format!("Keeping the energy up with {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-6",
-                                speech: format!("Keeping the pulse fast and tight with {pair_on}."),
-                                subtitle: format!("Fast pulse · {artist_vis}."),
+                                speech: format!("Straight into another quick one, {pair_on}."),
+                                subtitle: format!("Straight into another quick one, {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-7",
-                                speech: format!("Big transition coming up — let {lead_target} carry this one."),
-                                subtitle: format!("Momentum builder · {artist_vis}."),
+                                speech: format!("Let's keep that pace going. {lead_target} up next."),
+                                subtitle: format!("Let's keep that pace going. {lead_target} up next."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-8",
-                                speech: format!("We're rolling full speed now. Next up, {pair_comma}."),
-                                subtitle: format!("Full speed · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("More of that energy. Next up, {pair_comma}."),
+                                subtitle: format!("More of that energy. Next up, {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-9",
-                                speech: format!("Cranking the tension up another notch with {pair_with}."),
-                                subtitle: format!("Rising energy · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Pushing it forward with {pair_with}."),
+                                subtitle: format!("Pushing it forward with {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-peak-10",
-                                speech: format!("Straight into the next banger — {pair_on}."),
-                                subtitle: format!("Peak pick · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Keeping things loud right here, {pair_on}."),
+                                subtitle: format!("Keeping things loud right here, {pair_on}."),
                             },
                         ],
                         DjArchetype::DeepFlow => vec![
                             ScriptTemplate {
                                 key: "ben-trans-deep-1",
-                                speech: format!("Keeping the momentum right in the pocket — next up, {pair_comma}."),
-                                subtitle: format!("Deep flow · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("More of those type of vibes. Next up, {pair_comma}."),
+                                subtitle: format!("More of those type of vibes. Next up, {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-2",
-                                speech: format!("Keeping that groove locked tight! Up next, {pair_with}."),
-                                subtitle: format!("Next up · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Staying in this pocket. Up next, {pair_with}."),
+                                subtitle: format!("Staying in this pocket. Up next, {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-3",
-                                speech: format!("Clean handoff right here — sliding straight into {lead_target}."),
-                                subtitle: format!("Locked groove · {artist_vis}."),
+                                speech: format!("Keeping it steady with {lead_target}."),
+                                subtitle: format!("Keeping it steady with {lead_target}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-4",
-                                speech: format!("We're cruising nicely now. Let's bring in {pair_on}."),
-                                subtitle: format!("Steady cruise · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Right along the same lines. Here's {pair_on}."),
+                                subtitle: format!("Right along the same lines. Here's {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-5",
-                                speech: format!("Don't break the rhythm — passing the baton to {pair_with}."),
-                                subtitle: format!("Seamless handoff · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Continuing this run with {pair_with}."),
+                                subtitle: format!("Continuing this run with {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-6",
-                                speech: format!("Heads down, locked into the beat. Here comes {pair_comma}."),
-                                subtitle: format!("In the zone · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Keeping the same vibe going. This is {pair_comma}."),
+                                subtitle: format!("Keeping the same vibe going. This is {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-7",
-                                speech: format!("Blending right into the next layer with {pair_on}."),
-                                subtitle: format!("Layered flow · {artist_vis}."),
+                                speech: format!("Rolling straight into {pair_on}."),
+                                subtitle: format!("Rolling straight into {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-8",
-                                speech: format!("Holding that steady groove right here — {lead_target}."),
-                                subtitle: format!("Deep groove · {artist_vis}."),
+                                speech: format!("Staying locked in here. {lead_target} next."),
+                                subtitle: format!("Staying locked in here. {lead_target} next."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-9",
-                                speech: format!("Just letting the sequence flow naturally into {pair_with}."),
-                                subtitle: format!("Natural flow · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Another one that sits right here, {pair_with}."),
+                                subtitle: format!("Another one that sits right here, {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-deep-10",
-                                speech: format!("Another smooth turn in the road — {pair_comma} taking over."),
-                                subtitle: format!("Deep rotation · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("A few more like that. {pair_comma} up next."),
+                                subtitle: format!("A few more like that. {pair_comma} up next."),
                             },
                         ],
                         DjArchetype::Discovery => vec![
                             ScriptTemplate {
                                 key: "ben-trans-disc-1",
-                                speech: format!("Got something fresh lined up to keep the mix moving! Check out {pair_on}."),
-                                subtitle: format!("Discovery run · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Now some stuff I don't think you've heard. Take a listen to {pair_on}."),
+                                subtitle: format!("Now some stuff I don't think you've heard. Take a listen to {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-2",
-                                speech: format!("Switching it up with a fresh pick right here — {pair_comma}."),
-                                subtitle: format!("Fresh pick · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Switching it up with something fresh, {pair_comma}."),
+                                subtitle: format!("Switching it up with something fresh, {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-3",
-                                speech: format!("Dropping a brand new cut into the set for you. Here's {pair_with}."),
-                                subtitle: format!("Next discovery · {artist_vis}."),
+                                speech: format!("Something newer next. Here's {pair_with}."),
+                                subtitle: format!("Something newer next. Here's {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-4",
-                                speech: format!("Trying out a left-field pick next — {pair_comma}."),
-                                subtitle: format!("Fresh angle · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Trying a slightly different pick, {pair_comma}."),
+                                subtitle: format!("Trying a slightly different pick, {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-5",
-                                speech: format!("Stepping slightly off the beaten path with {pair_on}."),
-                                subtitle: format!("Off the path · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Something outside your usual rotation, {pair_on}."),
+                                subtitle: format!("Something outside your usual rotation, {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-6",
-                                speech: format!("Always fun sneaking a wildcard into the queue — {lead_target}."),
-                                subtitle: format!("Wildcard pick · {artist_vis}."),
+                                speech: format!("Throwing a new one in. {lead_target} next."),
+                                subtitle: format!("Throwing a new one in. {lead_target} next."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-7",
-                                speech: format!("Here's a fresh angle you might like next: {pair_with}."),
-                                subtitle: format!("New discovery · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Fresh pick coming up, {pair_with}."),
+                                subtitle: format!("Fresh pick coming up, {pair_with}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-8",
-                                speech: format!("Keeping things unpredictable with {pair_comma}."),
-                                subtitle: format!("Fresh turn · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Mixing it up a bit with {pair_comma}."),
+                                subtitle: format!("Mixing it up a bit with {pair_comma}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-9",
-                                speech: format!("Curious how this one hits for you — {pair_on}."),
-                                subtitle: format!("Discovery pick · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("See what you think of this one, {pair_on}."),
+                                subtitle: format!("See what you think of this one, {pair_on}."),
                             },
                             ScriptTemplate {
                                 key: "ben-trans-disc-10",
-                                speech: format!("New sound sliding into the deck right now with {pair_with}."),
-                                subtitle: format!("Fresh cut · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("New pick up next, {pair_with}."),
+                                subtitle: format!("New pick up next, {pair_with}."),
                             },
                         ],
                     };
                     list.extend([
                         ScriptTemplate {
                             key: "ben-trans-any-1",
-                            speech: format!("Alright, lining up {pair_comma} for you next."),
-                            subtitle: format!("Up next · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Next up, {pair_comma}."),
+                            subtitle: format!("Next up, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "ben-trans-any-2",
-                            speech: format!("Here's another solid one for the queue — {pair_with}."),
-                            subtitle: format!("Queue pick · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Got {pair_with} coming up."),
+                            subtitle: format!("Got {pair_with} coming up."),
                         },
                         ScriptTemplate {
                             key: "ben-trans-any-3",
-                            speech: format!("Let's keep the music moving with {pair_on}."),
-                            subtitle: format!("Now rolling · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Moving right along to {pair_on}."),
+                            subtitle: format!("Moving right along to {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "ben-trans-any-4",
-                            speech: format!("Next up on deck, {pair_comma}."),
-                            subtitle: format!("On deck · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("This is {pair_comma}."),
+                            subtitle: format!("This is {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "ben-trans-any-5",
-                            speech: format!("Got {pair_with} queued up right here."),
-                            subtitle: format!("Queued up · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Up next is {pair_with}. Take a listen."),
+                            subtitle: format!("Up next is {pair_with}. Take a listen."),
                         },
                     ]);
                     if let Some(t) = track {
                         if let Some(genre) = clean_genre_for_dj_speech(t) {
                             list.push(ScriptTemplate {
                                 key: "ben-ctx-genre-1",
-                                speech: format!("Keeping that {genre} vibe alive — here's {pair_comma}."),
-                                subtitle: format!("{genre} · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Next, more {genre}. {pair_comma}."),
+                                subtitle: format!("Next, more {genre}. {pair_comma}."),
                             });
                             list.push(ScriptTemplate {
                                 key: "ben-ctx-genre-2",
-                                speech: format!("Staying in a {genre} pocket right now with {pair_with}."),
-                                subtitle: format!("{genre} flow · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Keeping it in {genre}. Here's {pair_with}."),
+                                subtitle: format!("Keeping it in {genre}. Here's {pair_with}."),
                             });
                         }
                         if let Some(year) = extract_release_year_for_dj(t) {
                             list.push(ScriptTemplate {
                                 key: "ben-ctx-year-1",
-                                speech: format!("Pulling one out from {year} for this next spot — {pair_comma}."),
-                                subtitle: format!("From {year} · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("One from {year} next, {pair_comma}."),
+                                subtitle: format!("One from {year} next, {pair_comma}."),
                             });
                         }
                         if is_underground_gem(t) {
                             list.push(ScriptTemplate {
                                 key: "ben-ctx-gem-1",
-                                speech: format!("Love digging up an underground cut like this — here's {pair_with}."),
-                                subtitle: format!("Underground gem · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Smaller cut I found, {pair_with}."),
+                                subtitle: format!("Smaller cut I found, {pair_with}."),
                             });
                         }
                         if is_long_journey(t) {
                             list.push(ScriptTemplate {
                                 key: "ben-ctx-long-1",
-                                speech: format!("Settling into a longer ride on this next one — {pair_comma}."),
-                                subtitle: format!("Extended cut · {artist_vis} — \"{title_vis}\"."),
+                                speech: format!("Longer track coming up, {pair_comma}."),
+                                subtitle: format!("Longer track coming up, {pair_comma}."),
                             });
                         }
                     }
                     if daypart == DjDaypart::Night {
                         list.push(ScriptTemplate {
                             key: "ben-ctx-night-1",
-                            speech: format!("Late-night rotation hitting just right — up next, {pair_comma}."),
-                            subtitle: format!("Late-night · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Good one for late night. {pair_comma}."),
+                            subtitle: format!("Good one for late night. {pair_comma}."),
                         });
                     } else if daypart == DjDaypart::Morning {
                         list.push(ScriptTemplate {
                             key: "ben-ctx-morning-1",
-                            speech: format!("Solid pick for the morning session — here's {pair_with}."),
-                            subtitle: format!("Morning session · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Easy morning pick, {pair_with}."),
+                            subtitle: format!("Easy morning pick, {pair_with}."),
                         });
                     }
                     list
@@ -658,18 +645,18 @@ impl DjScriptGenerator {
             DjAnnounceReason::VoicePreview => vec![
                 ScriptTemplate {
                     key: "preview-1",
-                    speech: format!("{lead} Ready to keep your queue flowing whenever you need me."),
-                    subtitle: format!("{host} is ready on deck."),
+                    speech: format!("{lead} Ready whenever you are."),
+                    subtitle: format!("{lead} Ready whenever you are."),
                 },
                 ScriptTemplate {
                     key: "preview-2",
-                    speech: format!("{lead} I'll handle the transitions and keep the energy smooth."),
-                    subtitle: format!("{host} · live voice preview."),
+                    speech: format!("{lead} I'll handle the transitions and keep things flowing."),
+                    subtitle: format!("{lead} I'll handle the transitions and keep things flowing."),
                 },
                 ScriptTemplate {
                     key: "preview-3",
-                    speech: format!("{lead} Soundcheck sounds crisp. Let's spin something good."),
-                    subtitle: format!("{host} soundcheck complete."),
+                    speech: format!("{lead} Soundcheck's good. Let's get into it."),
+                    subtitle: format!("{lead} Soundcheck's good. Let's get into it."),
                 },
             ],
             DjAnnounceReason::ColdOpen => {
@@ -677,82 +664,82 @@ impl DjScriptGenerator {
                     vec![
                         ScriptTemplate {
                             key: "open-1",
-                            speech: format!("{lead} Kicking off your session with {pair_comma}."),
-                            subtitle: format!("{host} opening with {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("{lead} Starting with {pair_comma}."),
+                            subtitle: format!("{lead} Starting with {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "open-2",
-                            speech: format!("{lead} Starting your set off with {pair_on}."),
-                            subtitle: format!("Opening set · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("{lead} First up, {pair_on}."),
+                            subtitle: format!("{lead} First up, {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "open-3",
-                            speech: format!("{lead} Let's get your session rolling with {pair_with}."),
-                            subtitle: format!("Session live · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("{lead} Opening with {pair_with}."),
+                            subtitle: format!("{lead} Opening with {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "open-4",
-                            speech: format!("{lead} Locking into {lane}, starting with {pair_comma}."),
-                            subtitle: format!("Opening {lane} · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("{lead} Got {lane} lined up. {pair_comma} first."),
+                            subtitle: format!("{lead} Got {lane} lined up. {pair_comma} first."),
                         },
                     ]
                 } else {
                     vec![ScriptTemplate {
                         key: "open-empty",
-                        speech: format!("{lead} True DJ is live. Hit play whenever you're ready."),
-                        subtitle: format!("{host} is ready. Hit play to start."),
+                        speech: format!("{lead} Hit play whenever you're ready."),
+                        subtitle: format!("{lead} Hit play whenever you're ready."),
                     }]
                 }
             }
             DjAnnounceReason::SkipRecalibrate => vec![
                 ScriptTemplate {
                     key: "recal-1",
-                    speech: format!("Got you, not feeling that wave right now. Let's switch lanes with {pair_comma}."),
-                    subtitle: format!("Pivoting the vibe · {artist_vis} — \"{title_vis}\"."),
+                    speech: format!("Got you. Switching it up with {pair_comma}."),
+                    subtitle: format!("Got you. Switching it up with {pair_comma}."),
                 },
                 ScriptTemplate {
                     key: "recal-2",
-                    speech: format!("Alright, let's pivot away from that and lock into something better. Here's {pair_with}."),
-                    subtitle: format!("Recalibrating your set · {artist_vis} — \"{title_vis}\"."),
+                    speech: format!("Alright, trying a different angle. Here's {pair_with}."),
+                    subtitle: format!("Alright, trying a different angle. Here's {pair_with}."),
                 },
                 ScriptTemplate {
                     key: "recal-3",
-                    speech: format!("Sounds like you want a different energy, so I'm flipping the set. Starting off with {lead_target}."),
-                    subtitle: format!("Switching gears · starting with {artist_vis}."),
+                    speech: format!("Switching directions. {lead_target} up first."),
+                    subtitle: format!("Switching directions. {lead_target} up first."),
                 },
             ],
             DjAnnounceReason::VibeSwitch => vec![
                 ScriptTemplate {
                     key: "switch-1",
-                    speech: format!("Alright, switching up the vibe. Moving into {lane}, starting with {pair_on}."),
-                    subtitle: format!("Switching up the vibe · {lane}."),
+                    speech: format!("Switching it up. {lane}, starting with {pair_on}."),
+                    subtitle: format!("Switching it up. {lane}, starting with {pair_on}."),
                 },
                 ScriptTemplate {
                     key: "switch-2",
-                    speech: format!("Let's take this somewhere else. Pulling up {lane}, kicking off with {lead_target}."),
-                    subtitle: format!("New chapter · {lane} led by {artist_vis}."),
+                    speech: format!("Taking it somewhere else. {lane}, {lead_target} first."),
+                    subtitle: format!("Taking it somewhere else. {lane}, {lead_target} first."),
                 },
                 ScriptTemplate {
                     key: "switch-3",
-                    speech: format!("New vibe coming right up. Here's {pair_with} to set the tone."),
-                    subtitle: format!("Fresh direction · {artist_vis} — \"{title_vis}\"."),
+                    speech: format!("New vibe next. Here's {pair_with}."),
+                    subtitle: format!("New vibe next. Here's {pair_with}."),
                 },
             ],
             DjAnnounceReason::DiscoveryExpand => vec![
                 ScriptTemplate {
                     key: "disc-1",
-                    speech: format!("I dug into SoundCloud to pull a few fresh tracks into your queue. Up soon, {pair_comma}."),
-                    subtitle: format!("Discovery expanded · {artist_vis} — \"{title_vis}\"."),
+                    speech: format!("Pulled a few fresh ones into your queue. Up next, {pair_comma}."),
+                    subtitle: format!("Pulled a few fresh ones into your queue. Up next, {pair_comma}."),
                 },
                 ScriptTemplate {
                     key: "disc-2",
-                    speech: format!("Adding a few fresh finds that fit your lane. Keep an ear out for {pair_on}."),
-                    subtitle: "Related tracks added to your queue.".to_string(),
+                    speech: format!("Added a few tracks I don't think you've heard. Listen out for {pair_on}."),
+                    subtitle: format!("Added a few tracks I don't think you've heard. Listen out for {pair_on}."),
                 },
                 ScriptTemplate {
                     key: "disc-3",
-                    speech: format!("Switching into discovery mode with something new in the mix. Here's {lead_target}."),
-                    subtitle: format!("Fresh cuts lined up · {artist_vis}."),
+                    speech: format!("Something new in the mix. {lead_target} up first."),
+                    subtitle: format!("Something new in the mix. {lead_target} up first."),
                 },
             ],
             DjAnnounceReason::SetTransition => {
@@ -760,169 +747,169 @@ impl DjScriptGenerator {
                     DjArchetype::Warmup => vec![
                         ScriptTemplate {
                             key: "trans-warm-1",
-                            speech: format!("Easing things forward smoothly. Next up, {pair_comma}."),
-                            subtitle: format!("Warmup flow · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Easing it back. Next up, {pair_comma}."),
+                            subtitle: format!("Easing it back. Next up, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-2",
-                            speech: format!("Keeping the tempo warm and steady with {pair_with}."),
-                            subtitle: format!("Next up · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Keeping it mellow with {pair_with}."),
+                            subtitle: format!("Keeping it mellow with {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-3",
-                            speech: format!("Let's let this next pocket breathe a little. Here's {pair_on}."),
-                            subtitle: format!("Warmup pocket · {artist_vis}."),
+                            speech: format!("More of those easy vibes. Here's {pair_on}."),
+                            subtitle: format!("More of those easy vibes. Here's {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-4",
-                            speech: format!("Easy transition into the next track — {pair_comma}."),
-                            subtitle: format!("Warmup selection · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Keeping things calm right here, {pair_comma}."),
+                            subtitle: format!("Keeping things calm right here, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-5",
-                            speech: format!("Keeping the mood mellow and moving with {pair_with}."),
-                            subtitle: format!("Steady warmup · {artist_vis}."),
+                            speech: format!("A slower pick next, {pair_with}."),
+                            subtitle: format!("A slower pick next, {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-6",
-                            speech: format!("Opening things up gently right here with {pair_on}."),
-                            subtitle: format!("Gentle groove · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Taking it easy with {pair_on}."),
+                            subtitle: format!("Taking it easy with {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-7",
-                            speech: format!("Next up in the warmup run, {lead_target}."),
-                            subtitle: format!("Warmup next · {artist_vis}."),
+                            speech: format!("Up next, {lead_target}."),
+                            subtitle: format!("Up next, {lead_target}."),
                         },
                         ScriptTemplate {
                             key: "trans-warm-8",
                             speech: format!("Rolling smoothly into {pair_comma}."),
-                            subtitle: format!("Smooth warmup · {artist_vis} — \"{title_vis}\"."),
+                            subtitle: format!("Rolling smoothly into {pair_comma}."),
                         },
                     ],
                     DjArchetype::PeakEnergy => vec![
                         ScriptTemplate {
                             key: "trans-peak-1",
-                            speech: format!("Turning the energy up a notch. Here's {pair_with}."),
-                            subtitle: format!("Peak energy · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Picking the pace up. Here's {pair_with}."),
+                            subtitle: format!("Picking the pace up. Here's {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-2",
-                            speech: format!("Keeping the momentum moving forward with {lead_target}."),
-                            subtitle: format!("Up-tempo momentum · {artist_vis}."),
+                            speech: format!("Keeping it moving with {lead_target}."),
+                            subtitle: format!("Keeping it moving with {lead_target}."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-3",
-                            speech: format!("Pushing into higher gear now. Kicking off with {pair_on}."),
-                            subtitle: format!("Peak push · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Turning it up a bit. {pair_on} next."),
+                            subtitle: format!("Turning it up a bit. {pair_on} next."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-4",
-                            speech: format!("Stepping the pace up with {pair_comma}."),
-                            subtitle: format!("High energy · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("A faster one next, {pair_comma}."),
+                            subtitle: format!("A faster one next, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-5",
-                            speech: format!("No slowing down here — bringing in {pair_with}."),
-                            subtitle: format!("Peak run · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Keeping the energy up with {pair_with}."),
+                            subtitle: format!("Keeping the energy up with {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-6",
-                            speech: format!("Riding that high right into {pair_on}."),
-                            subtitle: format!("Up-tempo · {artist_vis}."),
+                            speech: format!("Straight into {pair_on}."),
+                            subtitle: format!("Straight into {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-7",
-                            speech: format!("Keeping the energy driving with {pair_comma}."),
-                            subtitle: format!("Driving set · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("More of that energy, {pair_comma}."),
+                            subtitle: format!("More of that energy, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-peak-8",
-                            speech: format!("Full momentum straight into {lead_target}."),
-                            subtitle: format!("Peak momentum · {artist_vis}."),
+                            speech: format!("Keeping things quick, {lead_target} next."),
+                            subtitle: format!("Keeping things quick, {lead_target} next."),
                         },
                     ],
                     DjArchetype::DeepFlow => vec![
                         ScriptTemplate {
                             key: "trans-deep-1",
-                            speech: format!("Staying locked into the flow. Next up, {pair_comma}."),
-                            subtitle: format!("Deep flow · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("More of those type of vibes. Next up, {pair_comma}."),
+                            subtitle: format!("More of those type of vibes. Next up, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-2",
-                            speech: format!("Smooth handoff into the next run with {pair_with}."),
-                            subtitle: format!("Next up · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Staying in this pocket with {pair_with}."),
+                            subtitle: format!("Staying in this pocket with {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-3",
-                            speech: format!("Keeping the room steady and rolling right into {lead_target}."),
-                            subtitle: format!("Locked groove · {artist_vis}."),
+                            speech: format!("Keeping it steady, {lead_target} next."),
+                            subtitle: format!("Keeping it steady, {lead_target} next."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-4",
-                            speech: format!("Staying in the zone with {pair_on}."),
-                            subtitle: format!("In the zone · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Same lane right here, {pair_on}."),
+                            subtitle: format!("Same lane right here, {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-5",
-                            speech: format!("Letting the rhythm carry straight into {pair_comma}."),
-                            subtitle: format!("Steady flow · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Continuing the run with {pair_comma}."),
+                            subtitle: format!("Continuing the run with {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-6",
-                            speech: format!("Seamless turn right here — {pair_with}."),
-                            subtitle: format!("Seamless mix · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Smooth handoff to {pair_with}."),
+                            subtitle: format!("Smooth handoff to {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-7",
-                            speech: format!("Keeping the pulse unbroken with {pair_on}."),
-                            subtitle: format!("Deep pulse · {artist_vis}."),
+                            speech: format!("Keeping the groove rolling, {pair_on}."),
+                            subtitle: format!("Keeping the groove rolling, {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-deep-8",
-                            speech: format!("Drifting smoothly over to {pair_comma}."),
-                            subtitle: format!("Deep rotation · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Right along the same lines, {pair_comma}."),
+                            subtitle: format!("Right along the same lines, {pair_comma}."),
                         },
                     ],
                     DjArchetype::Discovery => vec![
                         ScriptTemplate {
                             key: "trans-disc-1",
-                            speech: format!("Here's something fresh to keep the mix moving. Check out {pair_on}."),
-                            subtitle: format!("Discovery run · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Something fresh next. Take a listen to {pair_on}."),
+                            subtitle: format!("Something fresh next. Take a listen to {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-2",
-                            speech: format!("Pulling another turn in the mix, led by {pair_comma}."),
-                            subtitle: format!("Fresh pick · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Different pick coming up, {pair_comma}."),
+                            subtitle: format!("Different pick coming up, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-3",
-                            speech: format!("Mixing up the lane right here with {pair_with}."),
-                            subtitle: format!("Next discovery · {artist_vis}."),
+                            speech: format!("Mixing it up with {pair_with}."),
+                            subtitle: format!("Mixing it up with {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-4",
-                            speech: format!("Adding a new flavor to the queue — {pair_comma}."),
-                            subtitle: format!("New flavor · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Something new in the queue, {pair_comma}."),
+                            subtitle: format!("Something new in the queue, {pair_comma}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-5",
-                            speech: format!("Exploring another corner of the mix with {pair_on}."),
-                            subtitle: format!("Exploring · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("A fresh angle here, {pair_on}."),
+                            subtitle: format!("A fresh angle here, {pair_on}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-6",
-                            speech: format!("Here's a fresh angle coming up next — {lead_target}."),
-                            subtitle: format!("Fresh angle · {artist_vis}."),
+                            speech: format!("Trying something new next, {lead_target}."),
+                            subtitle: format!("Trying something new next, {lead_target}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-7",
-                            speech: format!("Keeping the selection surprising with {pair_with}."),
-                            subtitle: format!("Surprise pick · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("See what you think of {pair_with}."),
+                            subtitle: format!("See what you think of {pair_with}."),
                         },
                         ScriptTemplate {
                             key: "trans-disc-8",
-                            speech: format!("Switching things up right here with {pair_comma}."),
-                            subtitle: format!("Fresh turn · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Switching things up with {pair_comma}."),
+                            subtitle: format!("Switching things up with {pair_comma}."),
                         },
                     ],
                 };
@@ -930,15 +917,15 @@ impl DjScriptGenerator {
                     if let Some(genre) = clean_genre_for_dj_speech(t) {
                         list.push(ScriptTemplate {
                             key: "std-ctx-genre-1",
-                            speech: format!("Keeping that {genre} run going with {pair_comma}."),
-                            subtitle: format!("{genre} · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("More {genre} next, {pair_comma}."),
+                            subtitle: format!("More {genre} next, {pair_comma}."),
                         });
                     }
                     if let Some(year) = extract_release_year_for_dj(t) {
                         list.push(ScriptTemplate {
                             key: "std-ctx-year-1",
-                            speech: format!("Reaching back to {year} for this next one — {pair_with}."),
-                            subtitle: format!("From {year} · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("One from {year}, {pair_with}."),
+                            subtitle: format!("One from {year}, {pair_with}."),
                         });
                     }
                 }
@@ -958,6 +945,7 @@ impl DjScriptGenerator {
         DjScriptLine {
             speech_text: normalize_for_speech(&chosen.speech),
             subtitle: sanitize_subtitle(&chosen.subtitle),
+            back_announce: None,
         }
     }
 
@@ -969,76 +957,183 @@ impl DjScriptGenerator {
         first_track: Option<&Track>,
         hour_0_to_23: u8,
     ) -> DjScriptLine {
+        self.build_chapter_line_with_context(
+            chapter,
+            is_user_skip,
+            false,
+            voice,
+            None,
+            first_track,
+            hour_0_to_23,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_chapter_line_with_context(
+        &mut self,
+        chapter: &crate::dj_radio::DjChapterKind,
+        is_user_skip: bool,
+        is_session_open: bool,
+        voice: DjVoiceId,
+        prev_track: Option<&Track>,
+        first_track: Option<&Track>,
+        hour_0_to_23: u8,
+    ) -> DjScriptLine {
         use crate::dj_radio::DjChapterKind;
-        let _ = DjDaypart::from_hour(hour_0_to_23);
+        let daypart = DjDaypart::from_hour(hour_0_to_23);
         let host = voice.host_name();
 
         let raw_artist = first_track.map(Track::artist_name).unwrap_or("");
         let raw_title = first_track.map(|t| t.title.as_str()).unwrap_or("");
         let artist_speech = clean_artist_for_dj_speech(raw_artist);
         let title_speech = if raw_title.trim().is_empty() {
-            "this cut".to_string()
+            "this one".to_string()
         } else {
             clean_title_for_dj_speech(raw_title, raw_artist)
         };
-        let pair_comma = match &artist_speech {
-            Some(a) => format!("{a}, {title_speech}"),
-            None => title_speech.clone(),
+        let lead_name = artist_speech.clone().unwrap_or_else(|| title_speech.clone());
+
+        let mut rng = rand::rng();
+
+        // Beat 1: casual back-announce outro (when transitioning naturally across artists)
+        // or a short session opener when first starting DJ Radio.
+        let prev_artist_speech = prev_track
+            .map(Track::artist_name)
+            .and_then(clean_artist_for_dj_speech);
+        let different_artist = match (&prev_artist_speech, &artist_speech) {
+            (Some(pa), Some(na)) => !pa.eq_ignore_ascii_case(na),
+            (Some(_), None) => true,
+            _ => false,
         };
-        let pair_with = match &artist_speech {
-            Some(a) => format!("{a} with {title_speech}"),
-            None => title_speech.clone(),
-        };
-        let artist_vis = if raw_artist.trim().is_empty()
-            || raw_artist.trim() == "—"
-            || raw_artist.trim().eq_ignore_ascii_case("unknown")
+        let back_announce: Option<String> = if !is_user_skip
+            && different_artist
+            && let Some(prev_artist) = prev_artist_speech
         {
-            "Unknown Artist"
+            let ba_templates = vec![
+                ScriptTemplate {
+                    key: "ba-1",
+                    speech: format!("Finished it strong with {prev_artist}."),
+                    subtitle: format!("Finished it strong with {prev_artist}."),
+                },
+                ScriptTemplate {
+                    key: "ba-2",
+                    speech: format!("Props to {prev_artist} for that one."),
+                    subtitle: format!("Props to {prev_artist} for that one."),
+                },
+                ScriptTemplate {
+                    key: "ba-3",
+                    speech: format!("You just heard {prev_artist}."),
+                    subtitle: format!("You just heard {prev_artist}."),
+                },
+                ScriptTemplate {
+                    key: "ba-4",
+                    speech: format!("Closing that one with {prev_artist}."),
+                    subtitle: format!("Closing that one with {prev_artist}."),
+                },
+                ScriptTemplate {
+                    key: "ba-5",
+                    speech: format!("That was {prev_artist}."),
+                    subtitle: format!("That was {prev_artist}."),
+                },
+                ScriptTemplate {
+                    key: "ba-6",
+                    speech: format!("Shoutout to {prev_artist} on that last one."),
+                    subtitle: format!("Shoutout to {prev_artist} on that last one."),
+                },
+            ];
+            let ba_idx = self.choose_template_index(&ba_templates, &mut rng);
+            let ba_chosen = &ba_templates[ba_idx];
+            self.recent_keys.push_back(ba_chosen.key);
+            while self.recent_keys.len() > RECENT_KEYS_LIMIT {
+                self.recent_keys.pop_front();
+            }
+            Some(ba_chosen.speech.clone())
+        } else if is_session_open && prev_track.is_none() {
+            let so_templates = vec![
+                ScriptTemplate {
+                    key: "so-1",
+                    speech: "Hey, what's going on.".to_string(),
+                    subtitle: "Hey, what's going on.".to_string(),
+                },
+                ScriptTemplate {
+                    key: "so-2",
+                    speech: format!("Hey, {host} here."),
+                    subtitle: format!("Hey, {host} here."),
+                },
+                ScriptTemplate {
+                    key: "so-3",
+                    speech: format!("{}, {host} here.", daypart.lead_greeting(host)),
+                    subtitle: format!("{}, {host} here.", daypart.lead_greeting(host)),
+                },
+                ScriptTemplate {
+                    key: "so-4",
+                    speech: "Hey, good to have you back.".to_string(),
+                    subtitle: "Hey, good to have you back.".to_string(),
+                },
+            ];
+            let so_idx = self.choose_template_index(&so_templates, &mut rng);
+            let so_chosen = &so_templates[so_idx];
+            self.recent_keys.push_back(so_chosen.key);
+            while self.recent_keys.len() > RECENT_KEYS_LIMIT {
+                self.recent_keys.pop_front();
+            }
+            Some(so_chosen.speech.clone())
         } else {
-            raw_artist.trim()
-        };
-        let title_vis = if raw_title.trim().is_empty() {
-            "Untitled"
-        } else {
-            raw_title.trim()
+            None
         };
 
+        // Beat 2: short, dry, artist-first forward-announce (Spotify DJ X style).
         let templates: Vec<ScriptTemplate> = match chapter {
             DjChapterKind::GenreSpotlight { genre } => {
                 if is_user_skip {
                     vec![
                         ScriptTemplate {
                             key: "ch-genre-skip-1",
-                            speech: format!("Alright, switching lanes! Diving into some {genre} right now — starting off with {pair_comma}."),
-                            subtitle: format!("{genre} · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Switching it up. Some {genre} next, {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-genre-skip-2",
-                            speech: format!("Got you, changing the vibe! Let's run a {genre} set starting with {pair_with}."),
-                            subtitle: format!("Switched to {genre} · {artist_vis}."),
+                            speech: format!("Alright, let's go {genre}. Starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-genre-skip-3",
-                            speech: format!("Fresh direction coming up — locking into {genre} with {pair_comma}."),
-                            subtitle: format!("{genre} set · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Got you. Moving into {genre}, {lead_name} kicking things off."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-genre-skip-4",
+                            speech: format!("Different direction. Some {genre} here, starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                     ]
                 } else {
                     vec![
                         ScriptTemplate {
                             key: "ch-genre-auto-1",
-                            speech: format!("Next up in your mix, I put together a {genre} run. Leading off with {pair_comma}."),
-                            subtitle: format!("{genre} · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Next, one of your top genres. {lead_name} kicking things off."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-genre-auto-2",
-                            speech: format!("Shifting into some {genre} for this next stretch — here's {pair_with}."),
-                            subtitle: format!("{genre} run · {artist_vis}."),
+                            speech: format!("Got some {genre} lined up next. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-genre-auto-3",
-                            speech: format!("Keeping things fresh with a {genre} block. Kicking off with {pair_comma}."),
-                            subtitle: format!("{genre} · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Heading into some {genre}. Starting with {lead_name}."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-genre-auto-4",
+                            speech: format!("More of that {genre} vibe coming up. This is {lead_name} first."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-genre-auto-5",
+                            speech: format!("Keeping it in {genre} for a few. {lead_name} leading it off."),
+                            subtitle: String::new(),
                         },
                     ]
                 }
@@ -1048,36 +1143,41 @@ impl DjScriptGenerator {
                     vec![
                         ScriptTemplate {
                             key: "ch-heavy-skip-1",
-                            speech: format!("Got you, changing it up! Bringing back a few tracks you've been running nonstop — starting with {pair_comma}."),
-                            subtitle: format!("Heavy Rotation · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Alright, going straight to your favorites. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-heavy-skip-2",
-                            speech: format!("Alright, switching the vibe! Let's lean on your top favorites right now with {pair_with}."),
-                            subtitle: format!("Heavy Rotation · {artist_vis}."),
+                            speech: format!("Switching to the ones you know best. Starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-heavy-skip-3",
-                            speech: format!("Flipping over to the ones that always hit for you — first up, {pair_comma}."),
-                            subtitle: format!("Heavy Rotation · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Got you. Back to your heavy rotation, {lead_name} kicking things off."),
+                            subtitle: String::new(),
                         },
                     ]
                 } else {
                     vec![
                         ScriptTemplate {
                             key: "ch-heavy-auto-1",
-                            speech: format!("Pulling up a few tracks you've been running nonstop lately — starting with {pair_comma}."),
-                            subtitle: format!("Heavy Rotation · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Coming up, a few tracks you've had on repeat. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-heavy-auto-2",
-                            speech: format!("Time for a quick run of your heavy rotation favorites. First up, {pair_with}."),
-                            subtitle: format!("Heavy Rotation · {artist_vis}."),
+                            speech: format!("Some of your favorites next. Starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-heavy-auto-3",
-                            speech: format!("You keep coming back to these for a reason. Leading off with {pair_comma}."),
-                            subtitle: format!("Heavy Rotation · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Back to the ones you keep coming back to. {lead_name} kicking things off."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-heavy-auto-4",
+                            speech: format!("A few heavy hitters from your library. This is {lead_name} first."),
+                            subtitle: String::new(),
                         },
                     ]
                 }
@@ -1087,36 +1187,41 @@ impl DjScriptGenerator {
                     vec![
                         ScriptTemplate {
                             key: "ch-throw-skip-1",
-                            speech: format!("Alright, switching the vibe! Digging into some cuts you haven't spun in a while — starting with {pair_comma}."),
-                            subtitle: format!("Throwbacks · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Alright, let's reach back a bit. Starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-throw-skip-2",
-                            speech: format!("Got you, changing it up! Reaching back into your library for {pair_with}."),
-                            subtitle: format!("Throwbacks · {artist_vis}."),
+                            speech: format!("Switching to some older picks from your library. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-throw-skip-3",
-                            speech: format!("Let's dust off a few favorites from the archive — first up, {pair_comma}."),
-                            subtitle: format!("Throwbacks · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Got you. Dusting off a few older ones, {lead_name} first."),
+                            subtitle: String::new(),
                         },
                     ]
                 } else {
                     vec![
                         ScriptTemplate {
                             key: "ch-throw-auto-1",
-                            speech: format!("Digging into some cuts from your library you haven't spun in a while. First up, {pair_comma}."),
-                            subtitle: format!("Throwbacks · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Up now, got some songs from recent years, starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-throw-auto-2",
-                            speech: format!("Pulling a few older gems back into the spotlight — starting with {pair_with}."),
-                            subtitle: format!("Throwbacks · {artist_vis}."),
+                            speech: format!("Digging back into your library for a few. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-throw-auto-3",
-                            speech: format!("Time to revisit some tracks waiting in your collection. Here's {pair_comma}."),
-                            subtitle: format!("Throwbacks · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Some older ones you haven't spun in a while. This is {lead_name} first."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-throw-auto-4",
+                            speech: format!("Taking it back a bit. {lead_name} kicking things off."),
+                            subtitle: String::new(),
                         },
                     ]
                 }
@@ -1128,80 +1233,85 @@ impl DjScriptGenerator {
                     vec![
                         ScriptTemplate {
                             key: "ch-art-skip-1",
-                            speech: format!("Alright, switching the vibe! Locking in on {label} for this next run — kicking off with {pair_comma}."),
-                            subtitle: format!("Spotlight: {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Alright, locking in on {label} for a few."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-art-skip-2",
-                            speech: format!("Got you, changing it up! Giving {label} a quick spotlight starting with {pair_with}."),
-                            subtitle: format!("Artist Spotlight · {artist_vis}."),
+                            speech: format!("Got you. A quick run from {label} coming up."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-art-skip-3",
-                            speech: format!("Pivoting straight into a short run from {label}. Here's {pair_comma}."),
-                            subtitle: format!("Spotlight: {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Switching over to {label}. Take a listen."),
+                            subtitle: String::new(),
                         },
                     ]
                 } else {
                     vec![
                         ScriptTemplate {
                             key: "ch-art-auto-1",
-                            speech: format!("Locking in on {label} for this next run — kicking off with {pair_comma}."),
-                            subtitle: format!("Spotlight: {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Coming up, a few tracks from {label}. Take a listen."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-art-auto-2",
-                            speech: format!("Giving {label} a mini-set right here in the mix. First track is {pair_with}."),
-                            subtitle: format!("Artist Spotlight · {artist_vis}."),
+                            speech: format!("Next, spending a couple songs with {label}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-art-auto-3",
-                            speech: format!("Zooming in on {label} for the next few tracks — starting with {pair_comma}."),
-                            subtitle: format!("Spotlight: {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Putting {label} in the spotlight for the next few."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-art-auto-4",
+                            speech: format!("Lining up a short run from {label}. Starting with {title_speech}."),
+                            subtitle: String::new(),
                         },
                     ]
                 }
             }
-            DjChapterKind::FreshDiscovery { seed_artist, .. } => {
-                let seed_clean = seed_artist.as_deref().and_then(clean_artist_for_dj_speech);
-                let hook = match seed_clean {
-                    Some(a) => format!("matching your {a} picks"),
-                    None => "matching your taste".to_string(),
-                };
+            DjChapterKind::FreshDiscovery { .. } => {
                 if is_user_skip {
                     vec![
                         ScriptTemplate {
                             key: "ch-disc-skip-1",
-                            speech: format!("Got you, changing it up! Went crate-digging on SoundCloud for fresh tracks {hook} — starting with {pair_comma}."),
-                            subtitle: format!("Fresh Discovery · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Alright, let's try something you haven't heard. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-disc-skip-2",
-                            speech: format!("Alright, switching lanes! Found some new cuts {hook}. First up, {pair_with}."),
-                            subtitle: format!("Fresh Discovery · {artist_vis}."),
+                            speech: format!("Got you. Pulling some fresh finds, this is {lead_name} first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-disc-skip-3",
-                            speech: format!("Jumping into something brand new outside your library — here's {pair_comma}."),
-                            subtitle: format!("Fresh Discovery · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Switching to new music. {lead_name} kicking things off."),
+                            subtitle: String::new(),
                         },
                     ]
                 } else {
                     vec![
                         ScriptTemplate {
                             key: "ch-disc-auto-1",
-                            speech: format!("Went crate-digging on SoundCloud for some fresh tracks {hook}. First find is {pair_comma}."),
-                            subtitle: format!("Fresh Discovery · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Now some stuff I don't think you've heard. This is {lead_name} first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-disc-auto-2",
-                            speech: format!("Mixing in a few new discoveries {hook} — check out {pair_with}."),
-                            subtitle: format!("Fresh Discovery · {artist_vis}."),
+                            speech: format!("Next up, a few fresh finds I pulled for you. {lead_name} kicking things off."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-disc-auto-3",
-                            speech: format!("Pulled some fresh SoundCloud cuts you might love. Leading off with {pair_comma}."),
-                            subtitle: format!("Fresh Discovery · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Got some new names matching your vibe. Starting with {lead_name}."),
+                            subtitle: String::new(),
+                        },
+                        ScriptTemplate {
+                            key: "ch-disc-auto-4",
+                            speech: format!("Something outside your library next. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                     ]
                 }
@@ -1211,100 +1321,190 @@ impl DjScriptGenerator {
                     vec![
                         ScriptTemplate {
                             key: "ch-feed-skip-1",
-                            speech: format!("Alright, switching the vibe! Checking what the artists you follow dropped lately — starting with {pair_comma}."),
-                            subtitle: format!("From Feed · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Alright, checking your feed next. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-feed-skip-2",
-                            speech: format!("Got you, changing it up! Jumping straight into your feed with {pair_with}."),
-                            subtitle: format!("From Feed · {artist_vis}."),
+                            speech: format!("Got you. Jumping into recent drops, starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-feed-skip-3",
-                            speech: format!("Flipping over to the latest uploads in your feed — here's {pair_comma}."),
-                            subtitle: format!("From Feed · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Switching over to your feed. {lead_name} kicking things off."),
+                            subtitle: String::new(),
                         },
                     ]
                 } else {
                     vec![
                         ScriptTemplate {
                             key: "ch-feed-auto-1",
-                            speech: format!("Checking in on what the artists you follow have been dropping lately — starting with {pair_comma}."),
-                            subtitle: format!("From Feed · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Next, a few recent drops from your feed. {lead_name} up first."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-feed-auto-2",
-                            speech: format!("Pulling a few fresh posts straight from your feed. First up, {pair_with}."),
-                            subtitle: format!("From Feed · {artist_vis}."),
+                            speech: format!("Seeing what people you follow put out lately. Starting with {lead_name}."),
+                            subtitle: String::new(),
                         },
                         ScriptTemplate {
                             key: "ch-feed-auto-3",
-                            speech: format!("Let's see what's new from your circle on SoundCloud — kicking off with {pair_comma}."),
-                            subtitle: format!("From Feed · {artist_vis} — \"{title_vis}\"."),
+                            speech: format!("Fresh uploads from your feed coming up. This is {lead_name} first."),
+                            subtitle: String::new(),
                         },
                     ]
                 }
             }
-            DjChapterKind::EnergySet { archetype } => {
-                let prefix = if is_user_skip {
-                    "Alright, switching the vibe! "
+            DjChapterKind::EnergySet { archetype } => match (archetype, is_user_skip) {
+                (DjArchetype::Warmup, false) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-warm-1",
+                        speech: format!("Easing it back a bit for the next few. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-warm-2",
+                        speech: format!("A few laid-back ones coming up. Starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-warm-3",
+                        speech: format!("More of those mellow vibes. Take a listen, {lead_name} first."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::Warmup, true) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-warm-s1",
+                        speech: format!("Alright, easing it back a bit. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-warm-s2",
+                        speech: format!("Got you. Something calmer next, starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::PeakEnergy, false) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-peak-1",
+                        speech: format!("Turning the pace up for a few. {lead_name} kicking things off."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-peak-2",
+                        speech: format!("Got some faster ones grouped together. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-peak-3",
+                        speech: format!("Picking up the energy next. Starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::PeakEnergy, true) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-peak-s1",
+                        speech: format!("Alright, turning the pace up. {lead_name} kicking things off."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-peak-s2",
+                        speech: format!("Got you. Faster ones next, {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::DeepFlow, false) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-deep-1",
+                        speech: format!("Coming up, a few artists I've grouped together. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-deep-2",
+                        speech: format!("More of those type of vibes. {lead_name} kicking things off."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-deep-3",
+                        speech: format!("Keeping the groove steady for a few. Starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::DeepFlow, true) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-deep-s1",
+                        speech: format!("Alright, locking into a steady run. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-deep-s2",
+                        speech: format!("Got you. A few artists grouped together, starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::Discovery, false) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-disc-1",
+                        speech: format!("Mixing things up for the next few. This is {lead_name} first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-disc-2",
+                        speech: format!("A few different lanes grouped together. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-disc-3",
+                        speech: format!("Switching gears for a couple tracks. Starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                ],
+                (DjArchetype::Discovery, true) => vec![
+                    ScriptTemplate {
+                        key: "ch-eng-disc-s1",
+                        speech: format!("Alright, mixing it up. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-eng-disc-s2",
+                        speech: format!("Got you. A wildcard run, starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                ],
+            },
+            DjChapterKind::CustomPrompt { query } => {
+                let norm_prompt = normalize_for_speech(query);
+                let clean_prompt = if norm_prompt.is_empty() {
+                    "that vibe".to_string()
                 } else {
-                    ""
+                    truncate_on_word(&norm_prompt, 42)
                 };
-                match archetype {
-                    DjArchetype::Warmup => vec![
-                        ScriptTemplate {
-                            key: "ch-eng-warm-1",
-                            speech: format!("{prefix}{host} here — easing into a smooth warmup run with {pair_comma}."),
-                            subtitle: format!("Warmup Set · {artist_vis} — \"{title_vis}\"."),
-                        },
-                        ScriptTemplate {
-                            key: "ch-eng-warm-2",
-                            speech: format!("{prefix}Keeping the groove easy and steady for the next few tracks. First up, {pair_with}."),
-                            subtitle: format!("Warmup Set · {artist_vis}."),
-                        },
-                    ],
-                    DjArchetype::PeakEnergy => vec![
-                        ScriptTemplate {
-                            key: "ch-eng-peak-1",
-                            speech: format!("{prefix}Turning the energy up with a fast-paced run — starting with {pair_comma}."),
-                            subtitle: format!("Peak Energy · {artist_vis} — \"{title_vis}\"."),
-                        },
-                        ScriptTemplate {
-                            key: "ch-eng-peak-2",
-                            speech: format!("{prefix}{host} here, stepping into high gear with {pair_with}."),
-                            subtitle: format!("Peak Energy · {artist_vis}."),
-                        },
-                    ],
-                    DjArchetype::DeepFlow => vec![
-                        ScriptTemplate {
-                            key: "ch-eng-deep-1",
-                            speech: format!("{prefix}Locking into a steady deep flow set — kicking off with {pair_comma}."),
-                            subtitle: format!("Deep Flow · {artist_vis} — \"{title_vis}\"."),
-                        },
-                        ScriptTemplate {
-                            key: "ch-eng-deep-2",
-                            speech: format!("{prefix}Keeping things rolling smoothly with {pair_with} leading the set."),
-                            subtitle: format!("Deep Flow · {artist_vis}."),
-                        },
-                    ],
-                    DjArchetype::Discovery => vec![
-                        ScriptTemplate {
-                            key: "ch-eng-disc-1",
-                            speech: format!("{prefix}Mixing up the rotation with a varied set — starting with {pair_comma}."),
-                            subtitle: format!("Mix Switch · {artist_vis} — \"{title_vis}\"."),
-                        },
-                        ScriptTemplate {
-                            key: "ch-eng-disc-2",
-                            speech: format!("{prefix}{host} pulling a wildcard chapter together, opening with {pair_with}."),
-                            subtitle: format!("Mix Switch · {artist_vis}."),
-                        },
-                    ],
-                }
+                vec![
+                    ScriptTemplate {
+                        key: "ch-prompt-1",
+                        speech: format!("Got you. Putting together some {clean_prompt} right now. {lead_name} up first."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-prompt-2",
+                        speech: format!("Alright, pulling up {clean_prompt}. Starting with {lead_name}."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-prompt-3",
+                        speech: format!("On it. Here's some {clean_prompt}, {lead_name} kicking things off."),
+                        subtitle: String::new(),
+                    },
+                    ScriptTemplate {
+                        key: "ch-prompt-4",
+                        speech: format!("Say less. Dialing in {clean_prompt}, this is {lead_name} first."),
+                        subtitle: String::new(),
+                    },
+                ]
             }
         };
 
-        let mut rng = rand::rng();
         let chosen_idx = self.choose_template_index(&templates, &mut rng);
         let chosen = &templates[chosen_idx];
         self.recent_keys.push_back(chosen.key);
@@ -1312,9 +1512,17 @@ impl DjScriptGenerator {
             self.recent_keys.pop_front();
         }
 
+        let intro_clean = sanitize_subtitle(&chosen.speech);
+        let back_clean = back_announce.map(|b| sanitize_subtitle(&b));
+        let combined_speech = match &back_clean {
+            Some(b) => format!("{b} {}", chosen.speech),
+            None => chosen.speech.clone(),
+        };
+
         DjScriptLine {
-            speech_text: normalize_for_speech(&chosen.speech),
-            subtitle: sanitize_subtitle(&chosen.subtitle),
+            speech_text: normalize_for_speech(&combined_speech),
+            subtitle: intro_clean,
+            back_announce: back_clean,
         }
     }
 }
@@ -2524,5 +2732,99 @@ mod tests {
             }
         }
         assert!(saw_spoken_year, "expected context line with spoken year");
+    }
+
+    #[test]
+    fn chapter_back_announce_adds_outro_beat_and_skips_same_artist_or_user_skip() {
+        use crate::dj_radio::DjChapterKind;
+        let mut script_gen = DjScriptGenerator::new();
+        let prev = sample_track("Track A", "Pashanim");
+        let next = sample_track("Track B [FREE DL]", "Sampagne");
+
+        let line = script_gen.build_chapter_line_with_context(
+            &DjChapterKind::GenreSpotlight {
+                genre: "Hip-Hop".to_string(),
+            },
+            false,
+            false,
+            DjVoiceId::Ben,
+            Some(&prev),
+            Some(&next),
+            19,
+        );
+        let back = line.back_announce.as_deref().expect("expected back-announce");
+        assert!(back.contains("Pashanim"));
+        assert!(line.speech_text.starts_with(back));
+        assert!(line.subtitle.contains("Sampagne"));
+        assert!(!line.speech_text.contains(" — "));
+        assert!(!line.speech_text.contains('!'));
+        assert!(!line.speech_text.to_lowercase().contains("track b"));
+
+        // Same artist must NOT emit a redundant back-announce.
+        let same_next = sample_track("Track C", "Pashanim");
+        let same_line = script_gen.build_chapter_line_with_context(
+            &DjChapterKind::HeavyRotation,
+            false,
+            false,
+            DjVoiceId::Ben,
+            Some(&prev),
+            Some(&same_next),
+            19,
+        );
+        assert!(same_line.back_announce.is_none());
+
+        // User skip must NOT back-announce the track the user skipped.
+        let skip_line = script_gen.build_chapter_line_with_context(
+            &DjChapterKind::Throwbacks,
+            true,
+            false,
+            DjVoiceId::Ben,
+            Some(&prev),
+            Some(&next),
+            19,
+        );
+        assert!(skip_line.back_announce.is_none());
+    }
+
+    #[test]
+    fn chapter_session_open_emits_casual_opener_and_custom_prompt_lines() {
+        use crate::dj_radio::DjChapterKind;
+        let mut script_gen = DjScriptGenerator::new();
+        let next = sample_track("Sunrise", "Nemzzz");
+
+        let open = script_gen.build_chapter_line_with_context(
+            &DjChapterKind::EnergySet {
+                archetype: DjArchetype::DeepFlow,
+            },
+            false,
+            true,
+            DjVoiceId::Ben,
+            None,
+            Some(&next),
+            22,
+        );
+        assert!(open.back_announce.is_some());
+        assert!(open.subtitle.contains("Nemzzz"));
+        assert!(!open.speech_text.contains(" — "));
+
+        let prompt_line = script_gen.build_chapter_line_with_context(
+            &DjChapterKind::CustomPrompt {
+                query: "melodic techno for a morning".to_string(),
+            },
+            true,
+            false,
+            DjVoiceId::Ben,
+            None,
+            Some(&next),
+            8,
+        );
+        assert!(prompt_line.back_announce.is_none());
+        assert!(
+            prompt_line
+                .subtitle
+                .to_lowercase()
+                .contains("melodic techno for a morning")
+        );
+        assert!(prompt_line.subtitle.contains("Nemzzz"));
     }
 }

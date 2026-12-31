@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+use sc_model::GlobalHotkeyBindings;
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
 };
@@ -119,6 +119,7 @@ pub(crate) fn format_tray_tooltip(artist: &str, title: &str) -> String {
 }
 
 use crate::discord::DiscordWorker;
+use crate::hotkeys::RegisteredHotkeys;
 use crate::icon::generate_tray_rgba_icon;
 use crate::{
     MediaNowPlaying, PlatformError, PlatformEvent, SingleInstanceOutcome, TrayMenuLabels,
@@ -233,7 +234,10 @@ pub(crate) fn acquire_single_instance_named(
 
 enum PlatformCommand {
     UpdateNowPlaying(MediaNowPlaying),
-    SetHotkeysEnabled(bool),
+    UpdateHotkeys {
+        enabled: bool,
+        bindings: GlobalHotkeyBindings,
+    },
     SetDiscordEnabled(bool),
     SetTrayTooltip(String),
     SetTrayLabels(TrayMenuLabels),
@@ -261,8 +265,8 @@ impl PlatformHandle {
         self.send(PlatformCommand::UpdateNowPlaying(now));
     }
 
-    pub fn set_hotkeys_enabled(&self, enabled: bool) {
-        self.send(PlatformCommand::SetHotkeysEnabled(enabled));
+    pub fn update_hotkeys(&self, enabled: bool, bindings: GlobalHotkeyBindings) {
+        self.send(PlatformCommand::UpdateHotkeys { enabled, bindings });
     }
 
     pub fn set_discord_enabled(&self, enabled: bool) {
@@ -310,70 +314,10 @@ unsafe extern "system" fn hidden_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-struct RegisteredHotkeys {
-    manager: GlobalHotKeyManager,
-    bindings: Vec<(HotKey, PlatformEvent)>,
-}
-
-impl RegisteredHotkeys {
-    fn new(enabled: bool) -> Option<Self> {
-        let manager = GlobalHotKeyManager::new().ok()?;
-        let mut reg = Self {
-            manager,
-            bindings: Vec::new(),
-        };
-        if enabled {
-            reg.register_all();
-        }
-        Some(reg)
-    }
-
-    fn register_all(&mut self) {
-        if !self.bindings.is_empty() {
-            return;
-        }
-        let specs = [
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyP, PlatformEvent::PlayPause),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowRight, PlatformEvent::NextTrack),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowLeft, PlatformEvent::PrevTrack),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowUp, PlatformEvent::VolumeUp),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::ArrowDown, PlatformEvent::VolumeDown),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyM, PlatformEvent::ToggleMute),
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyL, PlatformEvent::OpenLikeAction),
-        ];
-        for (mods, code, ev) in specs {
-            let hk = HotKey::new(Some(mods), code);
-            if self.manager.register(hk).is_ok() {
-                self.bindings.push((hk, ev));
-            }
-        }
-    }
-
-    fn unregister_all(&mut self) {
-        for (hk, _) in self.bindings.drain(..) {
-            let _ = self.manager.unregister(hk);
-        }
-    }
-
-    fn set_enabled(&mut self, enabled: bool) {
-        if enabled {
-            self.register_all();
-        } else {
-            self.unregister_all();
-        }
-    }
-
-    fn lookup(&self, id: u32) -> Option<PlatformEvent> {
-        self.bindings
-            .iter()
-            .find(|(hk, _)| hk.id() == id)
-            .map(|(_, ev)| ev.clone())
-    }
-}
-
 pub fn start_platform(
     single_instance: &SingleInstanceGuard,
     hotkeys_enabled: bool,
+    hotkey_bindings: GlobalHotkeyBindings,
     discord_enabled: bool,
 ) -> Result<(PlatformHandle, UnboundedReceiver<PlatformEvent>), PlatformError> {
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -502,7 +446,9 @@ pub fn start_platform(
                     .ok()
             });
 
-            let mut hotkeys = RegisteredHotkeys::new(hotkeys_enabled);
+            let (mut hotkeys, init_hk_errors) =
+                RegisteredHotkeys::new(hotkeys_enabled, &hotkey_bindings);
+            let _ = ev_tx.send(PlatformEvent::HotkeyRegistrationStatus(init_hk_errors));
             let mut discord = DiscordWorker::new(discord_enabled);
             let mut last_meta: Option<CachedMediaMetadata> = None;
 
@@ -601,10 +547,13 @@ pub fn start_platform(
                             }
                             discord.update(now);
                         }
-                        PlatformCommand::SetHotkeysEnabled(en) => {
-                            if let Some(hk) = hotkeys.as_mut() {
-                                hk.set_enabled(en);
-                            }
+                        PlatformCommand::UpdateHotkeys { enabled, bindings } => {
+                            let errors = if let Some(hk) = hotkeys.as_mut() {
+                                hk.apply(enabled, &bindings)
+                            } else {
+                                Vec::new()
+                            };
+                            let _ = ev_tx.send(PlatformEvent::HotkeyRegistrationStatus(errors));
                         }
                         PlatformCommand::SetDiscordEnabled(en) => {
                             discord.set_enabled(en);

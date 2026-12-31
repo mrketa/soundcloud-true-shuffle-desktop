@@ -8,14 +8,14 @@ pub use dj::{
     CamelotKey, TrackMusicalProfile, harmonic_distance, parse_bpm, parse_camelot_key,
     sort_tracks_for_dj,
 };
-pub use dj_radio::{DjChapterKind, DjChapterPlan, DjRadioLibrary, DjRadioSession};
+pub use dj_radio::{DjChapterKind, DjChapterPlan, DjPromptIntent, DjRadioLibrary, DjRadioSession};
 pub use dj_voice::{
     DjAnnounceReason, DjDaypart, DjScriptGenerator, DjScriptLine, clean_artist_for_dj_speech,
     clean_genre_for_dj_speech, clean_title_for_dj_speech, normalize_for_speech,
 };
 
 use rand::seq::SliceRandom;
-use sc_model::{DrmPolicy, QueueSnapshot, Track};
+use sc_model::{DrmPolicy, QueueSnapshot, RepeatMode, Track};
 use serde::{Deserialize, Serialize};
 
 const MAX_HISTORY: usize = 500;
@@ -32,6 +32,7 @@ pub enum SourceId {
     Reposts(u64),
     Search(String),
     SingleTrack(u64),
+    TrackRadio(u64),
 }
 
 impl SourceId {
@@ -45,6 +46,7 @@ impl SourceId {
             SourceId::Reposts(id) => format!("Reposts #{id}"),
             SourceId::Search(q) => format!("Search: {q}"),
             SourceId::SingleTrack(id) => format!("Track #{id}"),
+            SourceId::TrackRadio(id) => format!("Radio #{id}"),
         }
     }
 }
@@ -675,6 +677,103 @@ impl TrueShuffleQueue {
         }
         let (_, id) = self.first_playable_in_order(&self.order, 0, drm_policy)?;
         self.tracks.get(&id)
+    }
+
+    pub fn peek_next_playable_with_repeat(
+        &self,
+        drm_policy: DrmPolicy,
+        repeat: RepeatMode,
+    ) -> Option<&Track> {
+        if self.order.is_empty() {
+            return None;
+        }
+        match repeat {
+            RepeatMode::One => {
+                if !self.current_removed
+                    && let Some(cur) = self.current_track()
+                    && self.is_playable(cur.id, drm_policy)
+                {
+                    return Some(cur);
+                }
+                self.peek_next_playable(drm_policy)
+            }
+            RepeatMode::All => self.peek_next_playable(drm_policy),
+            RepeatMode::Off => {
+                let start = if self.current_removed {
+                    self.current_index.unwrap_or(0)
+                } else {
+                    self.current_index.map_or(0, |i| i + 1)
+                };
+                let (_, id) = self.first_playable_in_order(&self.order, start, drm_policy)?;
+                self.tracks.get(&id)
+            }
+        }
+    }
+
+    pub fn advance_next_with_repeat(
+        &mut self,
+        drm_policy: DrmPolicy,
+        repeat: RepeatMode,
+        user_initiated: bool,
+    ) -> Option<&Track> {
+        if self.order.is_empty() {
+            return None;
+        }
+        if !user_initiated
+            && repeat == RepeatMode::One
+            && !self.current_removed
+            && let Some(cur_id) = self.current_index.and_then(|i| self.order.get(i).copied())
+            && self.is_playable(cur_id, drm_policy)
+        {
+            return self.tracks.get(&cur_id);
+        }
+        if repeat == RepeatMode::All || (user_initiated && repeat == RepeatMode::One) {
+            return self.advance_next(drm_policy);
+        }
+
+        // RepeatMode::Off — advance strictly within current round without wrapping.
+        let cur_idx = self.current_index;
+        let prev_id = if self.current_removed || self.current_removed_at_tail {
+            None
+        } else {
+            cur_idx.and_then(|i| self.order.get(i).copied())
+        };
+        let start_idx = if self.current_removed {
+            cur_idx.unwrap_or(0)
+        } else {
+            cur_idx.map_or(0, |i| i + 1)
+        };
+        let mut play_next_left = if cur_idx.is_some() {
+            self.play_next_count
+        } else {
+            0
+        };
+        for idx in start_idx..self.order.len() {
+            let consumes_pn = if self.current_removed {
+                Some(idx) != cur_idx
+            } else {
+                true
+            };
+            if consumes_pn && play_next_left > 0 {
+                play_next_left -= 1;
+            }
+            let cand_id = self.order[idx];
+            if self.is_playable(cand_id, drm_policy) {
+                if let Some(pid) = prev_id {
+                    self.push_history(pid);
+                }
+                self.play_next_count = play_next_left;
+                self.current_index = Some(idx);
+                self.current_removed = false;
+                self.current_removed_is_play_next = false;
+                self.current_removed_at_tail = false;
+                self.prune_played_ephemeral_and_enforce_cap();
+                self.ensure_next_round_prepared();
+                self.bump_revision();
+                return self.tracks.get(&cand_id);
+            }
+        }
+        None
     }
 
     pub fn advance_next(&mut self, drm_policy: DrmPolicy) -> Option<&Track> {
@@ -2473,5 +2572,68 @@ mod tests {
         assert_eq!(q.order(), &[3, 4, 5, 6, 7, 8, 9]);
         assert!(q.track_by_id(1).is_none());
         assert!(q.track_by_id(2).is_none());
+    }
+
+    #[test]
+    fn repeat_modes_off_all_and_one() {
+        let mut q = TrueShuffleQueue::new(false);
+        let tracks: Vec<Track> = (1..=3)
+            .map(|id| make_track(id, &format!("T{id}"), "Artist"))
+            .collect();
+        q.replace_source(SourceId::TrackRadio(1), "Radio".to_string(), tracks, Some(1));
+        assert_eq!(q.current_index(), Some(0));
+
+        // RepeatMode::One repeats on natural EOF (user_initiated = false)
+        assert_eq!(
+            q.peek_next_playable_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::One)
+                .map(|t| t.id),
+            Some(1)
+        );
+        assert_eq!(
+            q.advance_next_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::One, false)
+                .map(|t| t.id),
+            Some(1)
+        );
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.round(), 1);
+
+        // User-initiated skip under RepeatMode::One advances normally
+        assert_eq!(
+            q.advance_next_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::One, true)
+                .map(|t| t.id),
+            Some(2)
+        );
+        assert_eq!(q.current_index(), Some(1));
+
+        // RepeatMode::Off reaches track 3 then stops at end (None)
+        assert_eq!(
+            q.advance_next_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::Off, false)
+                .map(|t| t.id),
+            Some(3)
+        );
+        assert_eq!(
+            q.peek_next_playable_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::Off)
+                .map(|t| t.id),
+            None
+        );
+        assert_eq!(
+            q.advance_next_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::Off, false)
+                .map(|t| t.id),
+            None
+        );
+        assert_eq!(q.round(), 1);
+
+        // RepeatMode::All wraps back to track 1 and increments round
+        assert_eq!(
+            q.peek_next_playable_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::All)
+                .map(|t| t.id),
+            Some(1)
+        );
+        assert_eq!(
+            q.advance_next_with_repeat(DrmPolicy::SkipInShuffle, RepeatMode::All, false)
+                .map(|t| t.id),
+            Some(1)
+        );
+        assert_eq!(q.round(), 2);
     }
 }

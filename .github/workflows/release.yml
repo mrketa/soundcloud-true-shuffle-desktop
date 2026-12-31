@@ -172,6 +172,9 @@ jobs:
       (needs.build-macos-arm64.result == 'success' || needs.build-macos-x64.result == 'success')
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -181,6 +184,26 @@ jobs:
           cd artifacts
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Generate package manager manifests bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 packaging/generate-package-manifests.py \
+            --version "${GITHUB_REF_NAME#v}" \
+            --checksums artifacts/SHA256SUMS.txt \
+            --out-dir /tmp/sc-manifests
+          python3 -c "
+          import os, pathlib, zipfile
+          root = pathlib.Path('/tmp/sc-manifests')
+          out = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'artifacts' / ('SoundCloud-True-Shuffle-Desktop-' + os.environ['GITHUB_REF_NAME'] + '-package-manifests.zip')
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(root.rglob('*')):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(root).as_posix())
+          print('Wrote', out)
+          "
+          cd artifacts
+          sha256sum "SoundCloud-True-Shuffle-Desktop-${GITHUB_REF_NAME}-package-manifests.zip" >> SHA256SUMS.txt
+          rm -rf /tmp/sc-manifests
       - name: Upload Draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

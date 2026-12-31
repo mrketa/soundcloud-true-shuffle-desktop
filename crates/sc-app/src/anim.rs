@@ -6,6 +6,15 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - x * x * x
 }
 
+#[inline]
+pub fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.35;
+    const C3: f32 = C1 + 1.0;
+    let x = t - 1.0;
+    1.0 + C3 * x * x * x + C1 * x * x
+}
+
 /// Lightweight frame-clocked float tween with retargeting and zero idle overhead.
 #[derive(Debug, Clone)]
 pub struct EasedValue {
@@ -87,6 +96,9 @@ mod tests {
         assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-5);
         assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-5);
         assert!(ease_out_cubic(0.5) > 0.5);
+        assert!((ease_out_back(0.0) - 0.0).abs() < 1e-5);
+        assert!((ease_out_back(1.0) - 1.0).abs() < 1e-5);
+        assert!(ease_out_back(0.75) > 1.0);
     }
 
     #[test]

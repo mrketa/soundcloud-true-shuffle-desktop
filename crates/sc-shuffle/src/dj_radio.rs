@@ -24,6 +24,17 @@ pub enum DjChapterKind {
     },
     FromYourFeed,
     EnergySet { archetype: DjArchetype },
+    CustomPrompt { query: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DjPromptIntent {
+    AutoPick,
+    Chapter(DjChapterKind),
+    Custom {
+        query: String,
+        needs_remote_search: bool,
+    },
 }
 
 impl DjChapterKind {
@@ -42,6 +53,9 @@ impl DjChapterKind {
             DjChapterKind::EnergySet { archetype } => {
                 format!("energy:{archetype:?}").to_ascii_lowercase()
             }
+            DjChapterKind::CustomPrompt { query } => {
+                format!("prompt:{}", query.trim().to_ascii_lowercase())
+            }
         }
     }
 
@@ -54,6 +68,7 @@ impl DjChapterKind {
             DjChapterKind::FreshDiscovery { .. } => "Fresh Discovery".to_string(),
             DjChapterKind::FromYourFeed => "From Your Feed".to_string(),
             DjChapterKind::EnergySet { archetype } => archetype.label().to_string(),
+            DjChapterKind::CustomPrompt { query } => query.trim().to_string(),
         }
     }
 
@@ -66,6 +81,7 @@ impl DjChapterKind {
             DjChapterKind::FreshDiscovery { .. } => DjArchetype::Discovery,
             DjChapterKind::FromYourFeed => DjArchetype::Discovery,
             DjChapterKind::EnergySet { archetype } => *archetype,
+            DjChapterKind::CustomPrompt { .. } => DjArchetype::Discovery,
         }
     }
 }
@@ -82,6 +98,7 @@ pub struct DjRadioLibrary<'a> {
     pub playlist_tracks: &'a [Track],
     pub discovery_pool: &'a [Track],
     pub genre_discovery: &'a HashMap<String, Vec<Track>>,
+    pub prompt_discovery: &'a HashMap<String, Vec<Track>>,
     pub discovery_seed: Option<(Option<String>, String)>,
     pub play_stats: &'a HashMap<u64, TrackPlayStats>,
     pub blocked_tracks: &'a HashSet<u64>,
@@ -178,6 +195,215 @@ impl DjRadioSession {
             }
         }
         fresh_ids.len() < CHAPTER_TARGET_TRACKS
+    }
+
+    pub fn interpret_prompt(&self, raw_prompt: &str, lib: &DjRadioLibrary<'_>) -> DjPromptIntent {
+        let collapsed = raw_prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lower = collapsed.to_lowercase();
+        if lower.is_empty()
+            || matches!(
+                lower.as_str(),
+                "let dj pick"
+                    | "dj pick"
+                    | "surprise me"
+                    | "anything"
+                    | "auto"
+                    | "random"
+                    | "pick for me"
+                    | "egal"
+                    | "überrasch mich"
+                    | "dj entscheiden"
+            )
+        {
+            return DjPromptIntent::AutoPick;
+        }
+
+        let mut core = lower.as_str();
+        loop {
+            let mut stripped = false;
+            for prefix in [
+                "play ",
+                "give me ",
+                "put on ",
+                "some ",
+                "something ",
+                "more like ",
+                "vibe like ",
+                "more ",
+                "gib mir ",
+                "spiel ",
+                "mach mal ",
+            ] {
+                if let Some(rest) = core.strip_prefix(prefix) {
+                    let trimmed = rest.trim();
+                    if !trimmed.is_empty() {
+                        core = trimmed;
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+
+        let core_norm = if core == "dnb" || core == "d&b" {
+            "drum and bass"
+        } else {
+            core
+        };
+        let core_words = core_norm.split_whitespace().count();
+
+        // Check detected library genres (skip when query adds 3+ extra mood/context words).
+        for (genre, _) in Self::detected_genres(lib, 16) {
+            let g_low = genre.to_lowercase();
+            let g_words = g_low.split_whitespace().count();
+            let matches_genre = core_norm == g_low
+                || lower == g_low
+                || (core_norm.contains(&g_low) && core_words.saturating_sub(g_words) < 3)
+                || ((core_norm.contains("dnb") || core_norm.contains("d&b"))
+                    && g_low == "drum and bass"
+                    && core_words <= 3);
+            if matches_genre {
+                return DjPromptIntent::Chapter(DjChapterKind::GenreSpotlight { genre });
+            }
+        }
+
+        // Check library artists with >= 2 playable tracks.
+        let lib_tracks = collect_unique_library_tracks(lib);
+        let mut artist_counts: HashMap<String, (String, usize)> = HashMap::new();
+        for tr in &lib_tracks {
+            let name = tr.artist_name().trim();
+            if name.is_empty() || name == "—" || name.eq_ignore_ascii_case("unknown") {
+                continue;
+            }
+            let key = name.to_lowercase();
+            artist_counts
+                .entry(key)
+                .and_modify(|(_, c)| *c += 1)
+                .or_insert_with(|| (name.to_string(), 1));
+        }
+        let mut artists: Vec<(String, String)> = artist_counts
+            .into_iter()
+            .filter(|(_, (_, c))| *c >= 2)
+            .map(|(k, (display, _))| (k, display))
+            .collect();
+        artists.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        for (artist_low, display) in artists {
+            let exact = core == artist_low || lower == artist_low;
+            let contains = core.chars().count() >= 3
+                && ((artist_low.chars().count() >= 3 && core.contains(&artist_low))
+                    || artist_low.contains(core));
+            if exact || contains {
+                return DjPromptIntent::Chapter(DjChapterKind::ArtistSpotlight {
+                    artist: display,
+                });
+            }
+        }
+
+        // Built-in chapter intents.
+        let matches_any = |needles: &[&str]| {
+            needles
+                .iter()
+                .any(|n| lower.contains(n) || core.contains(n))
+        };
+        if matches_any(&[
+            "haven't heard",
+            "havent heard",
+            "never heard",
+            "something new",
+            "fresh",
+            "discover",
+            "discovery",
+            "unbekannt",
+            "entdecken",
+        ]) || core == "new"
+        {
+            let (seed_artist, seed_title) = lib
+                .discovery_seed
+                .clone()
+                .unwrap_or_else(|| (None, "your library".to_string()));
+            return DjPromptIntent::Chapter(DjChapterKind::FreshDiscovery {
+                seed_artist,
+                seed_title,
+            });
+        }
+        if matches_any(&[
+            "heavy rotation",
+            "favorites",
+            "favourites",
+            "favorite",
+            "most played",
+            "top tracks",
+            "lieblings",
+        ]) || matches!(core, "heavy" | "repeat")
+        {
+            return DjPromptIntent::Chapter(DjChapterKind::HeavyRotation);
+        }
+        if matches_any(&[
+            "throwbacks",
+            "throwback",
+            "oldies",
+            "archive",
+            "haven't played",
+            "ältere",
+        ]) || core == "older"
+        {
+            return DjPromptIntent::Chapter(DjChapterKind::Throwbacks);
+        }
+        if matches_any(&["recent drops"]) || matches!(core, "feed" | "following") {
+            return DjPromptIntent::Chapter(DjChapterKind::FromYourFeed);
+        }
+
+        let local_pool = collect_prompt_pool(lib, &collapsed);
+        if core_words <= 2 && local_pool.len() < 3 {
+            if matches!(
+                core,
+                "chill"
+                    | "calm"
+                    | "warmup"
+                    | "warm up"
+                    | "mellow"
+                    | "relaxed"
+                    | "slow"
+                    | "morning"
+                    | "ruhig"
+                    | "entspannt"
+            ) {
+                return DjPromptIntent::Chapter(DjChapterKind::EnergySet {
+                    archetype: DjArchetype::Warmup,
+                });
+            }
+            if matches!(
+                core,
+                "hype" | "fast" | "hard" | "workout" | "gym" | "peak" | "banger" | "party" | "energie"
+            ) {
+                return DjPromptIntent::Chapter(DjChapterKind::EnergySet {
+                    archetype: DjArchetype::PeakEnergy,
+                });
+            }
+            if matches!(
+                core,
+                "focus" | "deep" | "flow" | "late night" | "night" | "drive" | "study" | "nacht"
+            ) {
+                return DjPromptIntent::Chapter(DjChapterKind::EnergySet {
+                    archetype: DjArchetype::DeepFlow,
+                });
+            }
+        }
+
+        let fresh_count = local_pool
+            .iter()
+            .filter(|t| !self.recent_track_ids.contains(&t.id))
+            .count();
+        DjPromptIntent::Custom {
+            query: collapsed,
+            needs_remote_search: fresh_count < CHAPTER_TARGET_TRACKS,
+        }
     }
 
     pub fn pick_genre_seed(&mut self, genre: &str, lib: &DjRadioLibrary<'_>) -> Option<Track> {
@@ -546,6 +772,7 @@ impl DjRadioSession {
                     .collect::<Vec<_>>()
             }
             DjChapterKind::EnergySet { .. } => collect_unique_library_tracks(lib),
+            DjChapterKind::CustomPrompt { query } => collect_prompt_pool(lib, query),
         };
 
         if raw_pool.is_empty() {
@@ -554,7 +781,7 @@ impl DjRadioSession {
 
         let allow_same_artist = matches!(kind, DjChapterKind::ArtistSpotlight { .. });
         let mut rng = rand::rng();
-        if !matches!(kind, DjChapterKind::HeavyRotation) {
+        if !matches!(kind, DjChapterKind::HeavyRotation | DjChapterKind::CustomPrompt { .. }) {
             raw_pool.shuffle(&mut rng);
         }
 
@@ -713,6 +940,73 @@ fn collect_genre_pool(lib: &DjRadioLibrary<'_>, target_lower: &str) -> Vec<Track
     out
 }
 
+fn collect_prompt_pool(lib: &DjRadioLibrary<'_>, raw_query: &str) -> Vec<Track> {
+    let key = raw_query.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    const STOP_WORDS: &[&str] = &[
+        "for", "the", "a", "an", "some", "with", "music", "songs", "tracks", "vibes", "vibe",
+        "set", "mix", "play", "more", "like", "something", "und", "für", "mit", "ein", "eine",
+        "bisschen", "musik", "lieder",
+    ];
+    let raw_words: Vec<String> = key
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '&')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut tokens: Vec<String> = raw_words
+        .iter()
+        .filter(|w| w.chars().count() >= 2 && !STOP_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    if tokens.is_empty() {
+        tokens = raw_words;
+    }
+
+    let min_hits = if tokens.len() >= 3 {
+        tokens.len().div_ceil(2)
+    } else {
+        tokens.len()
+    };
+
+    let mut seen = HashSet::new();
+    let mut scored: Vec<(usize, Track)> = Vec::new();
+    if min_hits > 0 {
+        for tr in collect_unique_library_tracks(lib)
+            .into_iter()
+            .chain(lib.discovery_pool.iter().filter(|t| is_playable(t, lib)).cloned())
+        {
+            if !seen.insert(tr.id) {
+                continue;
+            }
+            let hay = format!(
+                "{} {} {} {}",
+                tr.title.to_lowercase(),
+                tr.artist_name().to_lowercase(),
+                tr.genre.as_deref().unwrap_or("").to_lowercase(),
+                tr.tag_list.as_deref().unwrap_or("").to_lowercase()
+            );
+            let hits = tokens.iter().filter(|tok| hay.contains(tok.as_str())).count();
+            if hits >= min_hits {
+                scored.push((hits, tr));
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<Track> = scored.into_iter().map(|(_, tr)| tr).collect();
+    let mut out_ids: HashSet<u64> = out.iter().map(|t| t.id).collect();
+
+    if let Some(extra) = lib.prompt_discovery.get(&key) {
+        for tr in extra {
+            if is_playable(tr, lib) && out_ids.insert(tr.id) {
+                out.push(tr.clone());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,6 +1049,7 @@ mod tests {
         playlist_tracks: &'a [Track],
         discovery_pool: &'a [Track],
         genre_discovery: &'a HashMap<String, Vec<Track>>,
+        prompt_discovery: &'a HashMap<String, Vec<Track>>,
         play_stats: &'a HashMap<u64, TrackPlayStats>,
         blocked_tracks: &'a HashSet<u64>,
         blocked_artists: &'a HashSet<u64>,
@@ -766,6 +1061,7 @@ mod tests {
             playlist_tracks,
             discovery_pool,
             genre_discovery,
+            prompt_discovery,
             discovery_seed: Some((Some("Sub Focus".to_string()), "Solar System".to_string())),
             play_stats,
             blocked_tracks,
@@ -788,10 +1084,11 @@ mod tests {
             mk_track(8, "H", 8, "Art8", "Jazz", false),
         ];
         let gd = HashMap::new();
+        let pd = HashMap::new();
         let stats = HashMap::new();
         let bt = HashSet::new();
         let ba = HashSet::new();
-        let lib = base_lib(&likes, &[], &[], &[], &gd, &stats, &bt, &ba, true);
+        let lib = base_lib(&likes, &[], &[], &[], &gd, &pd, &stats, &bt, &ba, true);
         let genres = DjRadioSession::detected_genres(&lib, 8);
         assert_eq!(genres.len(), 2);
         assert!(genres.iter().any(|(g, c)| g == "Drum and Bass" && *c == 3));
@@ -808,10 +1105,11 @@ mod tests {
             likes.push(mk_track(i, &format!("House {i}"), i, &format!("HArt{i}"), "House", false));
         }
         let gd = HashMap::new();
+        let pd = HashMap::new();
         let stats = HashMap::new();
         let bt = HashSet::new();
         let ba = HashSet::new();
-        let lib = base_lib(&likes, &[], &[], &[], &gd, &stats, &bt, &ba, true);
+        let lib = base_lib(&likes, &[], &[], &[], &gd, &pd, &stats, &bt, &ba, true);
 
         let mut session = DjRadioSession::new();
         let (first, lh) = session
@@ -845,10 +1143,11 @@ mod tests {
             mk_track(22, "F3", 22, "FA3", "Techno", false),
         ];
         let gd = HashMap::new();
+        let pd = HashMap::new();
         let stats = HashMap::new();
         let bt = HashSet::new();
         let ba = HashSet::new();
-        let lib = base_lib(&likes, &feed, &[], &[], &gd, &stats, &bt, &ba, true);
+        let lib = base_lib(&likes, &feed, &[], &[], &gd, &pd, &stats, &bt, &ba, true);
 
         let mut session = DjRadioSession::new();
         let (first, lh) = session
@@ -885,13 +1184,14 @@ mod tests {
             mk_track(51, "Disc2", 51, "D2", "House", false),
         ];
         let gd = HashMap::new();
+        let pd = HashMap::new();
         let stats = HashMap::new();
         let mut bt = HashSet::new();
         bt.insert(2);
         let mut ba = HashSet::new();
         ba.insert(99);
 
-        let lib_no_disc = base_lib(&likes, &[], &[], &discovery, &gd, &stats, &bt, &ba, false);
+        let lib_no_disc = base_lib(&likes, &[], &[], &discovery, &gd, &pd, &stats, &bt, &ba, false);
         let mut session = DjRadioSession::new();
         assert!(
             session
@@ -909,7 +1209,7 @@ mod tests {
         assert_eq!(plan.tracks.len(), 1);
         assert_eq!(plan.tracks[0].id, 1);
 
-        let lib_disc = base_lib(&likes, &[], &[], &discovery, &gd, &stats, &bt, &ba, true);
+        let lib_disc = base_lib(&likes, &[], &[], &discovery, &gd, &pd, &stats, &bt, &ba, true);
         let (disc_plan, _) = session
             .start_or_switch(
                 &lib_disc,
@@ -931,6 +1231,7 @@ mod tests {
             mk_track(3, "HS3", 3, "A3", "Hardstyle", false),
         ];
         let mut gd = HashMap::new();
+        let pd = HashMap::new();
         let stats = HashMap::new();
         let bt = HashSet::new();
         let ba = HashSet::new();
@@ -939,14 +1240,14 @@ mod tests {
         for id in [1, 2, 3] {
             session.recent_track_ids.push_back(id);
         }
-        let lib_empty = base_lib(&likes, &[], &[], &[], &gd, &stats, &bt, &ba, true);
+        let lib_empty = base_lib(&likes, &[], &[], &[], &gd, &pd, &stats, &bt, &ba, true);
         assert!(session.genre_needs_discovery("Hardstyle", &lib_empty));
 
         let fresh: Vec<Track> = (101..=105)
             .map(|id| mk_track(id, &format!("Fresh{id}"), id, &format!("DA{id}"), "Hardstyle", false))
             .collect();
         gd.insert("hardstyle".to_string(), fresh);
-        let lib_filled = base_lib(&likes, &[], &[], &[], &gd, &stats, &bt, &ba, true);
+        let lib_filled = base_lib(&likes, &[], &[], &[], &gd, &pd, &stats, &bt, &ba, true);
         assert!(!session.genre_needs_discovery("Hardstyle", &lib_filled));
 
         let (plan, _) = session
@@ -972,9 +1273,10 @@ mod tests {
             vec![mk_track(60, "GenreSeed", 60, "GA1", "Hardcore", false)],
         );
         let stats = HashMap::new();
+        let pd = HashMap::new();
         let bt = HashSet::new();
         let ba = HashSet::new();
-        let lib = base_lib(&likes, &[], &[], &discovery, &gd, &stats, &bt, &ba, true);
+        let lib = base_lib(&likes, &[], &[], &discovery, &gd, &pd, &stats, &bt, &ba, true);
 
         // Both library (1) and discovery (50) seeds are fresh; two calls must visit both without repeating.
         let mut session = DjRadioSession::new();
@@ -1016,6 +1318,9 @@ mod tests {
             DjChapterKind::EnergySet {
                 archetype: DjArchetype::PeakEnergy,
             },
+            DjChapterKind::CustomPrompt {
+                query: "melodic techno for a morning".to_string(),
+            },
         ];
         let mut script_gen = DjScriptGenerator::new();
         for kind in &kinds {
@@ -1026,5 +1331,96 @@ mod tests {
                 assert!(line.subtitle.chars().count() <= 140);
             }
         }
+    }
+
+    #[test]
+    fn interpret_prompt_routes_auto_genre_artist_intents_and_custom_queries() {
+        let likes = vec![
+            mk_track(1, "Alpha", 10, "Pashanim", "Techno", false),
+            mk_track(2, "Beta", 10, "Pashanim", "Techno", false),
+            mk_track(3, "Gamma", 11, "Sub Focus", "Techno", false),
+        ];
+        let gd = HashMap::new();
+        let pd = HashMap::new();
+        let stats = HashMap::new();
+        let bt = HashSet::new();
+        let ba = HashSet::new();
+        let lib = base_lib(&likes, &[], &[], &[], &gd, &pd, &stats, &bt, &ba, true);
+        let session = DjRadioSession::new();
+
+        assert_eq!(session.interpret_prompt("let dj pick", &lib), DjPromptIntent::AutoPick);
+        assert_eq!(session.interpret_prompt("   ", &lib), DjPromptIntent::AutoPick);
+        assert_eq!(
+            session.interpret_prompt("more techno", &lib),
+            DjPromptIntent::Chapter(DjChapterKind::GenreSpotlight {
+                genre: "Techno".to_string()
+            })
+        );
+        assert_eq!(
+            session.interpret_prompt("more like Pashanim", &lib),
+            DjPromptIntent::Chapter(DjChapterKind::ArtistSpotlight {
+                artist: "Pashanim".to_string()
+            })
+        );
+        assert!(matches!(
+            session.interpret_prompt("stuff I haven't heard", &lib),
+            DjPromptIntent::Chapter(DjChapterKind::FreshDiscovery { .. })
+        ));
+        assert_eq!(
+            session.interpret_prompt("heavy rotation", &lib),
+            DjPromptIntent::Chapter(DjChapterKind::HeavyRotation)
+        );
+        assert_eq!(
+            session.interpret_prompt("throwbacks", &lib),
+            DjPromptIntent::Chapter(DjChapterKind::Throwbacks)
+        );
+        assert_eq!(
+            session.interpret_prompt("chill", &lib),
+            DjPromptIntent::Chapter(DjChapterKind::EnergySet {
+                archetype: DjArchetype::Warmup
+            })
+        );
+        assert_eq!(
+            session.interpret_prompt("melodic techno for a morning", &lib),
+            DjPromptIntent::Custom {
+                query: "melodic techno for a morning".to_string(),
+                needs_remote_search: true,
+            }
+        );
+    }
+
+    #[test]
+    fn custom_prompt_chapter_builds_from_local_tags_and_prompt_discovery() {
+        let mut tagged = mk_track(1, "Sunrise Drive", 1, "ArtistA", "Techno", false);
+        tagged.tag_list = Some("melodic morning".to_string());
+        let likes = vec![tagged, mk_track(2, "Hard Kick", 2, "ArtistB", "Hardcore", false)];
+        let gd = HashMap::new();
+        let mut pd = HashMap::new();
+        pd.insert(
+            "melodic techno for a morning".to_string(),
+            vec![
+                mk_track(101, "Mist", 11, "D1", "Melodic Techno", false),
+                mk_track(102, "Dawn", 12, "D2", "Melodic Techno", false),
+            ],
+        );
+        let stats = HashMap::new();
+        let bt = HashSet::new();
+        let ba = HashSet::new();
+        let lib = base_lib(&likes, &[], &[], &[], &gd, &pd, &stats, &bt, &ba, true);
+        let mut session = DjRadioSession::new();
+        let (plan, _) = session
+            .start_or_switch(
+                &lib,
+                Some(DjChapterKind::CustomPrompt {
+                    query: "melodic techno for a morning".to_string(),
+                }),
+                8,
+            )
+            .unwrap();
+        let ids: Vec<u64> = plan.tracks.iter().map(|t| t.id).collect();
+        assert!(ids.contains(&1));
+        assert!(ids.contains(&101));
+        assert!(ids.contains(&102));
+        assert!(!ids.contains(&2));
     }
 }

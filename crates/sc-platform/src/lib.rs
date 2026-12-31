@@ -1,4 +1,5 @@
 pub mod discord;
+pub mod hotkeys;
 pub mod icon;
 
 #[cfg(target_os = "windows")]
@@ -42,6 +43,7 @@ pub use fallback::{
     start_platform,
 };
 
+pub use hotkeys::{action_to_event, format_hotkey_display, parse_global_hotkey};
 pub use icon::generate_tray_rgba_icon;
 
 use thiserror::Error;
@@ -67,6 +69,7 @@ pub enum PlatformEvent {
     VolumeDown,
     ToggleMute,
     OpenLikeAction,
+    HotkeyRegistrationStatus(Vec<(sc_model::HotkeyAction, String)>),
     Quit,
 }
 
@@ -374,6 +377,26 @@ mod tests {
                 "duplicate shortcut: {}",
                 spec.shortcut_display
             );
+            assert!(parse_global_hotkey(spec.shortcut_display).is_ok());
+        }
+    }
+
+    #[test]
+    fn parse_global_hotkey_supports_combos_fkeys_and_media_keys() {
+        assert!(parse_global_hotkey("Ctrl+Alt+P").is_ok());
+        assert!(parse_global_hotkey("Ctrl+Shift+Right").is_ok());
+        assert!(parse_global_hotkey("Super+Opt+Space").is_ok());
+        assert!(parse_global_hotkey("F9").is_ok());
+        assert!(parse_global_hotkey("MediaPlayPause").is_ok());
+        assert!(parse_global_hotkey("AudioVolumeUp").is_ok());
+        assert!(parse_global_hotkey("P").is_err());
+        assert!(parse_global_hotkey("Ctrl+").is_err());
+        assert!(parse_global_hotkey("").is_err());
+        let disp = format_hotkey_display("Ctrl+Alt+P");
+        if cfg!(target_os = "macos") {
+            assert_eq!(disp, "Ctrl+Opt+P");
+        } else {
+            assert_eq!(disp, "Ctrl+Alt+P");
         }
     }
 

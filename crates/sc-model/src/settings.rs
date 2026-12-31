@@ -285,6 +285,139 @@ impl AutoLevelTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RepeatMode {
+    Off,
+    #[default]
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::One,
+            Self::One => Self::Off,
+            Self::Off => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotkeyAction {
+    PlayPause,
+    NextTrack,
+    PrevTrack,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
+    OpenLikeAction,
+}
+
+impl HotkeyAction {
+    pub const fn all() -> &'static [HotkeyAction] {
+        &[
+            Self::PlayPause,
+            Self::NextTrack,
+            Self::PrevTrack,
+            Self::VolumeUp,
+            Self::VolumeDown,
+            Self::ToggleMute,
+            Self::OpenLikeAction,
+        ]
+    }
+}
+
+fn default_hk_play_pause() -> Option<String> {
+    Some("Ctrl+Alt+P".to_string())
+}
+fn default_hk_next_track() -> Option<String> {
+    Some("Ctrl+Alt+Right".to_string())
+}
+fn default_hk_prev_track() -> Option<String> {
+    Some("Ctrl+Alt+Left".to_string())
+}
+fn default_hk_volume_up() -> Option<String> {
+    Some("Ctrl+Alt+Up".to_string())
+}
+fn default_hk_volume_down() -> Option<String> {
+    Some("Ctrl+Alt+Down".to_string())
+}
+fn default_hk_toggle_mute() -> Option<String> {
+    Some("Ctrl+Alt+M".to_string())
+}
+fn default_hk_open_like() -> Option<String> {
+    Some("Ctrl+Alt+L".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalHotkeyBindings {
+    #[serde(default = "default_hk_play_pause")]
+    pub play_pause: Option<String>,
+    #[serde(default = "default_hk_next_track")]
+    pub next_track: Option<String>,
+    #[serde(default = "default_hk_prev_track")]
+    pub prev_track: Option<String>,
+    #[serde(default = "default_hk_volume_up")]
+    pub volume_up: Option<String>,
+    #[serde(default = "default_hk_volume_down")]
+    pub volume_down: Option<String>,
+    #[serde(default = "default_hk_toggle_mute")]
+    pub toggle_mute: Option<String>,
+    #[serde(default = "default_hk_open_like")]
+    pub open_like_action: Option<String>,
+}
+
+impl Default for GlobalHotkeyBindings {
+    fn default() -> Self {
+        Self {
+            play_pause: default_hk_play_pause(),
+            next_track: default_hk_next_track(),
+            prev_track: default_hk_prev_track(),
+            volume_up: default_hk_volume_up(),
+            volume_down: default_hk_volume_down(),
+            toggle_mute: default_hk_toggle_mute(),
+            open_like_action: default_hk_open_like(),
+        }
+    }
+}
+
+impl GlobalHotkeyBindings {
+    pub fn get(&self, action: HotkeyAction) -> Option<&str> {
+        match action {
+            HotkeyAction::PlayPause => self.play_pause.as_deref(),
+            HotkeyAction::NextTrack => self.next_track.as_deref(),
+            HotkeyAction::PrevTrack => self.prev_track.as_deref(),
+            HotkeyAction::VolumeUp => self.volume_up.as_deref(),
+            HotkeyAction::VolumeDown => self.volume_down.as_deref(),
+            HotkeyAction::ToggleMute => self.toggle_mute.as_deref(),
+            HotkeyAction::OpenLikeAction => self.open_like_action.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, action: HotkeyAction, binding: Option<String>) {
+        let clean = binding
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match action {
+            HotkeyAction::PlayPause => self.play_pause = clean,
+            HotkeyAction::NextTrack => self.next_track = clean,
+            HotkeyAction::PrevTrack => self.prev_track = clean,
+            HotkeyAction::VolumeUp => self.volume_up = clean,
+            HotkeyAction::VolumeDown => self.volume_down = clean,
+            HotkeyAction::ToggleMute => self.toggle_mute = clean,
+            HotkeyAction::OpenLikeAction => self.open_like_action = clean,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        for &action in HotkeyAction::all() {
+            let cur = self.get(action).map(str::to_string);
+            self.set(action, cur);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
@@ -319,6 +452,10 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
     #[serde(default)]
+    pub global_hotkey_bindings: GlobalHotkeyBindings,
+    #[serde(default, deserialize_with = "crate::deserialize_unit_enum_or_default")]
+    pub repeat_mode: RepeatMode,
+    #[serde(default)]
     pub autostart_enabled: bool,
     #[serde(default)]
     pub discord_rpc_enabled: bool,
@@ -340,6 +477,8 @@ pub struct AppSettings {
     pub dj_talk_frequency: DjTalkFrequency,
     #[serde(default = "default_true")]
     pub dj_radio_include_discovery: bool,
+    #[serde(default)]
+    pub dj_auto_skip_voice: bool,
     #[serde(default = "default_true")]
     pub update_check_enabled: bool,
     #[serde(default)]
@@ -440,6 +579,7 @@ impl AppSettings {
             .take()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        self.global_hotkey_bindings.sanitize();
     }
 }
 
@@ -460,6 +600,8 @@ impl Default for AppSettings {
             custom_eq_presets: Vec::new(),
             tray_on_close: true,
             global_hotkeys_enabled: true,
+            global_hotkey_bindings: GlobalHotkeyBindings::default(),
+            repeat_mode: RepeatMode::All,
             autostart_enabled: false,
             discord_rpc_enabled: false,
             live_sync_enabled: true,
@@ -471,6 +613,7 @@ impl Default for AppSettings {
             dj_voice_volume: 0.95,
             dj_talk_frequency: DjTalkFrequency::EverySet,
             dj_radio_include_discovery: true,
+            dj_auto_skip_voice: false,
             update_check_enabled: true,
             last_update_check_unix: 0,
             preferred_output_device: None,
@@ -892,5 +1035,51 @@ mod tests {
         assert!(partial_q.shuffle_enabled);
         assert!(partial_q.track_ids.is_empty());
         assert_eq!(partial_q.current_index, 0);
+    }
+
+    #[test]
+    fn repeat_mode_cycles_and_hotkey_bindings_preserve_null_and_defaults() {
+        assert_eq!(RepeatMode::All.cycle(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.cycle(), RepeatMode::Off);
+        assert_eq!(RepeatMode::Off.cycle(), RepeatMode::All);
+
+        let partial: AppSettings = serde_json::from_str(
+            r#"{
+                "repeat_mode": "One",
+                "global_hotkey_bindings": {
+                    "play_pause": "Ctrl+Shift+P",
+                    "next_track": null,
+                    "prev_track": "   "
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(partial.repeat_mode, RepeatMode::One);
+        assert_eq!(
+            partial.global_hotkey_bindings.get(HotkeyAction::PlayPause),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(
+            partial.global_hotkey_bindings.get(HotkeyAction::NextTrack),
+            None
+        );
+        assert_eq!(
+            partial.global_hotkey_bindings.get(HotkeyAction::VolumeUp),
+            Some("Ctrl+Alt+Up")
+        );
+        let mut cleaned = partial.clone();
+        cleaned.sanitize();
+        assert_eq!(
+            cleaned.global_hotkey_bindings.get(HotkeyAction::PrevTrack),
+            None
+        );
+
+        let roundtrip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&cleaned).unwrap()).unwrap();
+        assert_eq!(roundtrip.repeat_mode, RepeatMode::One);
+        assert_eq!(
+            roundtrip.global_hotkey_bindings,
+            cleaned.global_hotkey_bindings
+        );
     }
 }

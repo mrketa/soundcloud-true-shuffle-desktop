@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use iced::font::{Family, Stretch, Style, Weight};
@@ -5,6 +6,7 @@ use iced::gradient::Linear;
 use iced::overlay::menu;
 use iced::theme::{Base, Palette};
 use iced::widget::{button, container, pick_list, scrollable, slider, text_input, toggler};
+use iced::border::Radius;
 use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme};
 use sc_model::ThemeMode;
 
@@ -91,17 +93,31 @@ pub struct PaletteOverride {
     pub accent: Option<Color>,
 }
 
+static HAS_PALETTE_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static PALETTE_OVERRIDE: OnceLock<RwLock<Option<PaletteOverride>>> = OnceLock::new();
+static OVERRIDE_PALETTE_CACHE: OnceLock<RwLock<Option<(ThemeMode, ThemePalette)>>> =
+    OnceLock::new();
 
 fn palette_override_cell() -> &'static RwLock<Option<PaletteOverride>> {
     PALETTE_OVERRIDE.get_or_init(|| RwLock::new(None))
 }
 
+fn override_palette_cache_cell() -> &'static RwLock<Option<(ThemeMode, ThemePalette)>> {
+    OVERRIDE_PALETTE_CACHE.get_or_init(|| RwLock::new(None))
+}
+
 pub fn set_palette_override(ov: Option<PaletteOverride>) {
+    let has = ov.is_some();
     let mut guard = palette_override_cell()
         .write()
         .unwrap_or_else(|e| e.into_inner());
     *guard = ov;
+    drop(guard);
+    let mut cache = override_palette_cache_cell()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *cache = None;
+    HAS_PALETTE_OVERRIDE.store(has, Ordering::Release);
 }
 
 pub fn active_palette_override() -> Option<PaletteOverride> {
@@ -192,6 +208,15 @@ pub fn preview_palette(mode: ThemeMode) -> ThemePalette {
 }
 
 pub fn palette(mode: ThemeMode) -> ThemePalette {
+    if !HAS_PALETTE_OVERRIDE.load(Ordering::Acquire) {
+        return base_palette(mode);
+    }
+    if let Ok(cache) = override_palette_cache_cell().read()
+        && let Some((cached_mode, cached_pal)) = *cache
+        && cached_mode == mode
+    {
+        return cached_pal;
+    }
     let mut p = base_palette(mode);
     if let Some(ov) = active_palette_override() {
         if let Some(c) = ov.bg_base {
@@ -238,6 +263,9 @@ pub fn palette(mode: ThemeMode) -> ThemePalette {
                 rgb(0xffffff)
             };
         }
+        if let Ok(mut cache) = override_palette_cache_cell().write() {
+            *cache = Some((mode, p));
+        }
     }
     p
 }
@@ -247,43 +275,43 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
         ThemeMode::TrueShuffleDark => ThemePalette {
             is_light: false,
             is_glass: false,
-            bg_base: rgb(0x090909),
-            bg_top_tint: rgb(0x211915),
-            bg_island: rgb(0x111111),
-            bg_surface: rgb(0x0c0c0c),
-            bg_elevated: rgb(0x1c1c1c),
-            bg_dock: rgb(0x080808),
+            bg_base: rgb(0x08080a),
+            bg_top_tint: rgb(0x251914),
+            bg_island: rgb(0x121216),
+            bg_surface: rgb(0x0f0f13),
+            bg_elevated: rgb(0x1e1e24),
+            bg_dock: rgb(0x070709),
             border_subtle: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 },
             border_strong: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 },
             text_primary: rgb(0xf5f5f5),
-            text_muted: rgb(0x888888),
+            text_muted: rgb(0x9898a4),
             accent: rgb(0xff5500),
             on_accent: rgb(0xffffff),
             play_cta_bg: rgb(0xffffff),
-            play_cta_fg: rgb(0x090909),
+            play_cta_fg: rgb(0x08080a),
             success: rgb(0x6ee7b7),
             warning: rgb(0xfbbf24),
             danger: rgb(0xf87171),
             hover_rgb: (1.0, 1.0, 1.0),
-            likes_grad: (rgb(0x2c201a), rgb(0x141110)),
+            likes_grad: (rgb(0x4b2b1a), rgb(0x181312)),
         },
         ThemeMode::LiquidGlass => ThemePalette {
             is_light: false,
             is_glass: true,
-            bg_base: rgb(0x070d19),
-            bg_top_tint: rgb(0x162d50),
+            bg_base: rgb(0x060b17),
+            bg_top_tint: rgb(0x17345e),
             bg_island: rgb(0x0e1729),
             bg_surface: rgb(0x121d33),
             bg_elevated: rgb(0x1b2a47),
             bg_dock: rgb(0x0a1120),
-            border_subtle: Color { r: 0.78, g: 0.89, b: 1.0, a: 0.14 },
-            border_strong: Color { r: 0.82, g: 0.92, b: 1.0, a: 0.26 },
+            border_subtle: Color { r: 0.80, g: 0.90, b: 1.0, a: 0.16 },
+            border_strong: Color { r: 0.84, g: 0.94, b: 1.0, a: 0.28 },
             text_primary: rgb(0xf0f6ff),
-            text_muted: rgb(0x94acc9),
+            text_muted: rgb(0xa4bbd8),
             accent: rgb(0x5cc8ff),
             on_accent: rgb(0x06101c),
             play_cta_bg: rgb(0xf0f6ff),
-            play_cta_fg: rgb(0x070d19),
+            play_cta_fg: rgb(0x060b17),
             success: rgb(0x6ee7b7),
             warning: rgb(0xfcd34d),
             danger: rgb(0xf87171),
@@ -293,8 +321,8 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
         ThemeMode::AppleMusic => ThemePalette {
             is_light: false,
             is_glass: false,
-            bg_base: rgb(0x121214),
-            bg_top_tint: rgb(0x2e141a),
+            bg_base: rgb(0x111113),
+            bg_top_tint: rgb(0x35141c),
             bg_island: rgb(0x1c1c1e),
             bg_surface: rgb(0x161618),
             bg_elevated: rgb(0x2c2c2e),
@@ -302,7 +330,7 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
             border_subtle: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
             border_strong: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.16 },
             text_primary: rgb(0xf5f5f7),
-            text_muted: rgb(0x98989f),
+            text_muted: rgb(0xa1a1aa),
             accent: rgb(0xfa243c),
             on_accent: rgb(0xffffff),
             play_cta_bg: rgb(0xfa243c),
@@ -317,15 +345,15 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
             is_light: false,
             is_glass: false,
             bg_base: rgb(0x000000),
-            bg_top_tint: rgb(0x132b1c),
+            bg_top_tint: rgb(0x153321),
             bg_island: rgb(0x121212),
-            bg_surface: rgb(0x0b0b0b),
-            bg_elevated: rgb(0x242424),
+            bg_surface: rgb(0x121212),
+            bg_elevated: rgb(0x282828),
             bg_dock: rgb(0x000000),
             border_subtle: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 },
             border_strong: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 },
             text_primary: rgb(0xffffff),
-            text_muted: rgb(0xa7a7a7),
+            text_muted: rgb(0xb3b3b3),
             accent: rgb(0x1ed760),
             on_accent: rgb(0x000000),
             play_cta_bg: rgb(0x1ed760),
@@ -334,7 +362,7 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
             warning: rgb(0xf59e0b),
             danger: rgb(0xf87171),
             hover_rgb: (1.0, 1.0, 1.0),
-            likes_grad: (rgb(0x450af5), rgb(0x181c36)),
+            likes_grad: (rgb(0x450af5), rgb(0x7e7ce0)),
         },
         ThemeMode::SoundCloudOrange => ThemePalette {
             is_light: false,
@@ -348,7 +376,7 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
             border_subtle: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 },
             border_strong: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.15 },
             text_primary: rgb(0xf5f1ee),
-            text_muted: rgb(0x998a82),
+            text_muted: rgb(0xa89990),
             accent: rgb(0xff5500),
             on_accent: rgb(0xffffff),
             play_cta_bg: rgb(0xffffff),
@@ -408,26 +436,26 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
         ThemeMode::CatppuccinLatte => ThemePalette {
             is_light: true,
             is_glass: false,
-            bg_base: rgb(0xdce0e8),
-            bg_top_tint: rgb(0xe6e9ef),
-            bg_island: rgb(0xeff1f5),
-            bg_surface: rgb(0xe6e9ef),
-            bg_elevated: rgb(0xf7f8fb),
-            bg_dock: rgb(0xe6e9ef),
+            bg_base: rgb(0xe6eaf0),
+            bg_top_tint: rgb(0xe9e2fa),
+            bg_island: rgb(0xffffff),
+            bg_surface: rgb(0xf4f6fa),
+            bg_elevated: rgb(0xffffff),
+            bg_dock: rgb(0xf8fafc),
             border_subtle: Color {
-                r: 0x4c as f32 / 255.0,
-                g: 0x4f as f32 / 255.0,
-                b: 0x69 as f32 / 255.0,
-                a: 0.14,
+                r: 0.06,
+                g: 0.09,
+                b: 0.16,
+                a: 0.09,
             },
             border_strong: Color {
-                r: 0x4c as f32 / 255.0,
-                g: 0x4f as f32 / 255.0,
-                b: 0x69 as f32 / 255.0,
-                a: 0.26,
+                r: 0.06,
+                g: 0.09,
+                b: 0.16,
+                a: 0.18,
             },
-            text_primary: rgb(0x3a3d52),
-            text_muted: rgb(0x55586e),
+            text_primary: rgb(0x181b2c),
+            text_muted: rgb(0x525870),
             accent: rgb(0x7c2ae8),
             on_accent: rgb(0xffffff),
             play_cta_bg: rgb(0x18181b),
@@ -450,7 +478,7 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
             border_subtle: Color { r: 0.75, g: 0.79, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.75, g: 0.79, b: 0.96, a: 0.16 },
             text_primary: rgb(0xc0caf5),
-            text_muted: rgb(0x787c99),
+            text_muted: rgb(0x8f95b5),
             accent: rgb(0x7aa2f7),
             on_accent: rgb(0x16161e),
             play_cta_bg: rgb(0xffffff),
@@ -542,7 +570,7 @@ const fn base_palette(mode: ThemeMode) -> ThemePalette {
             border_subtle: Color { r: 0.88, g: 0.87, b: 0.96, a: 0.08 },
             border_strong: Color { r: 0.88, g: 0.87, b: 0.96, a: 0.16 },
             text_primary: rgb(0xe0def4),
-            text_muted: rgb(0x908caa),
+            text_muted: rgb(0x9e9ab8),
             accent: rgb(0xebbcba),
             on_accent: rgb(0x191724),
             play_cta_bg: rgb(0xffffff),
@@ -560,9 +588,27 @@ fn color_approx_eq(a: Color, b: Color) -> bool {
     (a.r - b.r).abs() < 0.002 && (a.g - b.g).abs() < 0.002 && (a.b - b.b).abs() < 0.002
 }
 
+fn mode_from_theme_name(name: &str) -> Option<ThemeMode> {
+    match name {
+        "Obsidian" => Some(ThemeMode::TrueShuffleDark),
+        "Liquid Glass" => Some(ThemeMode::LiquidGlass),
+        "Apple Music" => Some(ThemeMode::AppleMusic),
+        "Spotify" => Some(ThemeMode::SpotifyDark),
+        "SoundCloud" => Some(ThemeMode::SoundCloudOrange),
+        "Catppuccin Mocha" => Some(ThemeMode::CatppuccinMocha),
+        "Catppuccin Macchiato" => Some(ThemeMode::CatppuccinMacchiato),
+        "Catppuccin Latte" => Some(ThemeMode::CatppuccinLatte),
+        "Tokyo Night" => Some(ThemeMode::TokyoNight),
+        "Dracula" => Some(ThemeMode::Dracula),
+        "Nord" => Some(ThemeMode::Nord),
+        "Gruvbox Dark" => Some(ThemeMode::GruvboxDark),
+        "Rosé Pine" => Some(ThemeMode::RosePine),
+        _ => None,
+    }
+}
+
 pub fn palette_of(theme: &Theme) -> ThemePalette {
-    let name = theme.name();
-    if let Some(&mode) = ThemeMode::all().iter().find(|m| m.display_name() == name) {
+    if let Some(mode) = mode_from_theme_name(theme.name()) {
         return palette(mode);
     }
     let tp = theme.palette();
@@ -632,8 +678,7 @@ pub const fn theme_layout(mode: ThemeMode) -> ThemeLayout {
 }
 
 pub fn layout_of(theme: &Theme) -> ThemeLayout {
-    let name = theme.name();
-    if let Some(&mode) = ThemeMode::all().iter().find(|m| m.display_name() == name) {
+    if let Some(mode) = mode_from_theme_name(theme.name()) {
         return theme_layout(mode);
     }
     ThemeLayout::StudioMatte
@@ -680,9 +725,9 @@ pub fn sidebar_surface(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     match layout_of(theme) {
         ThemeLayout::LiquidGlass => container::Style {
-            background: Some(Color { r: 0.06, g: 0.10, b: 0.18, a: 0.44 }.into()),
+            background: Some(Color { r: 0.06, g: 0.10, b: 0.18, a: 0.46 }.into()),
             border: Border {
-                color: Color { r: 0.86, g: 0.94, b: 1.0, a: 0.20 },
+                color: Color { r: 0.86, g: 0.94, b: 1.0, a: 0.22 },
                 width: 1.0,
                 radius: 16.0.into(),
             },
@@ -699,7 +744,26 @@ pub fn sidebar_surface(theme: &Theme) -> container::Style {
             text_color: Some(p.text_primary),
             ..Default::default()
         },
-        ThemeLayout::AppleMusic | ThemeLayout::StudioMatte => container::Style {
+        ThemeLayout::StudioMatte => container::Style {
+            background: Some(p.bg_surface.into()),
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: if p.is_light {
+                Shadow {
+                    color: Color::from_rgba(0.06, 0.09, 0.16, 0.06),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 10.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            text_color: Some(p.text_primary),
+            ..Default::default()
+        },
+        ThemeLayout::AppleMusic => container::Style {
             background: Some(p.bg_surface.into()),
             text_color: Some(p.text_primary),
             ..Default::default()
@@ -711,9 +775,9 @@ pub fn main_stage_surface(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     match layout_of(theme) {
         ThemeLayout::LiquidGlass => container::Style {
-            background: Some(Color { r: 0.05, g: 0.09, b: 0.16, a: 0.40 }.into()),
+            background: Some(Color { r: 0.05, g: 0.09, b: 0.16, a: 0.42 }.into()),
             border: Border {
-                color: Color { r: 0.86, g: 0.94, b: 1.0, a: 0.18 },
+                color: Color { r: 0.86, g: 0.94, b: 1.0, a: 0.22 },
                 width: 1.0,
                 radius: 16.0.into(),
             },
@@ -730,7 +794,26 @@ pub fn main_stage_surface(theme: &Theme) -> container::Style {
             text_color: Some(p.text_primary),
             ..Default::default()
         },
-        ThemeLayout::AppleMusic | ThemeLayout::StudioMatte => container::Style {
+        ThemeLayout::StudioMatte => container::Style {
+            background: Some(p.bg_island.into()),
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: if p.is_light {
+                Shadow {
+                    color: Color::from_rgba(0.06, 0.09, 0.16, 0.06),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 10.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            text_color: Some(p.text_primary),
+            ..Default::default()
+        },
+        ThemeLayout::AppleMusic => container::Style {
             background: Some(p.bg_island.into()),
             text_color: Some(p.text_primary),
             ..Default::default()
@@ -738,17 +821,36 @@ pub fn main_stage_surface(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn main_hero_wash(mode: ThemeMode) -> container::Style {
+pub fn main_hero_wash(mode: ThemeMode, dominant: Option<[u8; 3]>) -> container::Style {
     let p = palette(mode);
-    let grad = if theme_layout(mode) == ThemeLayout::LiquidGlass {
+    let grad = if let Some(dom_rgb) = dominant {
+        let dom = clamped_ambient_dom(dom_rgb, p.is_light);
+        if theme_layout(mode) == ThemeLayout::LiquidGlass {
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, Color { a: 0.24, ..dom })
+                .add_stop(0.52, Color { a: 0.0, ..dom })
+                .add_stop(1.0, Color { a: 0.0, ..dom })
+        } else if p.is_light {
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, mix_color(p.bg_island, dom, 0.22, 1.0))
+                .add_stop(0.44, p.bg_island)
+                .add_stop(1.0, p.bg_island)
+        } else {
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, mix_color(p.bg_island, dom, 0.36, 1.0))
+                .add_stop(0.22, mix_color(p.bg_island, dom, 0.12, 1.0))
+                .add_stop(0.48, p.bg_island)
+                .add_stop(1.0, p.bg_island)
+        }
+    } else if theme_layout(mode) == ThemeLayout::LiquidGlass {
         Linear::new(Radians(std::f32::consts::PI))
-            .add_stop(0.0, Color { r: 0.36, g: 0.62, b: 0.92, a: 0.18 })
-            .add_stop(0.45, Color { r: 0.05, g: 0.09, b: 0.16, a: 0.0 })
+            .add_stop(0.0, Color { r: 0.36, g: 0.62, b: 0.92, a: 0.20 })
+            .add_stop(0.48, Color { r: 0.05, g: 0.09, b: 0.16, a: 0.0 })
             .add_stop(1.0, Color { r: 0.05, g: 0.09, b: 0.16, a: 0.0 })
     } else {
         Linear::new(Radians(std::f32::consts::PI))
             .add_stop(0.0, p.bg_top_tint)
-            .add_stop(0.36, p.bg_island)
+            .add_stop(0.38, p.bg_island)
             .add_stop(1.0, p.bg_island)
     };
     container::Style {
@@ -758,13 +860,35 @@ pub fn main_hero_wash(mode: ThemeMode) -> container::Style {
     }
 }
 
+pub fn hero_cover_frame(mode: ThemeMode) -> container::Style {
+    let p = palette(mode);
+    let radius = match theme_layout(mode) {
+        ThemeLayout::AppleMusic => 10.0,
+        ThemeLayout::LiquidGlass => 12.0,
+        ThemeLayout::Spotify | ThemeLayout::StudioMatte => 8.0,
+    };
+    container::Style {
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.16 } else { 0.48 }),
+            offset: iced::Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
+        },
+        ..Default::default()
+    }
+}
+
 pub fn queue_rail_surface(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     match layout_of(theme) {
         ThemeLayout::LiquidGlass => container::Style {
-            background: Some(Color { r: 0.06, g: 0.10, b: 0.18, a: 0.44 }.into()),
+            background: Some(Color { r: 0.06, g: 0.10, b: 0.18, a: 0.46 }.into()),
             border: Border {
-                color: Color { r: 0.86, g: 0.94, b: 1.0, a: 0.20 },
+                color: Color { r: 0.86, g: 0.94, b: 1.0, a: 0.22 },
                 width: 1.0,
                 radius: 16.0.into(),
             },
@@ -781,7 +905,26 @@ pub fn queue_rail_surface(theme: &Theme) -> container::Style {
             text_color: Some(p.text_primary),
             ..Default::default()
         },
-        ThemeLayout::AppleMusic | ThemeLayout::StudioMatte => container::Style {
+        ThemeLayout::StudioMatte => container::Style {
+            background: Some(p.bg_surface.into()),
+            border: Border {
+                color: p.border_subtle,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: if p.is_light {
+                Shadow {
+                    color: Color::from_rgba(0.06, 0.09, 0.16, 0.06),
+                    offset: iced::Vector::new(0.0, 2.0),
+                    blur_radius: 10.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            text_color: Some(p.text_primary),
+            ..Default::default()
+        },
+        ThemeLayout::AppleMusic => container::Style {
             background: Some(p.bg_surface.into()),
             text_color: Some(p.text_primary),
             ..Default::default()
@@ -834,11 +977,11 @@ pub fn apple_music_topbar_surface(theme: &Theme) -> container::Style {
 pub fn apple_music_lcd_pill(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
-        background: Some(rgb(0x28282c).into()),
+        background: Some(rgb(0x26262a).into()),
         border: Border {
             color: Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 10.0.into(),
         },
         text_color: Some(p.text_primary),
         ..Default::default()
@@ -935,6 +1078,73 @@ pub fn likes_cover_art(mode: ThemeMode) -> container::Style {
     }
 }
 
+pub fn btn_home_circle(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let base_bg = match layout_of(theme) {
+        ThemeLayout::LiquidGlass => Color {
+            r: 0.82,
+            g: 0.92,
+            b: 1.0,
+            a: 0.11,
+        },
+        ThemeLayout::Spotify => rgb(0x1f1f1f),
+        ThemeLayout::AppleMusic => p.overlay(0.08),
+        ThemeLayout::StudioMatte => p.overlay(0.06),
+    };
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => p.overlay(0.14),
+        _ if active => mix_color(base_bg, p.accent, 0.14, base_bg.a.max(0.16)),
+        _ => base_bg,
+    };
+    let border_color = if active {
+        Color { a: 0.45, ..p.accent }
+    } else if layout_of(theme) == ThemeLayout::LiquidGlass {
+        Color {
+            r: 0.88,
+            g: 0.95,
+            b: 1.0,
+            a: 0.22,
+        }
+    } else {
+        p.border_subtle
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color: if active { p.accent } else { p.text_primary },
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn btn_nav_history(theme: &Theme, enabled: bool, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let bg = match (enabled, status) {
+        (true, button::Status::Hovered | button::Status::Pressed) => Some(p.overlay(0.08).into()),
+        _ => None,
+    };
+    let text_color = if enabled {
+        p.text_primary
+    } else {
+        Color {
+            a: 0.32,
+            ..p.text_muted
+        }
+    };
+    button::Style {
+        background: bg,
+        text_color,
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 pub fn hairline_divider(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
@@ -954,23 +1164,25 @@ pub fn panel_main(theme: &Theme) -> container::Style {
 
 pub fn btn_play_primary(theme: &Theme, status: button::Status) -> button::Style {
     let p = palette_of(theme);
-    let bg = match status {
-        button::Status::Hovered => {
+    let (bg, shadow_alpha) = match status {
+        button::Status::Hovered => (
             if p.is_light {
                 lighten(p.play_cta_bg, 0.14)
             } else {
-                darken(p.play_cta_bg, 0.10)
-            }
-        }
-        button::Status::Pressed => {
+                lighten(p.play_cta_bg, 0.08)
+            },
+            if p.is_light { 0.22 } else { 0.36 },
+        ),
+        button::Status::Pressed => (
             if p.is_light {
                 lighten(p.play_cta_bg, 0.22)
             } else {
-                darken(p.play_cta_bg, 0.18)
-            }
-        }
-        button::Status::Disabled => p.bg_elevated,
-        button::Status::Active => p.play_cta_bg,
+                darken(p.play_cta_bg, 0.14)
+            },
+            if p.is_light { 0.12 } else { 0.20 },
+        ),
+        button::Status::Disabled => (p.bg_elevated, 0.0),
+        button::Status::Active => (p.play_cta_bg, if p.is_light { 0.14 } else { 0.26 }),
     };
     button::Style {
         background: Some(bg.into()),
@@ -983,6 +1195,11 @@ pub fn btn_play_primary(theme: &Theme, status: button::Status) -> button::Style 
             color: Color::TRANSPARENT,
             width: 0.0,
             radius: 999.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
         },
         ..Default::default()
     }
@@ -1093,76 +1310,132 @@ pub fn btn_subtle(theme: &Theme, status: button::Status) -> button::Style {
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: if p.is_glass { 7.0.into() } else { 5.0.into() },
+            radius: if p.is_glass { 9.0.into() } else { 8.0.into() },
         },
         ..Default::default()
     }
 }
 
-pub fn btn_nav(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+pub fn btn_subtle_pill(theme: &Theme, active: bool, status: button::Status) -> button::Style {
     let p = palette_of(theme);
-    let layout = layout_of(theme);
-    let (bg, border_color, border_w, text_color, radius) = match layout {
-        ThemeLayout::LiquidGlass => {
-            if active {
-                let fill = match status {
-                    button::Status::Hovered => Color { r: 0.82, g: 0.92, b: 1.0, a: 0.20 },
-                    button::Status::Pressed => Color { r: 0.82, g: 0.92, b: 1.0, a: 0.24 },
-                    _ => Color { r: 0.82, g: 0.92, b: 1.0, a: 0.15 },
-                };
-                (fill, Color { r: 0.88, g: 0.95, b: 1.0, a: 0.22 }, 1.0, p.text_primary, 10.0)
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (bg, border_color, text_color) = if active {
+        (
+            Color {
+                a: if hovered { 0.24 } else { 0.16 },
+                ..p.accent
+            },
+            Color {
+                a: if hovered { 0.56 } else { 0.42 },
+                ..p.accent
+            },
+            if contrast_ratio(p.bg_island, p.accent) >= 3.0 {
+                p.accent
             } else {
-                let (fill, tc) = match status {
-                    button::Status::Hovered => (p.overlay(0.08), p.text_primary),
-                    button::Status::Pressed => (p.overlay(0.12), p.text_primary),
-                    _ => (Color::TRANSPARENT, p.text_muted),
-                };
-                (fill, Color::TRANSPARENT, 0.0, tc, 10.0)
-            }
-        }
-        ThemeLayout::AppleMusic => {
-            if active {
-                let fill = match status {
-                    button::Status::Hovered => Color { a: 0.24, ..p.accent },
-                    button::Status::Pressed => Color { a: 0.28, ..p.accent },
-                    _ => Color { a: 0.18, ..p.accent },
-                };
-                (fill, Color::TRANSPARENT, 0.0, p.accent, 8.0)
+                p.text_primary
+            },
+        )
+    } else if p.is_glass {
+        (
+            Color {
+                r: 0.78,
+                g: 0.90,
+                b: 1.0,
+                a: if hovered { 0.17 } else { 0.10 },
+            },
+            Color {
+                r: 0.86,
+                g: 0.94,
+                b: 1.0,
+                a: if hovered { 0.28 } else { 0.18 },
+            },
+            p.text_primary,
+        )
+    } else {
+        (
+            p.overlay(if hovered { 0.12 } else { 0.065 }),
+            if hovered {
+                p.border_strong
             } else {
-                let (fill, tc) = match status {
-                    button::Status::Hovered => (p.overlay(0.06), p.text_primary),
-                    button::Status::Pressed => (p.overlay(0.10), p.text_primary),
-                    _ => (Color::TRANSPARENT, p.text_muted),
-                };
-                (fill, Color::TRANSPARENT, 0.0, tc, 8.0)
-            }
-        }
-        ThemeLayout::Spotify | ThemeLayout::StudioMatte => {
-            let rad = if layout == ThemeLayout::Spotify { 6.0 } else { 4.0 };
-            if active {
-                let fill = match status {
-                    button::Status::Hovered => p.overlay(0.11),
-                    button::Status::Pressed => p.overlay(0.15),
-                    _ => p.overlay(0.075),
-                };
-                (fill, Color::TRANSPARENT, 0.0, p.text_primary, rad)
-            } else {
-                let (fill, tc) = match status {
-                    button::Status::Hovered => (p.overlay(0.055), p.text_primary),
-                    button::Status::Pressed => (p.overlay(0.095), p.text_primary),
-                    _ => (Color::TRANSPARENT, p.text_muted),
-                };
-                (fill, Color::TRANSPARENT, 0.0, tc, rad)
-            }
-        }
+                p.border_subtle
+            },
+            p.text_primary,
+        )
     };
     button::Style {
         background: Some(bg.into()),
         text_color,
         border: Border {
             color: border_color,
-            width: border_w,
-            radius: radius.into(),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn btn_artist_link(theme: &Theme, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let text_color = match status {
+        button::Status::Hovered | button::Status::Pressed => p.text_primary,
+        _ => p.text_muted,
+    };
+    button::Style {
+        background: Some(Color::TRANSPARENT.into()),
+        text_color,
+        border: Border::default(),
+        ..Default::default()
+    }
+}
+
+pub fn btn_hotkey_cap(
+    theme: &Theme,
+    recording: bool,
+    has_error: bool,
+    status: button::Status,
+) -> button::Style {
+    let p = palette_of(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (bg, border_color, text_color) = if recording {
+        (
+            Color {
+                a: if hovered { 0.24 } else { 0.16 },
+                ..p.accent
+            },
+            p.accent,
+            if contrast_ratio(p.bg_island, p.accent) >= 3.0 {
+                p.accent
+            } else {
+                p.text_primary
+            },
+        )
+    } else if has_error {
+        (
+            Color {
+                a: if hovered { 0.20 } else { 0.12 },
+                ..p.danger
+            },
+            p.danger,
+            p.danger,
+        )
+    } else {
+        (
+            p.overlay(if hovered { 0.13 } else { 0.075 }),
+            if hovered {
+                p.border_strong
+            } else {
+                p.border_subtle
+            },
+            p.text_primary,
+        )
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color,
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -1189,7 +1462,7 @@ pub fn btn_ghost(theme: &Theme, active: bool, status: button::Status) -> button:
         border: Border {
             color: border_color,
             width: border_w,
-            radius: 4.0.into(),
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
@@ -1207,7 +1480,7 @@ pub fn input_dark(theme: &Theme, status: text_input::Status) -> text_input::Styl
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: 8.0.into(),
         },
         icon: p.text_muted,
         placeholder: p.text_muted,
@@ -1225,8 +1498,8 @@ pub fn omnibar_container(theme: &Theme) -> container::Style {
             999.0,
         ),
         ThemeLayout::Spotify => (rgb(0x1f1f1f), p.border_subtle, 999.0),
-        ThemeLayout::AppleMusic => (p.overlay(0.08), p.border_subtle, 7.0),
-        ThemeLayout::StudioMatte => (p.overlay(0.05), p.border_subtle, 5.0),
+        ThemeLayout::AppleMusic => (p.overlay(0.08), p.border_subtle, 8.0),
+        ThemeLayout::StudioMatte => (p.overlay(0.06), p.border_subtle, 999.0),
     };
     container::Style {
         background: Some(bg.into()),
@@ -1272,15 +1545,15 @@ pub fn artwork_placeholder(theme: &Theme) -> container::Style {
 
 pub fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
     let p = palette_of(theme);
-    let (handle_r, handle_bg) = match status {
-        slider::Status::Dragged => (5.5, p.text_primary),
-        slider::Status::Hovered => (5.5, p.text_primary),
-        slider::Status::Active => (4.5, p.text_primary),
+    let (handle_r, handle_bg, active_rail) = match status {
+        slider::Status::Dragged => (6.0, p.text_primary, p.accent),
+        slider::Status::Hovered => (6.0, p.text_primary, p.accent),
+        slider::Status::Active => (4.5, p.text_primary, p.text_primary),
     };
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (p.text_primary.into(), p.overlay(0.16).into()),
-            width: 3.0,
+            backgrounds: (active_rail.into(), p.overlay(0.18).into()),
+            width: 4.0,
             border: Border {
                 radius: 2.0.into(),
                 ..Default::default()
@@ -1384,10 +1657,21 @@ pub fn btn_window_close(theme: &Theme, status: button::Status) -> button::Style 
 pub fn btn_playlist_card(theme: &Theme, active: bool, status: button::Status) -> button::Style {
     let p = palette_of(theme);
     let bg = if active {
-        match status {
-            button::Status::Hovered => p.overlay(0.16),
-            button::Status::Pressed => p.overlay(0.22),
-            _ => p.overlay(0.10),
+        if layout_of(theme) == ThemeLayout::AppleMusic {
+            Color {
+                a: match status {
+                    button::Status::Hovered => 0.24,
+                    button::Status::Pressed => 0.30,
+                    _ => 0.18,
+                },
+                ..p.accent
+            }
+        } else {
+            match status {
+                button::Status::Hovered => p.overlay(0.16),
+                button::Status::Pressed => p.overlay(0.22),
+                _ => p.overlay(0.10),
+            }
         }
     } else {
         match status {
@@ -1402,7 +1686,7 @@ pub fn btn_playlist_card(theme: &Theme, active: bool, status: button::Status) ->
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 4.0.into(),
+            radius: 8.0.into(),
         },
         ..Default::default()
     }
@@ -1429,9 +1713,13 @@ pub fn tooltip_surface(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 8.0.into(),
         },
-        shadow: Shadow::default(),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.14 } else { 0.42 }),
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
         text_color: Some(p.text_primary),
         ..Default::default()
     }
@@ -1440,15 +1728,27 @@ pub fn tooltip_surface(theme: &Theme) -> container::Style {
 pub fn btn_track_row(theme: &Theme, is_playing: bool, status: button::Status) -> button::Style {
     let p = palette_of(theme);
     let bg = if is_playing {
+        let base = mix_color(
+            p.overlay(0.06),
+            p.accent,
+            0.18,
+            if p.is_light { 0.10 } else { 0.12 },
+        );
         match status {
-            button::Status::Hovered => p.overlay(0.095),
-            button::Status::Pressed => p.overlay(0.125),
-            _ => p.overlay(0.065),
+            button::Status::Hovered => Color {
+                a: (base.a + 0.04).min(0.24),
+                ..base
+            },
+            button::Status::Pressed => Color {
+                a: (base.a + 0.07).min(0.28),
+                ..base
+            },
+            _ => base,
         }
     } else {
         match status {
-            button::Status::Hovered => p.overlay(0.04),
-            button::Status::Pressed => p.overlay(0.075),
+            button::Status::Hovered => p.overlay(0.055),
+            button::Status::Pressed => p.overlay(0.095),
             _ => Color::TRANSPARENT,
         }
     };
@@ -1458,7 +1758,7 @@ pub fn btn_track_row(theme: &Theme, is_playing: bool, status: button::Status) ->
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: 4.0.into(),
+            radius: 8.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -1497,7 +1797,7 @@ pub fn segmented_track(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 5.0.into(),
+            radius: 8.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -1520,7 +1820,7 @@ pub fn btn_segment(theme: &Theme, active: bool, status: button::Status) -> butto
             border: Border {
                 color: p.border_strong,
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: 6.0.into(),
             },
             shadow: Shadow::default(),
             ..Default::default()
@@ -1537,7 +1837,7 @@ pub fn btn_segment(theme: &Theme, active: bool, status: button::Status) -> butto
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
-                radius: 4.0.into(),
+                radius: 6.0.into(),
             },
             shadow: Shadow::default(),
             ..Default::default()
@@ -1545,16 +1845,65 @@ pub fn btn_segment(theme: &Theme, active: bool, status: button::Status) -> butto
     }
 }
 
+pub fn btn_panel_tab(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+    let p = palette_of(theme);
+    let radius = match layout_of(theme) {
+        ThemeLayout::Spotify | ThemeLayout::LiquidGlass => 999.0,
+        ThemeLayout::AppleMusic | ThemeLayout::StudioMatte => 7.0,
+    };
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (bg, border_color, text_color) = if active {
+        if p.is_glass {
+            (
+                Color { r: 0.84, g: 0.94, b: 1.0, a: 0.16 },
+                Color { r: 0.88, g: 0.95, b: 1.0, a: 0.24 },
+                p.text_primary,
+            )
+        } else {
+            (p.bg_elevated, p.border_subtle, p.text_primary)
+        }
+    } else {
+        (
+            if hovered { p.overlay(0.08) } else { Color::TRANSPARENT },
+            Color::TRANSPARENT,
+            if hovered { p.text_primary } else { p.text_muted },
+        )
+    };
+    button::Style {
+        background: Some(bg.into()),
+        text_color,
+        border: Border {
+            color: border_color,
+            width: if active { 1.0 } else { 0.0 },
+            radius: radius.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
 pub fn settings_group(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
-    let (bg, border_color, radius) = if p.is_glass {
+    let (bg, border_color, radius, shadow) = if p.is_glass {
         (
-            Color { r: 0.74, g: 0.87, b: 1.0, a: 0.075 },
-            Color { r: 0.80, g: 0.91, b: 1.0, a: 0.20 },
-            10.0,
+            Color { r: 0.74, g: 0.87, b: 1.0, a: 0.08 },
+            Color { r: 0.80, g: 0.91, b: 1.0, a: 0.22 },
+            14.0,
+            Shadow::default(),
+        )
+    } else if p.is_light {
+        (
+            p.bg_elevated,
+            p.border_subtle,
+            12.0,
+            Shadow {
+                color: Color::from_rgba(0.06, 0.09, 0.16, 0.06),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 10.0,
+            },
         )
     } else {
-        (p.overlay(0.025), p.border_subtle, 6.0)
+        (p.overlay(0.03), p.border_subtle, 12.0, Shadow::default())
     };
     container::Style {
         background: Some(bg.into()),
@@ -1564,7 +1913,323 @@ pub fn settings_group(theme: &Theme) -> container::Style {
             radius: radius.into(),
         },
         text_color: Some(p.text_primary),
-        shadow: Shadow::default(),
+        shadow,
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_surface(theme: &Theme, alpha: f32) -> container::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let (grad, border_color, radius, shadow_alpha) = match layout_of(theme) {
+        ThemeLayout::LiquidGlass => (
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, Color { r: 0.14, g: 0.08, b: 0.16, a: 0.90 * a })
+                .add_stop(0.36, Color { r: 0.07, g: 0.08, b: 0.13, a: 0.88 * a })
+                .add_stop(1.0, Color { r: 0.06, g: 0.07, b: 0.10, a: 0.92 * a }),
+            Color { r: 0.95, g: 0.78, b: 0.72, a: 0.24 * a },
+            18.0,
+            0.46 * a,
+        ),
+        _ if p.is_light => (
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, mix_color(p.bg_island, rgb(0xff5500), 0.09, a))
+                .add_stop(0.36, mix_color(p.bg_island, rgb(0xff5500), 0.03, a))
+                .add_stop(1.0, Color { a, ..p.bg_island }),
+            Color { a: p.border_strong.a * a, ..p.border_strong },
+            16.0,
+            0.22 * a,
+        ),
+        ThemeLayout::StudioMatte => (
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, Color { a, ..rgb(0x231420) })
+                .add_stop(0.24, Color { a, ..rgb(0x17131b) })
+                .add_stop(0.58, Color { a, ..rgb(0x111215) })
+                .add_stop(1.0, Color { a, ..rgb(0x111215) }),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10 * a),
+            14.0,
+            0.58 * a,
+        ),
+        _ => (
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, Color { a, ..rgb(0x231420) })
+                .add_stop(0.24, Color { a, ..rgb(0x17131b) })
+                .add_stop(0.58, Color { a, ..rgb(0x111215) })
+                .add_stop(1.0, Color { a, ..rgb(0x111215) }),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10 * a),
+            16.0,
+            0.58 * a,
+        ),
+    };
+    container::Style {
+        background: Some(Background::Gradient(Gradient::Linear(grad))),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        text_color: Some(Color { a: p.text_primary.a * a, ..p.text_primary }),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, shadow_alpha),
+            offset: iced::Vector::new(0.0, 12.0),
+            blur_radius: 36.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_backdrop(alpha: f32) -> container::Style {
+    let a = alpha.clamp(0.0, 1.0);
+    container::Style {
+        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.20 * a).into()),
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_dj_bubble(theme: &Theme, is_tail: bool, alpha: f32) -> container::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let radius = Radius {
+        top_left: 18.0,
+        top_right: 18.0,
+        bottom_right: 18.0,
+        bottom_left: if is_tail { 5.0 } else { 10.0 },
+    };
+    let (bg, border_color) = if layout_of(theme) == ThemeLayout::LiquidGlass {
+        (
+            Color::from_rgba(0.92, 0.90, 1.0, 0.12 * a),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.11 * a),
+        )
+    } else if p.is_light {
+        (
+            Color { a, ..mix_color(p.bg_surface, p.bg_elevated, 0.5, 1.0) },
+            Color { a: p.border_subtle.a * a, ..p.border_subtle },
+        )
+    } else {
+        (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.085 * a),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.07 * a),
+        )
+    };
+    container::Style {
+        background: Some(bg.into()),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius,
+        },
+        text_color: Some(Color { a: p.text_primary.a * a, ..p.text_primary }),
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_user_bubble(theme: &Theme, is_tail: bool, alpha: f32) -> container::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let radius = Radius {
+        top_left: 18.0,
+        top_right: 18.0,
+        bottom_right: if is_tail { 5.0 } else { 10.0 },
+        bottom_left: 18.0,
+    };
+    let c1 = mix_color(p.accent, rgb(0xff6b2b), 0.35, a);
+    let c2 = mix_color(p.accent, rgb(0xe0425a), 0.25, a);
+    let grad = Linear::new(Radians(2.4))
+        .add_stop(0.0, c1)
+        .add_stop(1.0, c2);
+    container::Style {
+        background: Some(Background::Gradient(Gradient::Linear(grad))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius,
+        },
+        text_color: Some(Color { a, ..Color::WHITE }),
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_chapter_pill(theme: &Theme, alpha: f32) -> container::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let bg = if p.is_light {
+        p.overlay(0.06 * a)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.055 * a)
+    };
+    container::Style {
+        background: Some(bg.into()),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.05 * a),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        text_color: Some(Color { a: 0.72 * a, ..p.text_muted }),
+        ..Default::default()
+    }
+}
+
+fn scale_bg_alpha(bg: Background, a: f32) -> Background {
+    match bg {
+        Background::Color(c) => Color { a: c.a * a, ..c }.into(),
+        other => other,
+    }
+}
+
+pub fn dj_chat_toggler(theme: &Theme, status: toggler::Status, alpha: f32) -> toggler::Style {
+    let a = alpha.clamp(0.0, 1.0);
+    let mut st = toggler_style(theme, status);
+    st.background = scale_bg_alpha(st.background, a);
+    st.foreground = scale_bg_alpha(st.foreground, a);
+    st.background_border_color.a *= a;
+    st.foreground_border_color.a *= a;
+    st
+}
+
+pub fn dj_chat_scrollable(
+    theme: &Theme,
+    status: scrollable::Status,
+    alpha: f32,
+) -> scrollable::Style {
+    let a = alpha.clamp(0.0, 1.0);
+    let mut st = scrollable_style(theme, status);
+    st.vertical_rail.scroller.background =
+        scale_bg_alpha(st.vertical_rail.scroller.background, a);
+    st.horizontal_rail.scroller.background =
+        scale_bg_alpha(st.horizontal_rail.scroller.background, a);
+    st
+}
+
+pub fn btn_dj_chip(
+    theme: &Theme,
+    active: bool,
+    status: button::Status,
+    alpha: f32,
+) -> button::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (bg, border_color, text_color) = if p.is_light {
+        let base = if active {
+            Color { a: 0.16, ..p.accent }
+        } else {
+            p.overlay(if hovered { 0.12 } else { 0.06 })
+        };
+        let border = if active {
+            Color { a: 0.50, ..p.accent }
+        } else {
+            p.border_strong
+        };
+        (base, border, p.text_primary)
+    } else {
+        let bg = if active {
+            Color { a: if hovered { 0.30 } else { 0.24 }, ..p.accent }
+        } else if layout_of(theme) == ThemeLayout::LiquidGlass {
+            Color::from_rgba(0.92, 0.90, 1.0, if hovered { 0.18 } else { 0.10 })
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.15 } else { 0.08 })
+        };
+        let border = if active {
+            Color { a: 0.58, ..p.accent }
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.24 } else { 0.14 })
+        };
+        (bg, border, Color::WHITE)
+    };
+    button::Style {
+        background: Some(Color { a: bg.a * a, ..bg }.into()),
+        text_color: Color { a: text_color.a * a, ..text_color },
+        border: Border {
+            color: Color { a: border_color.a * a, ..border_color },
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_input_pill(theme: &Theme, alpha: f32) -> container::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let (bg, border_color) = if layout_of(theme) == ThemeLayout::LiquidGlass {
+        (
+            Color::from_rgba(0.06, 0.07, 0.12, 0.60),
+            Color::from_rgba(0.95, 0.84, 0.88, 0.22),
+        )
+    } else if p.is_light {
+        (p.bg_surface, p.border_strong)
+    } else {
+        (rgb(0x1d1c22), Color::from_rgba(1.0, 1.0, 1.0, 0.12))
+    };
+    container::Style {
+        background: Some(Color { a: bg.a * a, ..bg }.into()),
+        border: Border {
+            color: Color { a: border_color.a * a, ..border_color },
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        text_color: Some(Color { a: p.text_primary.a * a, ..p.text_primary }),
+        ..Default::default()
+    }
+}
+
+pub fn dj_chat_text_input(
+    theme: &Theme,
+    _status: text_input::Status,
+    alpha: f32,
+) -> text_input::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let placeholder = if p.is_light {
+        p.text_muted
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.48)
+    };
+    text_input::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 999.0.into(),
+        },
+        icon: Color { a: p.text_muted.a * a, ..p.text_muted },
+        placeholder: Color { a: placeholder.a * a, ..placeholder },
+        value: Color { a: p.text_primary.a * a, ..p.text_primary },
+        selection: Color { a: 0.32 * a, ..p.accent },
+    }
+}
+
+pub fn btn_dj_send(
+    theme: &Theme,
+    enabled: bool,
+    status: button::Status,
+    alpha: f32,
+) -> button::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let (bg, text_color) = if enabled {
+        let base = if hovered {
+            mix_color(p.accent, Color::WHITE, 0.14, 1.0)
+        } else {
+            p.accent
+        };
+        (base, Color::WHITE)
+    } else if p.is_light {
+        (p.overlay(0.10), p.text_muted)
+    } else {
+        (
+            Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.14 } else { 0.10 }),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.42),
+        )
+    };
+    button::Style {
+        background: Some(Color { a: bg.a * a, ..bg }.into()),
+        text_color: Color { a: text_color.a * a, ..text_color },
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -1703,7 +2368,7 @@ pub fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::S
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: 8.0.into(),
         },
     }
 }
@@ -1711,16 +2376,24 @@ pub fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::S
 pub fn pick_list_menu_style(theme: &Theme) -> menu::Style {
     let p = palette_of(theme);
     menu::Style {
-        background: p.bg_elevated.into(),
+        background: if p.is_glass {
+            Color { r: 0.07, g: 0.11, b: 0.20, a: 0.92 }.into()
+        } else {
+            p.bg_elevated.into()
+        },
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 10.0.into(),
         },
         text_color: p.text_primary,
         selected_text_color: p.text_primary,
         selected_background: p.overlay(0.12).into(),
-        shadow: Shadow::default(),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.16 } else { 0.44 }),
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
     }
 }
 
@@ -1731,7 +2404,7 @@ pub fn eq_graph_surface(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: 8.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()
@@ -1741,11 +2414,11 @@ pub fn eq_graph_surface(theme: &Theme) -> container::Style {
 pub fn queue_now_playing_card(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
-        background: Some(p.overlay(0.045).into()),
+        background: Some(p.overlay(0.055).into()),
         border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: 4.0.into(),
+            color: p.border_subtle,
+            width: 1.0,
+            radius: 10.0.into(),
         },
         shadow: Shadow::default(),
         text_color: Some(p.text_primary),
@@ -1760,7 +2433,7 @@ pub fn queue_next_preview_card(theme: &Theme) -> container::Style {
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: 10.0.into(),
         },
         shadow: Shadow::default(),
         text_color: Some(p.text_primary),
@@ -1770,17 +2443,21 @@ pub fn queue_next_preview_card(theme: &Theme) -> container::Style {
 
 pub fn queue_search_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let p = palette_of(theme);
+    let radius = match layout_of(theme) {
+        ThemeLayout::Spotify | ThemeLayout::LiquidGlass => 999.0,
+        ThemeLayout::AppleMusic | ThemeLayout::StudioMatte => 8.0,
+    };
     let border_color = match status {
         text_input::Status::Focused { .. } => Color { a: 0.55, ..p.accent },
         text_input::Status::Hovered => p.border_strong,
         _ => Color::TRANSPARENT,
     };
     text_input::Style {
-        background: p.overlay(0.045).into(),
+        background: p.overlay(0.05).into(),
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: radius.into(),
         },
         icon: p.text_muted,
         placeholder: p.text_muted,
@@ -1885,14 +2562,25 @@ pub fn btn_icon_toggle(theme: &Theme, status: button::Status) -> button::Style {
 pub fn context_menu_surface(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
-        background: Some(p.bg_elevated.into()),
+        background: Some(
+            if p.is_glass {
+                Color { r: 0.07, g: 0.11, b: 0.20, a: 0.92 }
+            } else {
+                p.bg_elevated
+            }
+            .into(),
+        ),
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 10.0.into(),
         },
         text_color: Some(p.text_primary),
-        shadow: Shadow::default(),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.18 } else { 0.48 }),
+            offset: iced::Vector::new(0.0, 10.0),
+            blur_radius: 28.0,
+        },
         ..Default::default()
     }
 }
@@ -1935,14 +2623,25 @@ pub fn btn_context_menu_item(
 pub fn toast_surface(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     container::Style {
-        background: Some(p.bg_elevated.into()),
+        background: Some(
+            if p.is_glass {
+                Color { r: 0.08, g: 0.12, b: 0.22, a: 0.92 }
+            } else {
+                p.bg_elevated
+            }
+            .into(),
+        ),
         border: Border {
             color: p.border_strong,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 999.0.into(),
         },
         text_color: Some(p.text_primary),
-        shadow: Shadow::default(),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if p.is_light { 0.16 } else { 0.44 }),
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 22.0,
+        },
         ..Default::default()
     }
 }
@@ -2237,5 +2936,36 @@ mod tests {
         } else {
             panic!("expected solid color backing on fx_badge_pill");
         }
+    }
+
+    #[test]
+    fn mode_lookup_matches_all_themes_and_override_cache_resets() {
+        let _lock = TEST_PALETTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = OverrideGuard;
+        set_palette_override(None);
+
+        for &mode in ThemeMode::all() {
+            assert_eq!(mode_from_theme_name(mode.display_name()), Some(mode));
+        }
+
+        let base = palette(ThemeMode::TrueShuffleDark);
+        let custom_accent = rgb(0x11aaee);
+        set_palette_override(Some(PaletteOverride {
+            accent: Some(custom_accent),
+            ..Default::default()
+        }));
+        assert!(color_approx_eq(
+            palette(ThemeMode::TrueShuffleDark).accent,
+            custom_accent
+        ));
+        assert!(color_approx_eq(
+            palette(ThemeMode::Nord).accent,
+            custom_accent
+        ));
+        set_palette_override(None);
+        assert!(color_approx_eq(
+            palette(ThemeMode::TrueShuffleDark).accent,
+            base.accent
+        ));
     }
 }
