@@ -373,6 +373,22 @@ pub struct Strings {
     pub onb_btn_skip_now: &'static str,
     pub onb_btn_continue_guest: &'static str,
     pub onb_btn_start: &'static str,
+
+    // Mix Transitions Popover (temporary allow until Task 4 wires UI)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub lbl_mix: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub desc_mix_subtitle: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub lbl_mix_all_songs: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub lbl_mix_transition: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub lbl_mix_no_transition: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub tip_mix_popover: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub btn_mix_customize_studio: &'static str,
 }
 
 static EN: Strings = Strings {
@@ -722,6 +738,13 @@ static EN: Strings = Strings {
     onb_btn_skip_now: "Skip for now",
     onb_btn_continue_guest: "Continue without account",
     onb_btn_start: "Start Listening",
+    lbl_mix: "Mix",
+    desc_mix_subtitle: "All songs go over into each other",
+    lbl_mix_all_songs: "Mix all songs",
+    lbl_mix_transition: "Transition",
+    lbl_mix_no_transition: "No transition",
+    tip_mix_popover: "Mix transitions",
+    btn_mix_customize_studio: "Customize in Audio Studio",
 };
 
 static DE: Strings = Strings {
@@ -1071,6 +1094,13 @@ static DE: Strings = Strings {
     onb_btn_skip_now: "Erstmal überspringen",
     onb_btn_continue_guest: "Ohne Account fortfahren",
     onb_btn_start: "Loslegen",
+    lbl_mix: "Mix",
+    desc_mix_subtitle: "Alle Songs gehen ineinander über",
+    lbl_mix_all_songs: "Alle Songs mixen",
+    lbl_mix_transition: "Übergang",
+    lbl_mix_no_transition: "Kein Übergang",
+    tip_mix_popover: "Mix-Übergänge",
+    btn_mix_customize_studio: "Im Audio Studio anpassen",
 };
 
 static ES: Strings = Strings {
@@ -1420,6 +1450,13 @@ static ES: Strings = Strings {
     onb_btn_skip_now: "Omitir por ahora",
     onb_btn_continue_guest: "Continuar sin cuenta",
     onb_btn_start: "Empezar a escuchar",
+    lbl_mix: "Mezcla",
+    desc_mix_subtitle: "Todas las canciones se mezclan entre sí",
+    lbl_mix_all_songs: "Mezclar todas las canciones",
+    lbl_mix_transition: "Transición",
+    lbl_mix_no_transition: "Sin transición",
+    tip_mix_popover: "Transiciones de mezcla",
+    btn_mix_customize_studio: "Personalizar en Audio Studio",
 };
 
 static FR: Strings = Strings {
@@ -1769,6 +1806,13 @@ static FR: Strings = Strings {
     onb_btn_skip_now: "Passer pour l'instant",
     onb_btn_continue_guest: "Continuer sans compte",
     onb_btn_start: "Commencer l'écoute",
+    lbl_mix: "Mix",
+    desc_mix_subtitle: "Tous les morceaux s'enchaînent",
+    lbl_mix_all_songs: "Mixer tous les morceaux",
+    lbl_mix_transition: "Transition",
+    lbl_mix_no_transition: "Aucune transition",
+    tip_mix_popover: "Transitions de mix",
+    btn_mix_customize_studio: "Personnaliser dans Audio Studio",
 };
 
 static PT: Strings = Strings {
@@ -2118,6 +2162,13 @@ static PT: Strings = Strings {
     onb_btn_skip_now: "Pular por agora",
     onb_btn_continue_guest: "Continuar sem conta",
     onb_btn_start: "Começar a ouvir",
+    lbl_mix: "Mix",
+    desc_mix_subtitle: "Todas as músicas se conectam entre si",
+    lbl_mix_all_songs: "Mixar todas as músicas",
+    lbl_mix_transition: "Transição",
+    lbl_mix_no_transition: "Sem transição",
+    tip_mix_popover: "Transições de mix",
+    btn_mix_customize_studio: "Personalizar no Audio Studio",
 };
 
 static IT: Strings = Strings {
@@ -2467,6 +2518,13 @@ static IT: Strings = Strings {
     onb_btn_skip_now: "Salta per ora",
     onb_btn_continue_guest: "Continua senza account",
     onb_btn_start: "Inizia ad ascoltare",
+    lbl_mix: "Mix",
+    desc_mix_subtitle: "Tutti i brani si fondono tra loro",
+    lbl_mix_all_songs: "Mixa tutti i brani",
+    lbl_mix_transition: "Transizione",
+    lbl_mix_no_transition: "Nessuna transizione",
+    tip_mix_popover: "Transizioni mix",
+    btn_mix_customize_studio: "Personalizza in Audio Studio",
 };
 
 static PL: Strings = Strings {
@@ -2816,6 +2874,13 @@ static PL: Strings = Strings {
     onb_btn_skip_now: "Pomiń na razie",
     onb_btn_continue_guest: "Kontynuuj bez konta",
     onb_btn_start: "Zacznij słuchać",
+    lbl_mix: "Miks",
+    desc_mix_subtitle: "Wszystkie utwory przechodzą płynnie",
+    lbl_mix_all_songs: "Miksuj wszystkie utwory",
+    lbl_mix_transition: "Przejście",
+    lbl_mix_no_transition: "Brak przejścia",
+    tip_mix_popover: "Przejścia miksu",
+    btn_mix_customize_studio: "Dostosuj w Audio Studio",
 };
 
 static RU: Strings = Strings {
@@ -3165,6 +3230,13 @@ static RU: Strings = Strings {
     onb_btn_skip_now: "Пропустить пока",
     onb_btn_continue_guest: "Продолжить без аккаунта",
     onb_btn_start: "Начать слушать",
+    lbl_mix: "Микс",
+    desc_mix_subtitle: "Все треки плавно переходят друг в друга",
+    lbl_mix_all_songs: "Миксовать все треки",
+    lbl_mix_transition: "Переход",
+    lbl_mix_no_transition: "Без перехода",
+    tip_mix_popover: "Переходы микса",
+    btn_mix_customize_studio: "Настроить в Audio Studio",
 };
 
 static TR: Strings = Strings {
@@ -3514,6 +3586,13 @@ static TR: Strings = Strings {
     onb_btn_skip_now: "Şimdilik atla",
     onb_btn_continue_guest: "Hesapsız devam et",
     onb_btn_start: "Dinlemeye Başla",
+    lbl_mix: "Miks",
+    desc_mix_subtitle: "Tüm şarkılar birbiri içine geçer",
+    lbl_mix_all_songs: "Tüm şarkıları miksle",
+    lbl_mix_transition: "Geçiş",
+    lbl_mix_no_transition: "Geçiş yok",
+    tip_mix_popover: "Miks geçişleri",
+    btn_mix_customize_studio: "Audio Studio'da özelleştir",
 };
 
 static JA: Strings = Strings {
@@ -3863,6 +3942,13 @@ static JA: Strings = Strings {
     onb_btn_skip_now: "今はスキップ",
     onb_btn_continue_guest: "アカウントなしで続ける",
     onb_btn_start: "リスニングを開始",
+    lbl_mix: "ミックス",
+    desc_mix_subtitle: "すべての曲が滑らかにつながります",
+    lbl_mix_all_songs: "すべての曲をミックス",
+    lbl_mix_transition: "トランジション",
+    lbl_mix_no_transition: "トランジションなし",
+    tip_mix_popover: "ミックストランジション",
+    btn_mix_customize_studio: "Audio Studio でカスタマイズ",
 };
 
 pub fn resolve_language(pref: AppLanguage) -> AppLanguage {
@@ -4016,6 +4102,13 @@ mod tests {
                 s.toast_track_blocked,
                 s.toast_loaded_mix_prefix,
                 s.mix_sources_word,
+                s.lbl_mix,
+                s.desc_mix_subtitle,
+                s.lbl_mix_all_songs,
+                s.lbl_mix_transition,
+                s.lbl_mix_no_transition,
+                s.tip_mix_popover,
+                s.btn_mix_customize_studio,
             ];
             for field in checks {
                 assert!(!field.trim().is_empty(), "empty i18n field for {lang:?}");

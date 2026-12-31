@@ -20,10 +20,11 @@ use sc_auth::helper::{InteractiveAuthLauncher, WindowsWebViewHelperLauncher};
 use sc_model::{
     AppLanguage, AppSettings, AutoLevelStats, AutoLevelTarget, BlocklistEntry, BlocklistKind,
     CrossfadeCurve, CrossfadePreset, DjArchetype, DjTalkFrequency, DjVoiceId, DjVoiceModel,
-    DrmPolicy, EqSettings, GlobalHotkeyBindings, HotkeyAction, ListeningSummary, Playlist,
-    RepeatMode, ResolvedResource, SavedEqPreset, SavedMix, SavedMixSource, SavedMixSourceKind,
-    StreamPreference, ThemeMode, TopTrackStat, Track, TrackPlayStats, UserProfile,
-    builtin_crossfade_presets, builtin_eq_presets, parse_clean_track_metadata,
+    DrmPolicy, EqSettings, GlobalHotkeyBindings, HotkeyAction, ListeningSummary,
+    MixTransitionStyle, Playlist, RepeatMode, ResolvedResource, SavedEqPreset, SavedMix,
+    SavedMixSource, SavedMixSourceKind, StreamPreference, ThemeMode, TopTrackStat, Track,
+    TrackPlayStats, TransitionDspFx, UserProfile, builtin_crossfade_presets,
+    builtin_eq_presets, parse_clean_track_metadata,
 };
 use sc_platform::{MediaNowPlaying, PlatformEvent, PlatformHandle};
 use sc_scripts::protocol::{
@@ -38,8 +39,8 @@ use sc_scripts::protocol::{
 use sc_scripts::runtime::{ScriptManagerHandle, install_example_scripts};
 use sc_scripts::server::{CompanionServerExtras, CompanionServerHandle, generate_api_token};
 use sc_shuffle::{
-    DjAnnounceReason, DjChapterKind, DjPromptIntent, DjRadioLibrary, DjRadioSession,
-    DjScriptGenerator, SourceId, TrueShuffleQueue,
+    AutoTransitionContext, DjAnnounceReason, DjChapterKind, DjPromptIntent, DjRadioLibrary,
+    DjRadioSession, DjScriptGenerator, SourceId, TrueShuffleQueue, pick_auto_mix_transition,
 };
 use sc_storage::AppStorage;
 
@@ -581,6 +582,16 @@ pub enum Message {
     VolumeChanged(f32),
     ToggleMute,
     ToggleCrossfade,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ToggleMixPopover,
+    #[cfg_attr(not(test), allow(dead_code))]
+    CloseMixPopover,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ToggleMixAllSongs,
+    #[cfg_attr(not(test), allow(dead_code))]
+    SelectMixTransition(MixTransitionStyle),
+    #[cfg_attr(not(test), allow(dead_code))]
+    OpenStudioFromMixPopover,
 
     // Audio Studio (Phase 5)
     CrossfadeDurationChanged(f32),
@@ -1343,6 +1354,10 @@ pub struct App {
     loaded_artists: std::collections::HashMap<u64, ArtistPageData>,
     loaded_artist_order: VecDeque<u64>,
     output_device_popover_open: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    mix_popover_open: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_auto_mix_transition: Option<MixTransitionStyle>,
     recording_hotkey: Option<HotkeyAction>,
     hotkey_registration_errors: std::collections::HashMap<HotkeyAction, String>,
     last_db_checkpoint: Instant,
@@ -1718,6 +1733,8 @@ impl App {
             loaded_artists: std::collections::HashMap::new(),
             loaded_artist_order: VecDeque::new(),
             output_device_popover_open: false,
+            mix_popover_open: false,
+            last_auto_mix_transition: None,
             recording_hotkey: None,
             hotkey_registration_errors: std::collections::HashMap::new(),
             last_db_checkpoint: Instant::now(),
@@ -2149,6 +2166,7 @@ impl App {
                         }
                         self.context_menu = None;
                         self.error_popover_open = false;
+                        self.mix_popover_open = false;
                         self.main_scroll_y = 0.0;
                         self.queue_scroll_y = 0.0;
                         if self.mini_window.is_none() {
@@ -2584,6 +2602,7 @@ impl App {
                 self.context_menu = None;
                 self.error_popover_open = false;
                 self.output_device_popover_open = false;
+                self.mix_popover_open = false;
                 self.set_dj_chat_open(false);
                 self.profile_menu_open = !self.profile_menu_open;
                 Task::none()
@@ -2831,6 +2850,7 @@ impl App {
                 self.error_popover_open = false;
                 self.profile_menu_open = false;
                 self.output_device_popover_open = false;
+                self.mix_popover_open = false;
                 self.set_dj_chat_open(false);
                 self.context_menu = Some(ContextMenuState {
                     target,
@@ -4307,8 +4327,60 @@ impl App {
             }
             Message::ToggleCrossfade => {
                 self.settings.crossfade_enabled = !self.settings.crossfade_enabled;
+                if self.settings.crossfade_enabled
+                    && self.settings.mix_transition == MixTransitionStyle::None
+                {
+                    self.settings.mix_transition = MixTransitionStyle::Auto;
+                }
                 self.persist_settings();
                 Task::none()
+            }
+            Message::ToggleMixPopover => {
+                self.mix_popover_open = !self.mix_popover_open;
+                if self.mix_popover_open {
+                    self.output_device_popover_open = false;
+                    self.profile_menu_open = false;
+                    self.error_popover_open = false;
+                    self.context_menu = None;
+                    self.set_dj_chat_open(false);
+                }
+                Task::none()
+            }
+            Message::CloseMixPopover => {
+                self.mix_popover_open = false;
+                Task::none()
+            }
+            Message::ToggleMixAllSongs => {
+                if self.is_mix_active() {
+                    self.settings.crossfade_enabled = false;
+                } else {
+                    self.settings.crossfade_enabled = true;
+                    if self.settings.mix_transition == MixTransitionStyle::None {
+                        self.settings.mix_transition = MixTransitionStyle::Auto;
+                    }
+                }
+                self.persist_settings();
+                self.push_script_state_and_event(None);
+                Task::none()
+            }
+            Message::SelectMixTransition(style) => {
+                self.settings.mix_transition = style;
+                self.last_auto_mix_transition = None;
+                if style == MixTransitionStyle::None {
+                    self.settings.crossfade_enabled = false;
+                } else {
+                    self.settings.crossfade_enabled = true;
+                    if style != MixTransitionStyle::Auto {
+                        self.settings.crossfade_curve = style.default_curve();
+                    }
+                }
+                self.persist_settings();
+                self.push_script_state_and_event(None);
+                Task::none()
+            }
+            Message::OpenStudioFromMixPopover => {
+                self.mix_popover_open = false;
+                self.navigate_to(ActiveNav::Studio, true)
             }
             Message::CrossfadeDurationChanged(secs) => {
                 self.settings.crossfade_duration_secs = secs.clamp(1.0, 15.0);
@@ -4629,6 +4701,7 @@ impl App {
                 self.error_popover_open = false;
                 self.profile_menu_open = false;
                 self.output_device_popover_open = false;
+                self.mix_popover_open = false;
                 let open = !self.dj_chat_open;
                 self.set_dj_chat_open(open);
                 if open {
@@ -5577,6 +5650,7 @@ impl App {
                 self.error_popover_open = false;
                 self.profile_menu_open = false;
                 self.output_device_popover_open = false;
+                self.mix_popover_open = false;
                 self.fullscreen_now_playing = false;
                 self.set_dj_chat_open(false);
                 let nav_task = self.navigate_to(ActiveNav::Artist { id, name }, true);
@@ -5654,6 +5728,7 @@ impl App {
                 self.error_popover_open = false;
                 self.profile_menu_open = false;
                 self.output_device_popover_open = false;
+                self.mix_popover_open = false;
                 let msg = self.tr().toast_radio_loading;
                 self.show_toast(msg);
                 let seed_id = seed.id;
@@ -5732,6 +5807,7 @@ impl App {
                 self.context_menu = None;
                 self.error_popover_open = false;
                 self.profile_menu_open = false;
+                self.mix_popover_open = false;
                 self.set_dj_chat_open(false);
                 self.output_device_popover_open = !self.output_device_popover_open;
                 if self.output_device_popover_open {
@@ -5950,6 +6026,10 @@ impl App {
                 }
                 if self.output_device_popover_open {
                     self.output_device_popover_open = false;
+                    return Task::none();
+                }
+                if self.mix_popover_open {
+                    self.mix_popover_open = false;
                     return Task::none();
                 }
                 if self.context_menu.take().is_some() {
@@ -6287,6 +6367,7 @@ impl App {
                 self.context_menu = None;
                 self.profile_menu_open = false;
                 self.output_device_popover_open = false;
+                self.mix_popover_open = false;
                 self.set_dj_chat_open(false);
                 self.error_popover_open = !self.error_popover_open;
                 Task::none()
@@ -6975,6 +7056,7 @@ impl App {
         self.loaded_artists.clear();
         self.loaded_artist_order.clear();
         self.output_device_popover_open = false;
+        self.mix_popover_open = false;
         self.stop_hotkey_recording();
         self.script_loading_playlists.clear();
         self.pending_mix_playlists.clear();
@@ -7124,6 +7206,64 @@ impl App {
                 track.map(|t| t.id),
                 is_preview,
             ));
+        }
+    }
+
+    fn is_mix_active(&self) -> bool {
+        self.settings.crossfade_enabled && self.settings.mix_transition.is_enabled_style()
+    }
+
+    fn is_upcoming_dj_chapter_boundary(&self, next_id: u64) -> bool {
+        if !self.dj_radio.is_active() {
+            return false;
+        }
+        self.dj_radio
+            .next_chapter()
+            .and_then(|c| c.tracks.first())
+            .is_some_and(|t| t.id == next_id)
+            || self
+                .dj_radio
+                .current_chapter()
+                .is_some_and(|c| self.dj_radio.current_track_pos() + 1 >= c.tracks.len())
+    }
+
+    fn resolve_transition_for_pair(
+        &self,
+        outgoing: &Track,
+        incoming: &Track,
+        dj_chapter_changed: bool,
+        dj_voice_announcing: bool,
+    ) -> Option<(MixTransitionStyle, f32, CrossfadeCurve, TransitionDspFx)> {
+        if !self.is_mix_active() {
+            return None;
+        }
+        if self.settings.mix_transition == MixTransitionStyle::Auto {
+            let chapter_key = self.dj_radio.current_chapter().map(|c| c.kind.key());
+            let ctx = AutoTransitionContext {
+                outgoing,
+                incoming,
+                dj_radio_active: self.dj_radio.is_active(),
+                dj_chapter_changed,
+                dj_archetype: self
+                    .dj_radio
+                    .current_chapter()
+                    .map(|c| c.kind.archetype())
+                    .or(Some(self.settings.dj_archetype)),
+                dj_chapter_kind_key: chapter_key.as_deref(),
+                dj_voice_announcing,
+            };
+            let resolved = pick_auto_mix_transition(&ctx);
+            let eff_base = resolved.effective_duration_secs(self.settings.crossfade_duration_secs);
+            Some((resolved, eff_base, resolved.default_curve(), resolved.dsp_fx()))
+        } else {
+            let resolved = self.settings.mix_transition;
+            let eff_base = resolved.effective_duration_secs(self.settings.crossfade_duration_secs);
+            Some((
+                resolved,
+                eff_base,
+                self.settings.crossfade_curve.clone(),
+                resolved.dsp_fx(),
+            ))
         }
     }
 
@@ -10026,13 +10166,26 @@ impl App {
             }
         }
 
+        let preview_transition = peeked_next.as_ref().and_then(|n| {
+            let looping_same = self.settings.repeat_mode == RepeatMode::One && track.id == n.id;
+            self.resolve_transition_for_pair(
+                &track,
+                n,
+                self.is_upcoming_dj_chapter_boundary(n.id),
+                self.settings.dj_voice_enabled && !looping_same,
+            )
+        });
+        let configured_xfade = preview_transition
+            .as_ref()
+            .map(|(_, dur, _, _)| *dur)
+            .unwrap_or(self.settings.crossfade_duration_secs);
         let eff_xfade = varispeed_crossfade_check(
-            self.settings.crossfade_duration_secs,
+            configured_xfade,
             remaining,
             dur_secs,
             self.settings.playback_speed,
         );
-        if self.settings.crossfade_enabled
+        if self.is_mix_active()
             && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
             && has_dur
             && next_matches_standby
@@ -10046,6 +10199,14 @@ impl App {
             };
             let looping_same =
                 self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
+            let resolved_tx = preview_transition.or_else(|| {
+                self.resolve_transition_for_pair(
+                    &track,
+                    &next,
+                    self.is_upcoming_dj_chapter_boundary(next.id),
+                    self.settings.dj_voice_enabled && !looping_same,
+                )
+            });
             self.emit_track_ended_if_needed(true, false);
             self.persist_queue();
             if !looping_same {
@@ -10057,12 +10218,21 @@ impl App {
                     .as_ref()
                     .is_some_and(|e| e.has_standby_decoder())
             {
-                let curve = self.settings.crossfade_curve.clone();
+                let (resolved_style, curve, fx) = resolved_tx
+                    .map(|(style, _, curve, fx)| (style, curve, fx))
+                    .unwrap_or_else(|| {
+                        let style = self.settings.mix_transition;
+                        (style, self.settings.crossfade_curve.clone(), style.dsp_fx())
+                    });
                 if let Some(engine) = self.engine.as_mut() {
                     let tel = engine.telemetry();
                     let baseline_xfades = tel.crossfades_completed;
                     let baseline_rejected = tel.standby_rejected;
-                    if engine.start_crossfade(eff_dur, curve).is_ok() {
+                    if engine.start_crossfade_with_fx(eff_dur, curve, fx).is_ok() {
+                        if self.settings.mix_transition == MixTransitionStyle::Auto && !looping_same
+                        {
+                            self.last_auto_mix_transition = Some(resolved_style);
+                        }
                         self.swap_baseline_xfades = Some(baseline_xfades);
                         self.swap_baseline_preempts = None;
                         self.swap_baseline_rejected = Some(baseline_rejected);
@@ -10072,7 +10242,7 @@ impl App {
                 }
             }
             return Task::batch([sync_task, self.start_playing_track(next)]);
-        } else if self.settings.crossfade_enabled
+        } else if self.is_mix_active()
             && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
             && has_dur
             && next_is_cued_drm
@@ -10088,6 +10258,14 @@ impl App {
             };
             let looping_same =
                 self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
+            let resolved_tx = preview_transition.or_else(|| {
+                self.resolve_transition_for_pair(
+                    &track,
+                    &next,
+                    self.is_upcoming_dj_chapter_boundary(next.id),
+                    self.settings.dj_voice_enabled && !looping_same,
+                )
+            });
             self.emit_track_ended_if_needed(true, false);
             self.persist_queue();
             if !looping_same {
@@ -10098,7 +10276,17 @@ impl App {
                 && self.drm_deck.is_running()
                 && let Some(cue_gen) = expected_cue_gen
             {
-                let curve = self.settings.crossfade_curve.clone();
+                let (resolved_style, curve) = resolved_tx
+                    .map(|(style, _, curve, _)| (style, curve))
+                    .unwrap_or_else(|| {
+                        (
+                            self.settings.mix_transition,
+                            self.settings.crossfade_curve.clone(),
+                        )
+                    });
+                if self.settings.mix_transition == MixTransitionStyle::Auto && !looping_same {
+                    self.last_auto_mix_transition = Some(resolved_style);
+                }
                 if let Some(engine) = self.engine.as_mut()
                     && let Err(err) = engine.start_fade_out(eff_dur, curve.clone())
                 {
@@ -14233,6 +14421,7 @@ impl App {
     fn navigate_to(&mut self, nav: ActiveNav, record_history: bool) -> Task<Message> {
         self.stop_hotkey_recording();
         self.output_device_popover_open = false;
+        self.mix_popover_open = false;
         if nav == ActiveNav::DjRadio {
             self.context_menu = None;
             self.error_popover_open = false;
@@ -25817,6 +26006,8 @@ mod tests {
             loaded_artists: std::collections::HashMap::new(),
             loaded_artist_order: VecDeque::new(),
             output_device_popover_open: false,
+            mix_popover_open: false,
+            last_auto_mix_transition: None,
             recording_hotkey: None,
             hotkey_registration_errors: std::collections::HashMap::new(),
             last_db_checkpoint: Instant::now(),
@@ -27499,5 +27690,227 @@ mod tests {
         assert!(app.search_results.is_empty());
         assert!(app.last_main_art_window.is_none());
         assert!(app.last_queue_art_window.is_none());
+    }
+
+    #[test]
+    fn mix_toggle_all_songs_and_select_transition_sync() {
+        let mut app = test_app();
+        assert!(app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(app.is_mix_active());
+
+        // ToggleMixAllSongs turns off crossfade while keeping style.
+        let _ = app.update(Message::ToggleMixAllSongs);
+        assert!(!app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(!app.is_mix_active());
+
+        // ToggleMixAllSongs turns crossfade back on.
+        let _ = app.update(Message::ToggleMixAllSongs);
+        assert!(app.settings.crossfade_enabled);
+        assert!(app.is_mix_active());
+
+        // SelectMixTransition(None) disables crossfade and clears last auto transition.
+        app.last_auto_mix_transition = Some(MixTransitionStyle::Surge);
+        let _ = app.update(Message::SelectMixTransition(MixTransitionStyle::None));
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::None);
+        assert!(!app.settings.crossfade_enabled);
+        assert!(!app.is_mix_active());
+        assert_eq!(app.last_auto_mix_transition, None);
+
+        // ToggleMixAllSongs from None switches back to Auto and enables crossfade.
+        let _ = app.update(Message::ToggleMixAllSongs);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(app.settings.crossfade_enabled);
+        assert!(app.is_mix_active());
+
+        // SelectMixTransition(Blend) enables crossfade and applies Blend default curve.
+        app.last_auto_mix_transition = Some(MixTransitionStyle::Melt);
+        app.settings.crossfade_enabled = false;
+        let _ = app.update(Message::SelectMixTransition(MixTransitionStyle::Blend));
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Blend);
+        assert!(app.settings.crossfade_enabled);
+        assert_eq!(
+            app.settings.crossfade_curve,
+            MixTransitionStyle::Blend.default_curve()
+        );
+        assert_eq!(app.last_auto_mix_transition, None);
+
+        // SelectMixTransition(Auto) preserves custom curve and clears last auto transition.
+        app.last_auto_mix_transition = Some(MixTransitionStyle::Rise);
+        let _ = app.update(Message::SelectMixTransition(MixTransitionStyle::Auto));
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(app.settings.crossfade_enabled);
+        assert_eq!(
+            app.settings.crossfade_curve,
+            MixTransitionStyle::Blend.default_curve()
+        );
+        assert_eq!(app.last_auto_mix_transition, None);
+    }
+
+    #[test]
+    fn toggle_crossfade_syncs_when_mix_transition_is_none() {
+        let mut app = test_app();
+        app.settings.mix_transition = MixTransitionStyle::None;
+        app.settings.crossfade_enabled = false;
+
+        let _ = app.update(Message::ToggleCrossfade);
+        assert!(app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(app.is_mix_active());
+
+        let _ = app.update(Message::ToggleCrossfade);
+        assert!(!app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(!app.is_mix_active());
+    }
+
+    #[test]
+    fn resolve_transition_for_pair_respects_dj_radio_chapter_boundary() {
+        let mut app = test_app();
+        app.settings.crossfade_enabled = true;
+        app.settings.crossfade_duration_secs = 4.0;
+        app.settings.mix_transition = MixTransitionStyle::Auto;
+        app.settings.dj_voice_enabled = false;
+
+        let t1 = test_track(1, 180_000);
+        let t2 = test_track(2, 180_000);
+        let t3 = test_track(3, 180_000);
+        let t4 = test_track(4, 180_000);
+        let t5 = test_track(5, 180_000);
+        let t6 = test_track(6, 180_000);
+        app.likes = vec![
+            t1.clone(),
+            t2.clone(),
+            t3.clone(),
+            t4.clone(),
+            t5.clone(),
+            t6.clone(),
+        ];
+        for id in 1..=6 {
+            app.dj_play_stats_cache.insert(
+                id,
+                TrackPlayStats {
+                    track_id: id,
+                    play_count: 10 - id,
+                    total_played_ms: 180_000,
+                    last_played_at: 1_700_000_000,
+                },
+            );
+        }
+
+        let lib = DjRadioLibrary {
+            likes: &app.likes,
+            feed: &[],
+            playlist_tracks: &[],
+            discovery_pool: &[],
+            genre_discovery: &app.dj_genre_discovery,
+            prompt_discovery: &app.dj_prompt_discovery,
+            discovery_seed: None,
+            play_stats: &app.dj_play_stats_cache,
+            blocked_tracks: app.queue.blocked_tracks(),
+            blocked_artists: app.queue.blocked_artists(),
+            drm_policy: app.effective_shuffle_drm_policy(),
+            include_discovery: false,
+        };
+        assert!(
+            app.dj_radio
+                .start_or_switch(&lib, Some(DjChapterKind::HeavyRotation), 12)
+                .is_some()
+        );
+        assert!(app.dj_radio.is_active());
+
+        // HeavyRotation chapter boundary resolves to Surge with HighPassSurge DSP FX.
+        let resolved = app
+            .resolve_transition_for_pair(&t1, &t2, true, false)
+            .expect("expected active mix transition");
+        assert_eq!(resolved.0, MixTransitionStyle::Surge);
+        assert_eq!(resolved.3, TransitionDspFx::HighPassSurge);
+        assert!(
+            (resolved.1 - MixTransitionStyle::Surge.effective_duration_secs(4.0)).abs() < 1e-6
+        );
+        assert_eq!(resolved.2, MixTransitionStyle::Surge.default_curve());
+
+        // Next chapter first track triggers is_upcoming_dj_chapter_boundary when present.
+        if let Some(next_ch_first) = app.dj_radio.next_chapter().and_then(|c| c.tracks.first()) {
+            assert!(app.is_upcoming_dj_chapter_boundary(next_ch_first.id));
+        }
+
+        // Inactive mix returns None.
+        app.settings.mix_transition = MixTransitionStyle::None;
+        assert!(app.resolve_transition_for_pair(&t1, &t2, true, false).is_none());
+
+        // Explicit manual style uses configured crossfade_curve and style DSP FX.
+        app.settings.mix_transition = MixTransitionStyle::Melt;
+        app.settings.crossfade_curve = CrossfadeCurve::Clean;
+        let manual = app
+            .resolve_transition_for_pair(&t1, &t2, true, false)
+            .expect("expected manual mix transition");
+        assert_eq!(manual.0, MixTransitionStyle::Melt);
+        assert_eq!(manual.2, CrossfadeCurve::Clean);
+        assert_eq!(manual.3, TransitionDspFx::LowPassMelt);
+    }
+
+    #[test]
+    fn mix_popover_mutual_exclusion_and_navigation() {
+        let mut app = test_app();
+        assert!(!app.mix_popover_open);
+
+        // Opening mix popover closes other popovers and DJ chat.
+        app.output_device_popover_open = true;
+        app.profile_menu_open = true;
+        app.error_popover_open = true;
+        app.set_dj_chat_open(true);
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        assert!(!app.output_device_popover_open);
+        assert!(!app.profile_menu_open);
+        assert!(!app.error_popover_open);
+        assert!(!app.dj_chat_open);
+
+        // Opening output device popover closes mix popover.
+        let _ = app.update(Message::ToggleOutputDevicePopover);
+        assert!(app.output_device_popover_open);
+        assert!(!app.mix_popover_open);
+
+        // Opening profile menu closes mix popover.
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        let _ = app.update(Message::ToggleProfileMenu);
+        assert!(app.profile_menu_open);
+        assert!(!app.mix_popover_open);
+
+        // Opening error popover closes mix popover.
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        let _ = app.update(Message::ToggleErrorPopover);
+        assert!(app.error_popover_open);
+        assert!(!app.mix_popover_open);
+
+        // Opening DJ chat closes mix popover.
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        let _ = app.update(Message::ToggleDjChat);
+        assert!(app.dj_chat_open);
+        assert!(!app.mix_popover_open);
+
+        // Esc closes mix popover.
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        let _ = app.update(Message::ClearQueueSearchOrNotice);
+        assert!(!app.mix_popover_open);
+
+        // CloseMixPopover closes it directly.
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        let _ = app.update(Message::CloseMixPopover);
+        assert!(!app.mix_popover_open);
+
+        // OpenStudioFromMixPopover closes popover and navigates to Studio.
+        let _ = app.update(Message::ToggleMixPopover);
+        assert!(app.mix_popover_open);
+        let _ = app.update(Message::OpenStudioFromMixPopover);
+        assert!(!app.mix_popover_open);
+        assert_eq!(app.active_nav, ActiveNav::Studio);
     }
 }
