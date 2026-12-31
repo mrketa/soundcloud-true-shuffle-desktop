@@ -44,7 +44,7 @@ use sc_shuffle::{
 };
 use sc_storage::AppStorage;
 
-use crate::anim::{EaseCurve, EasedValue, ease_out_back, ease_out_cubic};
+use crate::anim::{EaseCurve, EasedColor, EasedValue, ease_out_back, ease_out_cubic};
 use crate::artwork::{
     ArtworkMemoryCache, DecodedThumbRgba, artwork_fallback_urls, decode_artwork_and_color,
     is_valid_image_bytes, large_artwork_url, thumbnail_url,
@@ -1501,6 +1501,24 @@ pub struct App {
     queue_tab_anim: EasedValue,
     xfade_save_anim: EasedValue,
     eq_save_anim: EasedValue,
+    fs_lyrics_split_anim: EasedValue,
+    closing_lyrics_data: Option<ScriptTrackEnrichment>,
+    closing_lyrics_active_idx: Option<usize>,
+    lyric_focus_anim: EasedValue,
+    lyrics_prev_active_idx: Option<usize>,
+    lyrics_panel_scroll_anim: EasedValue,
+    lyrics_fs_scroll_anim: EasedValue,
+    fs_ambient_color: EasedColor,
+    hero_ambient_color: EasedColor,
+    track_change_anim: EasedValue,
+    track_change_dir: f32,
+    play_state_anim: EasedValue,
+    mix_save_anim: EasedValue,
+    playback_notice_anim: EasedValue,
+    closing_playback_notice: Option<PlaybackNotice>,
+    shuffle_dot_anim: EasedValue,
+    repeat_dot_anim: EasedValue,
+    mix_dot_anim: EasedValue,
     app_started_at: Instant,
     anim_now: Instant,
 
@@ -1696,6 +1714,17 @@ impl App {
         let initial_script_eq = compute_script_eq_info(&settings);
         let initial_script_crossfade = compute_script_crossfade_info(&settings, None, None);
         let initial_script_auto_level = settings.auto_level_enabled;
+        let initial_repeat_dot = if settings.repeat_mode != RepeatMode::Off {
+            1.0
+        } else {
+            0.0
+        };
+        let initial_mix_dot =
+            if settings.crossfade_enabled && settings.mix_transition != MixTransitionStyle::None {
+                1.0
+            } else {
+                0.0
+            };
         let (persist_tx, persist_handle) = spawn_persist_writer(&storage);
 
         let mut app = Self {
@@ -1885,6 +1914,32 @@ impl App {
             queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
             xfade_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             eq_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
+            fs_lyrics_split_anim: EasedValue::with_curve(0.0, 420, EaseCurve::InOutCubic),
+            closing_lyrics_data: None,
+            closing_lyrics_active_idx: None,
+            lyric_focus_anim: EasedValue::with_curve(1.0, 240, EaseCurve::QuintOut),
+            lyrics_prev_active_idx: None,
+            lyrics_panel_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
+            lyrics_fs_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
+            fs_ambient_color: EasedColor::new(520),
+            hero_ambient_color: EasedColor::new(480),
+            track_change_anim: EasedValue::with_curve(1.0, 260, EaseCurve::ExpoOut),
+            track_change_dir: 1.0,
+            play_state_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            mix_save_anim: EasedValue::with_curve(0.0, 165, EaseCurve::QuintOut),
+            playback_notice_anim: EasedValue::with_curve(0.0, 200, EaseCurve::QuintOut),
+            closing_playback_notice: None,
+            shuffle_dot_anim: EasedValue::with_curve(1.0, 170, EaseCurve::SpringBack),
+            repeat_dot_anim: EasedValue::with_curve(
+                initial_repeat_dot,
+                170,
+                EaseCurve::SpringBack,
+            ),
+            mix_dot_anim: EasedValue::with_curve(
+                initial_mix_dot,
+                170,
+                EaseCurve::SpringBack,
+            ),
             app_started_at: Instant::now(),
             anim_now: Instant::now(),
             script_manager,
@@ -2021,6 +2076,7 @@ impl App {
     fn set_mix_popover_open(&mut self, open: bool) {
         self.mix_popover_open = open;
         self.mix_popover_anim.set_target(if open { 1.0 } else { 0.0 });
+        self.sync_indicator_dots();
     }
 
     fn set_output_device_popover_open(&mut self, open: bool) {
@@ -2076,6 +2132,154 @@ impl App {
         self.eq_save_anim.set_target(if open { 1.0 } else { 0.0 });
     }
 
+    fn set_mix_save_row_open(&mut self, open: bool) {
+        self.mix_save_row_open = open;
+        self.mix_save_anim.set_target(if open { 1.0 } else { 0.0 });
+    }
+
+    fn set_playback_notice(&mut self, notice: Option<PlaybackNotice>) {
+        match notice {
+            Some(n) => {
+                self.closing_playback_notice = None;
+                self.playback_notice = Some(n);
+                self.playback_notice_anim.set_target(1.0);
+            }
+            None => {
+                if let Some(old) = self.playback_notice.take() {
+                    self.closing_playback_notice = Some(old);
+                    self.playback_notice_anim.set_target(0.0);
+                }
+            }
+        }
+    }
+
+    fn has_displayable_lyrics_data(data: &ScriptTrackEnrichment) -> bool {
+        !data.instrumental
+            && (!data.synced_lyrics.is_empty()
+                || data
+                    .plain_lyrics
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    fn fullscreen_has_displayable_lyrics(&self) -> bool {
+        self.fullscreen_show_lyrics
+            && self
+                .current_track
+                .as_ref()
+                .is_some_and(|tr| self.lyrics_track_id == Some(tr.id))
+            && self
+                .lyrics_data
+                .as_ref()
+                .is_some_and(Self::has_displayable_lyrics_data)
+    }
+
+    fn retain_closing_lyrics_if_visible(&mut self) {
+        if self.fullscreen_now_playing
+            && self.fs_lyrics_split_anim.value() > 0.02
+            && let Some(prev) = self.lyrics_data.clone()
+            && Self::has_displayable_lyrics_data(&prev)
+        {
+            self.closing_lyrics_data = Some(prev);
+            self.closing_lyrics_active_idx = self.lyrics_last_active_idx;
+        }
+    }
+
+    fn sync_fullscreen_lyrics_split(&mut self) {
+        let want_split = self.fullscreen_has_displayable_lyrics();
+        self.fs_lyrics_split_anim
+            .set_target(if want_split { 1.0 } else { 0.0 });
+        if want_split {
+            self.closing_lyrics_data = None;
+            self.closing_lyrics_active_idx = None;
+        }
+    }
+
+    fn current_track_dominant_color(&self) -> Option<[u8; 3]> {
+        self.current_track.as_ref().and_then(|track| {
+            track.effective_artwork_url().and_then(|raw| {
+                self.artwork_cache
+                    .dominant_color(&large_artwork_url(raw))
+                    .or_else(|| self.artwork_cache.dominant_color(&thumbnail_url(raw)))
+            })
+        })
+    }
+
+    fn main_hero_dominant_color(&self) -> Option<[u8; 3]> {
+        if self.active_nav == ActiveNav::Likes {
+            let c = theme::palette(self.settings.theme).likes_grad.0;
+            return Some([
+                (c.r * 255.0) as u8,
+                (c.g * 255.0) as u8,
+                (c.b * 255.0) as u8,
+            ]);
+        }
+        let hero_art_url = match &self.active_nav {
+            ActiveNav::Playlist(pid) => self
+                .playlists
+                .iter()
+                .find(|p| p.id == *pid)
+                .and_then(|p| playlist_cover_url(p, self.loaded_playlists.get(pid)))
+                .or_else(|| {
+                    self.loaded_playlists
+                        .get(pid)
+                        .and_then(|p| playlist_cover_url(p, None))
+                }),
+            ActiveNav::Artist { id, .. } => self
+                .loaded_artists
+                .get(id)
+                .and_then(|a| a.profile.avatar_url.as_deref()),
+            ActiveNav::Feed => self.feed.first().and_then(|t| t.effective_artwork_url()),
+            ActiveNav::Search => self
+                .search_results
+                .first()
+                .and_then(|t| t.effective_artwork_url()),
+            ActiveNav::PasteUrl => self
+                .resolved_tracks
+                .first()
+                .and_then(|t| t.effective_artwork_url()),
+            _ => None,
+        };
+        hero_art_url.and_then(|raw| {
+            self.artwork_cache
+                .dominant_color(&large_artwork_url(raw))
+                .or_else(|| self.artwork_cache.dominant_color(&thumbnail_url(raw)))
+        })
+    }
+
+    fn sync_ambient_colors(&mut self) {
+        self.fs_ambient_color
+            .set_target(self.current_track_dominant_color());
+        self.hero_ambient_color
+            .set_target(self.main_hero_dominant_color());
+    }
+
+    fn trigger_track_change_motion(&mut self, dir: f32) {
+        self.track_change_dir = if dir < 0.0 { -1.0 } else { 1.0 };
+        self.track_change_anim.reset_and_animate(0.0, 1.0);
+        self.sync_ambient_colors();
+        self.sync_fullscreen_lyrics_split();
+    }
+
+    fn sync_indicator_dots(&mut self) {
+        self.shuffle_dot_anim
+            .set_target(if self.queue.shuffle_enabled() { 1.0 } else { 0.0 });
+        self.repeat_dot_anim
+            .set_target(if self.settings.repeat_mode != RepeatMode::Off {
+                1.0
+            } else {
+                0.0
+            });
+        self.mix_dot_anim
+            .set_target(if self.is_mix_active() || self.mix_popover_open {
+                1.0
+            } else {
+                0.0
+            });
+        self.play_state_anim
+            .set_target(if self.is_playing() { 1.0 } else { 0.0 });
+    }
+
     #[cfg(test)]
     fn close_all_popouts(&mut self) {
         self.set_mix_popover_open(false);
@@ -2114,6 +2318,37 @@ impl App {
         self.xfade_save_anim.snap(0.0);
         self.eq_save_open = false;
         self.eq_save_anim.snap(0.0);
+        self.fs_lyrics_split_anim.snap(0.0);
+        self.closing_lyrics_data = None;
+        self.closing_lyrics_active_idx = None;
+        self.lyric_focus_anim.snap(1.0);
+        self.lyrics_prev_active_idx = None;
+        let p_scroll = self.lyrics_panel_scroll_anim.value();
+        self.lyrics_panel_scroll_anim.snap(p_scroll);
+        let fs_scroll = self.lyrics_fs_scroll_anim.value();
+        self.lyrics_fs_scroll_anim.snap(fs_scroll);
+        self.fs_ambient_color
+            .snap(self.current_track_dominant_color());
+        self.hero_ambient_color
+            .snap(self.main_hero_dominant_color());
+        self.track_change_anim.snap(1.0);
+        self.play_state_anim
+            .snap(if self.is_playing() { 1.0 } else { 0.0 });
+        self.mix_save_row_open = false;
+        self.mix_save_anim.snap(0.0);
+        self.closing_playback_notice = None;
+        self.playback_notice_anim
+            .snap(if self.playback_notice.is_some() { 1.0 } else { 0.0 });
+        self.shuffle_dot_anim
+            .snap(if self.queue.shuffle_enabled() { 1.0 } else { 0.0 });
+        self.repeat_dot_anim
+            .snap(if self.settings.repeat_mode != RepeatMode::Off {
+                1.0
+            } else {
+                0.0
+            });
+        self.mix_dot_anim
+            .snap(if self.is_mix_active() { 1.0 } else { 0.0 });
     }
 
     fn is_dj_typing(&self) -> bool {
@@ -2163,6 +2398,19 @@ impl App {
             || self.queue_tab_anim.is_active()
             || self.xfade_save_anim.is_active()
             || self.eq_save_anim.is_active()
+            || self.fs_lyrics_split_anim.is_active()
+            || self.lyric_focus_anim.is_active()
+            || self.lyrics_panel_scroll_anim.is_active()
+            || self.lyrics_fs_scroll_anim.is_active()
+            || self.fs_ambient_color.is_active()
+            || self.hero_ambient_color.is_active()
+            || self.track_change_anim.is_active()
+            || self.play_state_anim.is_active()
+            || self.mix_save_anim.is_active()
+            || self.playback_notice_anim.is_active()
+            || self.shuffle_dot_anim.is_active()
+            || self.repeat_dot_anim.is_active()
+            || self.mix_dot_anim.is_active()
             || ((self.dj_chat_open || self.dj_chat_anim.value() > 0.03)
                 && (self.has_animating_dj_bubbles()
                     || self.is_dj_typing()
@@ -2264,7 +2512,50 @@ impl App {
                 self.queue_tab_anim.tick(now);
                 self.xfade_save_anim.tick(now);
                 self.eq_save_anim.tick(now);
-                Task::none()
+                self.fs_lyrics_split_anim.tick(now);
+                if !self.fullscreen_has_displayable_lyrics()
+                    && self.fs_lyrics_split_anim.value() <= 0.02
+                {
+                    self.closing_lyrics_data = None;
+                    self.closing_lyrics_active_idx = None;
+                }
+                self.lyric_focus_anim.tick(now);
+                self.fs_ambient_color.tick(now);
+                self.hero_ambient_color.tick(now);
+                self.track_change_anim.tick(now);
+                self.play_state_anim.tick(now);
+                self.mix_save_anim.tick(now);
+                self.playback_notice_anim.tick(now);
+                if self.playback_notice.is_none() && self.playback_notice_anim.value() <= 0.02 {
+                    self.closing_playback_notice = None;
+                }
+                self.shuffle_dot_anim.tick(now);
+                self.repeat_dot_anim.tick(now);
+                self.mix_dot_anim.tick(now);
+                let mut scroll_tasks = Vec::new();
+                if self.lyrics_panel_scroll_anim.is_active() {
+                    let _ = self.lyrics_panel_scroll_anim.tick(now);
+                    let y = self.lyrics_panel_scroll_anim.value().max(0.0);
+                    self.lyrics_last_auto_scroll_panel = Some((y, now));
+                    scroll_tasks.push(iced::widget::operation::scroll_to(
+                        lyrics_scroll_id(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
+                    ));
+                }
+                if self.lyrics_fs_scroll_anim.is_active() {
+                    let _ = self.lyrics_fs_scroll_anim.tick(now);
+                    let y = self.lyrics_fs_scroll_anim.value().max(0.0);
+                    self.lyrics_last_auto_scroll_fs = Some((y, now));
+                    scroll_tasks.push(iced::widget::operation::scroll_to(
+                        fullscreen_lyrics_scroll_id(),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
+                    ));
+                }
+                if scroll_tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(scroll_tasks)
+                }
             }
             Message::MainWindowOpened(id) => {
                 self.main_window = Some(id);
@@ -3497,11 +3788,13 @@ impl App {
                 self.consecutive_playback_errors = 0;
                 if let Some(track) = self.queue.go_prev().cloned() {
                     self.persist_queue();
+                    self.track_change_dir = -1.0;
                     return self.start_playing_track(track);
                 }
                 Task::none()
             }
             Message::NextPressed => {
+                self.track_change_dir = 1.0;
                 self.cancel_dj_voice_overlay();
                 self.consecutive_playback_errors = 0;
                 if self.dj_radio.is_active() {
@@ -3882,7 +4175,7 @@ impl App {
                 )
             }
             Message::DismissPlaybackNotice => {
-                self.playback_notice = None;
+                self.set_playback_notice(None);
                 Task::none()
             }
             Message::RetryTrack(track) => {
@@ -3920,6 +4213,9 @@ impl App {
                     decoded_thumb,
                     dominant_color,
                 );
+                if dominant_color.is_some() {
+                    self.sync_ambient_colors();
+                }
                 Task::none()
             }
             Message::LyricsLoaded { track_id, result } => {
@@ -3927,22 +4223,31 @@ impl App {
                     self.lyrics_loading = false;
                     if self.current_track.as_ref().is_some_and(|t| t.id == track_id) {
                         self.lyrics_last_active_idx = None;
+                        self.lyrics_prev_active_idx = None;
                         match result {
                             Ok(data) => {
+                                if !Self::has_displayable_lyrics_data(&data) {
+                                    self.retain_closing_lyrics_if_visible();
+                                }
                                 self.lyrics_data = Some(data);
                                 self.lyrics_error = None;
                             }
                             Err(err) => {
+                                self.retain_closing_lyrics_if_visible();
                                 self.lyrics_data = None;
                                 self.lyrics_error = Some(err);
                             }
                         }
+                        self.sync_fullscreen_lyrics_split();
                         return self.tick_lyrics_autoscroll();
                     }
+                    self.retain_closing_lyrics_if_visible();
                     self.lyrics_track_id = None;
                     self.lyrics_data = None;
                     self.lyrics_error = None;
                     self.lyrics_last_active_idx = None;
+                    self.lyrics_prev_active_idx = None;
+                    self.sync_fullscreen_lyrics_split();
                 }
                 Task::none()
             }
@@ -3956,13 +4261,25 @@ impl App {
                 } else {
                     self.lyrics_last_auto_scroll_panel
                 };
+                let scroll_anim = if fullscreen {
+                    &mut self.lyrics_fs_scroll_anim
+                } else {
+                    &mut self.lyrics_panel_scroll_anim
+                };
                 let clamped_max = max_scroll.max(0.0);
-                let is_auto = last_auto.is_some_and(|(auto_y, at)| {
-                    at.elapsed() <= Duration::from_millis(350)
-                        && ((y - auto_y).abs() <= 2.5
-                            || (auto_y >= clamped_max && (y - clamped_max).abs() <= 2.5))
-                });
+                let in_anim_range = scroll_anim.is_active() && {
+                    let lo = scroll_anim.from().min(scroll_anim.target()).min(clamped_max) - 4.0;
+                    let hi = scroll_anim.from().max(scroll_anim.target()).min(clamped_max) + 4.0;
+                    y >= lo && y <= hi
+                };
+                let is_auto = in_anim_range
+                    || last_auto.is_some_and(|(auto_y, at)| {
+                        at.elapsed() <= Duration::from_millis(350)
+                            && ((y - auto_y).abs() <= 2.5
+                                || (auto_y >= clamped_max && (y - clamped_max).abs() <= 2.5))
+                    });
                 if !is_auto {
+                    scroll_anim.snap(y);
                     self.lyrics_manual_scroll_until = Some(Instant::now() + Duration::from_secs(4));
                 }
                 Task::none()
@@ -4017,6 +4334,9 @@ impl App {
                 }
                 self.set_fullscreen_now_playing(!self.fullscreen_now_playing);
                 self.lyrics_last_active_idx = None;
+                self.lyrics_prev_active_idx = None;
+                self.sync_ambient_colors();
+                self.sync_fullscreen_lyrics_split();
                 if self.fullscreen_now_playing {
                     return Task::batch([
                         self.ensure_lyrics_for_current_track(),
@@ -4027,11 +4347,17 @@ impl App {
             }
             Message::CloseFullscreenNowPlaying => {
                 self.set_fullscreen_now_playing(false);
+                self.sync_fullscreen_lyrics_split();
                 Task::none()
             }
             Message::ToggleFullscreenLyrics => {
                 self.fullscreen_show_lyrics = !self.fullscreen_show_lyrics;
                 self.lyrics_last_active_idx = None;
+                self.lyrics_prev_active_idx = None;
+                if !self.fullscreen_show_lyrics {
+                    self.retain_closing_lyrics_if_visible();
+                }
+                self.sync_fullscreen_lyrics_split();
                 if self.fullscreen_show_lyrics {
                     return self.ensure_lyrics_for_current_track();
                 }
@@ -4195,7 +4521,7 @@ impl App {
                 Task::none()
             }
             Message::ToggleSaveMixRow => {
-                self.mix_save_row_open = !self.mix_save_row_open;
+                self.set_mix_save_row_open(!self.mix_save_row_open);
                 if !self.mix_save_row_open {
                     self.mix_save_name.clear();
                 } else if self.mix_save_name.is_empty() {
@@ -4262,7 +4588,7 @@ impl App {
                     match save_out {
                         Ok((mixes, saved_name)) => {
                             self.saved_mixes = mixes;
-                            self.mix_save_row_open = false;
+                            self.set_mix_save_row_open(false);
                             self.mix_save_name.clear();
                             let t = self.tr();
                             self.show_toast(format!("{}: {}", t.mix_saved_toast, saved_name));
@@ -4296,7 +4622,7 @@ impl App {
                             created_at: now_unix(),
                         },
                     );
-                    self.mix_save_row_open = false;
+                    self.set_mix_save_row_open(false);
                     self.mix_save_name.clear();
                     let t = self.tr();
                     self.show_toast(format!("{}: {}", t.mix_saved_toast, name));
@@ -4421,7 +4747,7 @@ impl App {
                         self.current_waveform = default_waveform();
                         self.set_fullscreen_now_playing(false);
                         self.reset_lyrics_state();
-                        self.playback_notice = None;
+                        self.set_playback_notice(None);
                         self.track_listen_accum_secs = 0.0;
                         self.track_listen_last_sample = None;
                         self.refresh_companion_artwork_from_disk();
@@ -5210,6 +5536,7 @@ impl App {
                     }
                 }
                 self.refresh_dj_detected_genres();
+                self.sync_ambient_colors();
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::ToggleDjAutoSkipVoice => {
@@ -5512,6 +5839,7 @@ impl App {
                 }
                 self.invalidate_standby();
                 self.persist_queue();
+                self.sync_indicator_dots();
                 Task::batch([
                     self.maybe_preload_standby(),
                     self.queue_visible_queue_artwork_fetches(),
@@ -5541,6 +5869,7 @@ impl App {
                 self.status_line = format!("Removed source (-{removed} tracks)");
                 self.invalidate_standby();
                 self.persist_queue();
+                self.sync_indicator_dots();
                 Task::batch([
                     self.maybe_preload_standby(),
                     self.queue_visible_queue_artwork_fetches(),
@@ -5797,6 +6126,7 @@ impl App {
                 self.settings.repeat_mode = self.settings.repeat_mode.cycle();
                 self.invalidate_standby();
                 self.persist_settings();
+                self.sync_indicator_dots();
                 let toast = match self.settings.repeat_mode {
                     RepeatMode::Off => self.tr().toast_repeat_off,
                     RepeatMode::All => self.tr().toast_repeat_all,
@@ -5871,6 +6201,7 @@ impl App {
                             self.main_order_cache.borrow_mut().take();
                             self.last_main_art_window = None;
                         }
+                        self.sync_ambient_colors();
                         return Task::batch([
                             self.ensure_pinned_and_hero_artwork(),
                             self.queue_visible_artwork_fetches(),
@@ -6238,7 +6569,7 @@ impl App {
                     self.queue_scroll_y = 0.0;
                     return self.queue_visible_queue_artwork_fetches();
                 } else {
-                    self.playback_notice = None;
+                    self.set_playback_notice(None);
                 }
                 Task::none()
             }
@@ -6543,7 +6874,7 @@ impl App {
                 self.acknowledged_error_count = crate::diagnostics::error_count();
                 self.set_error_popover_open(false);
                 if matches!(self.playback_notice, Some(PlaybackNotice::StreamError { .. })) {
-                    self.playback_notice = None;
+                    self.set_playback_notice(None);
                 }
                 Task::none()
             }
@@ -7258,7 +7589,7 @@ impl App {
         self.crossfade_triggered_for_gen = None;
         self.clear_swap_baselines();
         self.playback_generation = self.alloc_generation();
-        self.playback_notice = None;
+        self.set_playback_notice(None);
         self.close_context_menu();
         self.list_filter.clear();
         self.set_list_filter_open(false);
@@ -8779,6 +9110,7 @@ impl App {
                 self.queue.reorder_by_ids(&track_ids);
                 self.invalidate_standby();
                 self.persist_queue();
+                self.sync_indicator_dots();
                 Task::batch([
                     self.maybe_preload_standby(),
                     self.queue_visible_queue_artwork_fetches(),
@@ -9427,6 +9759,7 @@ impl App {
     }
 
     fn handle_tick_inner(&mut self) -> Task<Message> {
+        self.sync_indicator_dots();
         if self.is_playing() && self.main_window.is_some() {
             self.eq_anim_tick = self.eq_anim_tick.wrapping_add(1);
         }
@@ -11388,7 +11721,7 @@ impl App {
                 format!("Playback error: {}", crate::diagnostics::redact_secrets(message))
             }
         };
-        self.playback_notice = Some(notice);
+        self.set_playback_notice(Some(notice));
         self.push_platform_now_playing(true);
         Task::none()
     }
@@ -11430,7 +11763,7 @@ impl App {
         self.drm_last_progress_pos = 0.0;
         self.drm_last_progress_at = Some(Instant::now());
         self.playback_generation = cue_gen;
-        self.playback_notice = None;
+        self.set_playback_notice(None);
         self.active_backend = ActiveBackend::DrmWebView;
         self.current_track = Some(track.clone());
         self.current_waveform = default_waveform();
@@ -11466,6 +11799,7 @@ impl App {
         };
         self.dock_anim.set_target(1.0);
         self.playhead_anim.snap(0.0);
+        self.trigger_track_change_motion(self.track_change_dir);
         self.refresh_current_auto_level();
 
         if let Some(storage) = &self.storage
@@ -11532,7 +11866,7 @@ impl App {
 
         let next_gen = self.alloc_generation();
         self.playback_generation = next_gen;
-        self.playback_notice = None;
+        self.set_playback_notice(None);
         self.active_backend = ActiveBackend::DrmWebView;
         self.current_track = Some(track.clone());
         self.current_waveform = default_waveform();
@@ -11560,6 +11894,7 @@ impl App {
         };
         self.dock_anim.set_target(1.0);
         self.playhead_anim.snap(0.0);
+        self.trigger_track_change_motion(self.track_change_dir);
         self.refresh_current_auto_level();
 
         if let Some(storage) = &self.storage
@@ -11647,7 +11982,7 @@ impl App {
             self.stop_drm_deck_per_policy();
         }
         self.invalidate_standby();
-        self.playback_notice = None;
+        self.set_playback_notice(None);
         let next_gen = self.alloc_generation();
         self.playback_generation = next_gen;
         self.current_track = Some(track.clone());
@@ -11674,6 +12009,7 @@ impl App {
         self.refresh_companion_artwork_from_disk();
         self.dock_anim.set_target(1.0);
         self.playhead_anim.snap(0.0);
+        self.trigger_track_change_motion(self.track_change_dir);
         self.refresh_current_auto_level();
         if let Some(storage) = &self.storage
             && let Ok(st) = storage.lock()
@@ -11703,7 +12039,7 @@ impl App {
 
     fn on_track_became_active(&mut self, track: Track, engine_pos: f64) -> Task<Message> {
         self.emit_track_ended_if_needed(false, true);
-        self.playback_notice = None;
+        self.set_playback_notice(None);
         let next_gen = self.alloc_generation();
         self.playback_generation = next_gen;
         self.current_track = Some(track.clone());
@@ -11734,6 +12070,7 @@ impl App {
         self.refresh_companion_artwork_from_disk();
         self.dock_anim.set_target(1.0);
         self.playhead_anim.snap(0.0);
+        self.trigger_track_change_motion(self.track_change_dir);
         self.refresh_current_auto_level();
         if let Some(storage) = &self.storage
             && let Ok(st) = storage.lock()
@@ -12322,6 +12659,7 @@ impl App {
         self.loaded_playlist_order.retain(|&id| id != pid);
         self.loaded_playlist_order.push_back(pid);
         self.loaded_playlists.insert(pid, playlist);
+        self.sync_ambient_colors();
         while self.loaded_playlists.len() > MAX_LOADED_PLAYLISTS {
             let Some(evict_idx) = self.loaded_playlist_order.iter().position(|&id| {
                 !matches!(&self.active_nav, ActiveNav::Playlist(active_id) if *active_id == id)
@@ -13639,29 +13977,11 @@ impl App {
             row![
                 button(text(t.btn_copy_report).size(11).font(FONT_MEDIUM))
                     .on_press(Message::CopyDiagnosticReport)
-                    .style(move |th, s| {
-                        let mut st = theme::btn_subtle(th, s);
-                        st.background = st.background.map(|b| match b {
-                            iced::Background::Color(c) => theme::with_alpha(c, alpha).into(),
-                            other => other,
-                        });
-                        st.text_color = theme::with_alpha(st.text_color, alpha);
-                        st.border.color = theme::with_alpha(st.border.color, alpha);
-                        st
-                    })
+                    .style(move |th, s| theme::btn_subtle_alpha(th, s, alpha))
                     .padding([5, 10]),
                 button(text(t.btn_open_logs).size(11).font(FONT_MEDIUM))
                     .on_press(Message::OpenLogsFolder)
-                    .style(move |th, s| {
-                        let mut st = theme::btn_subtle(th, s);
-                        st.background = st.background.map(|b| match b {
-                            iced::Background::Color(c) => theme::with_alpha(c, alpha).into(),
-                            other => other,
-                        });
-                        st.text_color = theme::with_alpha(st.text_color, alpha);
-                        st.border.color = theme::with_alpha(st.border.color, alpha);
-                        st
-                    })
+                    .style(move |th, s| theme::btn_subtle_alpha(th, s, alpha))
                     .padding([5, 10]),
                 Space::new().width(Length::Fill),
                 button(text(t.btn_dismiss).size(11).font(FONT_MEDIUM))
@@ -14998,6 +15318,7 @@ impl App {
         }
         self.active_nav = nav.clone();
         self.main_scroll_y = 0.0;
+        self.sync_ambient_colors();
         if self.settings.scripts_enabled || self.companion_server.is_some() {
             self.push_script_state_and_event(None);
         }
@@ -16987,9 +17308,15 @@ impl App {
                         text(truncate_for_width(&track.title, title_max_px * 0.62, 11.5))
                             .size(11.5)
                             .font(FONT_SEMIBOLD)
-                            .color(p.text_primary)
+                            .color(theme::with_alpha(
+                                p.text_primary,
+                                (0.35 + 0.65 * self.track_change_anim.value()).clamp(0.0, 1.0),
+                            ))
                             .wrapping(text::Wrapping::None),
-                        text("—").size(10.5).color(p.text_muted),
+                        text("—").size(10.5).color(theme::with_alpha(
+                            p.text_muted,
+                            (0.35 + 0.65 * self.track_change_anim.value()).clamp(0.0, 1.0),
+                        )),
                         artist_link_element(
                             track,
                             truncate_for_width(
@@ -16998,7 +17325,10 @@ impl App {
                                 10.5,
                             ),
                             10.5,
-                            p.text_muted,
+                            theme::with_alpha(
+                                p.text_muted,
+                                (0.35 + 0.65 * self.track_change_anim.value()).clamp(0.0, 1.0),
+                            ),
                         ),
                         Space::new().width(Length::Fill),
                         text(format_duration_secs(dur_secs))
@@ -17007,7 +17337,12 @@ impl App {
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center)
-                    .padding([0, 6]),
+                    .padding(iced::Padding {
+                        top: ((1.0 - self.track_change_anim.value()) * 4.0).max(0.0),
+                        right: 6.0,
+                        bottom: 0.0,
+                        left: 6.0,
+                    }),
                     scrubber,
                 ]
                 .spacing(4)
@@ -17350,6 +17685,9 @@ impl App {
             .map(|t| truncate_for_width(t.artist_name(), 220.0, 10.0))
             .unwrap_or_else(|| "True Shuffle".to_string());
 
+        let tc_t = self.track_change_anim.value().clamp(0.0, 1.0);
+        let tc_alpha = (0.35 + 0.65 * tc_t).clamp(0.0, 1.0);
+        let tc_drop = ((1.0 - tc_t) * 5.0).max(0.0);
         let body = row![
             art,
             container(
@@ -17357,16 +17695,22 @@ impl App {
                     text(mini_title)
                         .size(12)
                         .font(FONT_MEDIUM)
-                        .color(p.text_primary)
+                        .color(theme::with_alpha(p.text_primary, tc_alpha))
                         .wrapping(text::Wrapping::None),
                     text(mini_artist)
                         .size(10)
-                        .color(p.text_muted)
+                        .color(theme::with_alpha(p.text_muted, tc_alpha))
                         .wrapping(text::Wrapping::None),
                     wave,
                     controls,
                 ]
                 .spacing(4)
+                .padding(iced::Padding {
+                    top: tc_drop,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
                 .width(Length::Fill),
             )
             .width(Length::Fill)
@@ -17388,20 +17732,30 @@ impl App {
     }
 
     fn spotify_active_dot<'a>(active: bool, accent: iced::Color) -> Element<'a, Message> {
-        if active {
-            container(Space::new().width(4).height(4))
-                .style(move |_| container::Style {
-                    background: Some(accent.into()),
-                    border: iced::Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .into()
-        } else {
-            Space::new().width(4).height(4).into()
+        Self::spotify_active_dot_animated(if active { 1.0 } else { 0.0 }, accent)
+    }
+
+    fn spotify_active_dot_animated<'a>(t: f32, accent: iced::Color) -> Element<'a, Message> {
+        let vis = t.clamp(0.0, 1.0);
+        let sz = (4.0 * t).clamp(0.0, 4.6);
+        if sz <= 0.15 || vis <= 0.02 {
+            return Space::new().width(4).height(4).into();
         }
+        container(
+            container(Space::new().width(sz).height(sz)).style(move |_| container::Style {
+                background: Some(theme::with_alpha(accent, vis).into()),
+                border: iced::Border {
+                    radius: (sz * 0.5).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .width(Length::Fixed(4.0))
+        .height(Length::Fixed(4.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     fn render_theme_preview_card(
@@ -21297,16 +21651,6 @@ impl App {
             theme::ThemeLayout::LiquidGlass => 12.0,
             theme::ThemeLayout::Spotify | theme::ThemeLayout::StudioMatte => 8.0,
         };
-        let hero_dominant: Option<[u8; 3]> = if self.active_nav == ActiveNav::Likes {
-            let c = p.likes_grad.0;
-            Some([(c.r * 255.0) as u8, (c.g * 255.0) as u8, (c.b * 255.0) as u8])
-        } else {
-            hero_art_url.as_deref().and_then(|raw| {
-                self.artwork_cache
-                    .dominant_color(&large_artwork_url(raw))
-                    .or_else(|| self.artwork_cache.dominant_color(&thumbnail_url(raw)))
-            })
-        };
         let hero_cover_inner: Element<'_, Message> = if self.active_nav == ActiveNav::Likes {
             container(
                 canvas(TransportIcon {
@@ -21503,7 +21847,7 @@ impl App {
                         .on_press(Message::ToggleShuffle)
                         .style(theme::btn_icon_toggle)
                         .padding([8, 9]),
-                        Self::spotify_active_dot(shuffle_on, accent),
+                        Self::spotify_active_dot_animated(self.shuffle_dot_anim.value(), accent),
                     ]
                     .spacing(1)
                     .align_x(Alignment::Center),
@@ -22005,6 +22349,7 @@ impl App {
         };
 
         let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
+        let (hero_dom, hero_blend) = self.hero_ambient_color.value();
         container(column![top_section, list_view].spacing(8).padding(iced::Padding {
             top: 22.0 + enter_offset,
             right: m.main_pad_x,
@@ -22013,7 +22358,7 @@ impl App {
         }))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| theme::main_hero_wash(mode, hero_dominant))
+            .style(move |_| theme::main_hero_wash_blended(mode, hero_dom, hero_blend))
             .into()
     }
 
@@ -22297,34 +22642,40 @@ impl App {
                     ));
 
                 col_top = col_top.push(toolbar);
-                if self.mix_save_row_open && has_saveable_source {
+                let mix_save_t = self.mix_save_anim.value().clamp(0.0, 1.0);
+                if (self.mix_save_row_open || mix_save_t > 0.02) && has_saveable_source {
                     col_top = col_top.push(
-                        row![
-                            text_input(t.mix_name_placeholder, &self.mix_save_name)
-                                .on_input(Message::SaveMixNameChanged)
-                                .on_submit(Message::ConfirmSaveMix)
-                                .style(theme::queue_search_input)
-                                .size(11)
-                                .padding([5, 8])
-                                .width(Length::Fill),
-                            button(text(t.btn_save).size(11).font(FONT_MEDIUM))
-                                .on_press(Message::ConfirmSaveMix)
-                                .style(theme::btn_accent)
-                                .padding([5, 9]),
-                            button(
-                                canvas(UiIcon {
-                                    kind: UiIconKind::CloseSmall,
-                                    color: p.text_muted,
-                                })
-                                .width(Length::Fixed(11.0))
-                                .height(Length::Fixed(11.0)),
-                            )
-                            .on_press(Message::ToggleSaveMixRow)
-                            .style(theme::btn_icon_muted)
-                            .padding([4, 5]),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
+                        container(
+                            row![
+                                text_input(t.mix_name_placeholder, &self.mix_save_name)
+                                    .on_input(Message::SaveMixNameChanged)
+                                    .on_submit(Message::ConfirmSaveMix)
+                                    .style(theme::queue_search_input)
+                                    .size(11)
+                                    .padding([5, 8])
+                                    .width(Length::Fill),
+                                button(text(t.btn_save).size(11).font(FONT_MEDIUM))
+                                    .on_press(Message::ConfirmSaveMix)
+                                    .style(theme::btn_accent)
+                                    .padding([5, 9]),
+                                button(
+                                    canvas(UiIcon {
+                                        kind: UiIconKind::CloseSmall,
+                                        color: p.text_muted,
+                                    })
+                                    .width(Length::Fixed(11.0))
+                                    .height(Length::Fixed(11.0)),
+                                )
+                                .on_press(Message::ToggleSaveMixRow)
+                                .style(theme::btn_icon_muted)
+                                .padding([4, 5]),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .height(Length::Fixed((34.0 * mix_save_t).max(1.0).round()))
+                        .width(Length::Fill)
+                        .clip(true),
                     );
                 }
                 col_top = col_top.push(
@@ -22669,6 +23020,9 @@ impl App {
                             .into()
                         };
 
+                    let tc_t = self.track_change_anim.value().clamp(0.0, 1.0);
+                    let tc_alpha = (0.35 + 0.65 * tc_t).clamp(0.0, 1.0);
+                    let tc_drop = ((1.0 - tc_t) * 6.0).max(0.0);
                     let mut showcase = column![
                         container(big_art).width(Length::Fill).align_x(Alignment::Center),
                         row![
@@ -22681,7 +23035,7 @@ impl App {
                                     ))
                                     .size(16)
                                     .font(FONT_SEMIBOLD)
-                                    .color(p.text_primary)
+                                    .color(theme::with_alpha(p.text_primary, tc_alpha))
                                     .wrapping(text::Wrapping::None),
                                     artist_link_element(
                                         track,
@@ -22691,10 +23045,16 @@ impl App {
                                             13.0,
                                         ),
                                         13.0,
-                                        p.text_muted,
+                                        theme::with_alpha(p.text_muted, tc_alpha),
                                     ),
                                 ]
                                 .spacing(3)
+                                .padding(iced::Padding {
+                                    top: tc_drop,
+                                    right: 0.0,
+                                    bottom: 0.0,
+                                    left: 0.0,
+                                })
                                 .width(Length::Fill),
                             )
                             .width(Length::Fill)
@@ -22833,10 +23193,11 @@ impl App {
                     .into()
                 }
             }
-            QueueTab::Lyrics => self.view_lyrics_content(false, lyrics_scroll_id()),
+            QueueTab::Lyrics => self.view_lyrics_content_alpha(false, lyrics_scroll_id(), 1.0),
         };
 
         let tab_slide = ((1.0 - self.queue_tab_anim.value()) * 8.0).max(0.0);
+        let right_slide = ((1.0 - self.right_panel_anim.value()) * 12.0).max(0.0);
         let content = column![
             header,
             container(body)
@@ -22850,7 +23211,12 @@ impl App {
                 .height(Length::Fill),
         ]
         .spacing(12)
-        .padding(14)
+        .padding(iced::Padding {
+            top: 14.0,
+            right: 14.0,
+            bottom: 14.0,
+            left: 14.0 + right_slide,
+        })
         .height(Length::Fill);
 
         container(content)
@@ -22880,14 +23246,18 @@ impl App {
     }
 
     fn reset_lyrics_state(&mut self) {
+        self.retain_closing_lyrics_if_visible();
         self.lyrics_track_id = None;
         self.lyrics_loading = false;
         self.lyrics_data = None;
         self.lyrics_error = None;
         self.lyrics_last_active_idx = None;
+        self.lyrics_prev_active_idx = None;
+        self.lyric_focus_anim.snap(1.0);
         self.lyrics_manual_scroll_until = None;
         self.lyrics_last_auto_scroll_panel = None;
         self.lyrics_last_auto_scroll_fs = None;
+        self.sync_fullscreen_lyrics_split();
     }
 
     fn advance_after_block(&mut self) -> Task<Message> {
@@ -22930,10 +23300,11 @@ impl App {
             self.last_persisted_secs = 0;
             self.track_listen_accum_secs = 0.0;
             self.track_listen_last_sample = None;
-            self.playback_notice = None;
+            self.set_playback_notice(None);
             self.refresh_companion_artwork_from_disk();
             self.reset_lyrics_state();
             self.playhead_anim.snap(0.0);
+            self.trigger_track_change_motion(self.track_change_dir);
             self.refresh_current_auto_level();
             self.status_line = format!("Paused: {} — {}", next.artist_name(), next.title);
             self.push_platform_now_playing(true);
@@ -22980,7 +23351,8 @@ impl App {
         self.push_platform_now_playing(true);
         self.set_fullscreen_now_playing(false);
         self.reset_lyrics_state();
-        self.playback_notice = None;
+        self.set_playback_notice(None);
+        self.sync_ambient_colors();
         self.dock_anim.set_target(0.0);
         Task::none()
     }
@@ -23008,12 +23380,15 @@ impl App {
         {
             return Task::none();
         }
+        self.retain_closing_lyrics_if_visible();
         self.lyrics_track_id = Some(track.id);
         self.lyrics_loading = true;
         self.lyrics_data = None;
         self.lyrics_error = None;
         self.lyrics_last_active_idx = None;
+        self.lyrics_prev_active_idx = None;
         self.lyrics_manual_scroll_until = None;
+        self.sync_fullscreen_lyrics_split();
 
         let track_id = track.id;
         let artist = track.artist_name().to_string();
@@ -23068,8 +23443,9 @@ impl App {
         if active == self.lyrics_last_active_idx {
             return Task::none();
         }
+        self.lyrics_prev_active_idx = self.lyrics_last_active_idx;
         self.lyrics_last_active_idx = active;
-        let mut tasks = Vec::new();
+        self.lyric_focus_anim.reset_and_animate(0.0, 1.0);
         let now = Instant::now();
         match active {
             Some(idx) => {
@@ -23077,74 +23453,79 @@ impl App {
                     let panel_w = self.layout_metrics().right_panel_w;
                     let y = estimate_lyric_scroll_y(&data.synced_lyrics, idx, false, panel_w);
                     self.lyrics_last_auto_scroll_panel = Some((y, now));
-                    tasks.push(iced::widget::operation::scroll_to(
-                        lyrics_scroll_id(),
-                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
-                    ));
+                    self.lyrics_panel_scroll_anim.set_target(y);
                 }
                 if in_fullscreen {
                     let fs_w = (self.window_size.width * 0.52).max(240.0);
                     let y = estimate_lyric_scroll_y(&data.synced_lyrics, idx, true, fs_w);
                     self.lyrics_last_auto_scroll_fs = Some((y, now));
-                    tasks.push(iced::widget::operation::scroll_to(
-                        fullscreen_lyrics_scroll_id(),
-                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
-                    ));
+                    self.lyrics_fs_scroll_anim.set_target(y);
                 }
             }
             None => {
                 if in_panel {
                     self.lyrics_last_auto_scroll_panel = Some((0.0, now));
-                    tasks.push(iced::widget::operation::scroll_to(
-                        lyrics_scroll_id(),
-                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                    ));
+                    self.lyrics_panel_scroll_anim.set_target(0.0);
                 }
                 if in_fullscreen {
                     self.lyrics_last_auto_scroll_fs = Some((0.0, now));
-                    tasks.push(iced::widget::operation::scroll_to(
-                        fullscreen_lyrics_scroll_id(),
-                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
-                    ));
+                    self.lyrics_fs_scroll_anim.set_target(0.0);
                 }
             }
         }
-        Task::batch(tasks)
+        Task::none()
     }
 
-    fn view_lyrics_content(
+    fn view_lyrics_content_alpha(
         &self,
         large: bool,
         scroll_id: iced::widget::Id,
+        alpha: f32,
     ) -> Element<'_, Message> {
+        let a = alpha.clamp(0.0, 1.0);
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let Some(track) = &self.current_track else {
-            return container(text(t.select_track).size(12).color(p.text_muted))
-                .padding([32, 12])
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .into();
+            return container(
+                text(t.select_track)
+                    .size(12)
+                    .color(theme::with_alpha(p.text_muted, a)),
+            )
+            .padding([32, 12])
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into();
         };
         let track_matches = self.lyrics_track_id == Some(track.id);
-        if self.lyrics_loading && track_matches {
+        let live_data = self.lyrics_data.as_ref().filter(|_| track_matches);
+        let using_closing = large
+            && live_data.is_none_or(|d| !Self::has_displayable_lyrics_data(d))
+            && self.closing_lyrics_data.is_some();
+        let resolved_data = if using_closing {
+            self.closing_lyrics_data.as_ref()
+        } else {
+            live_data
+        };
+        if !using_closing && self.lyrics_loading && track_matches {
             return container(
                 text(t.lyrics_loading)
                     .size(if large { 15 } else { 12 })
-                    .color(p.text_muted),
+                    .color(theme::with_alpha(p.text_muted, a)),
             )
             .padding([32, 12])
             .width(Length::Fill)
             .align_x(Alignment::Center)
             .into();
         }
-        if track_matches && let Some(err) = &self.lyrics_error {
+        if !using_closing && track_matches && let Some(err) = &self.lyrics_error {
             return container(
                 column![
-                    text(truncate_chars(err, 96)).size(12).color(p.text_muted),
+                    text(truncate_chars(err, 96))
+                        .size(12)
+                        .color(theme::with_alpha(p.text_muted, a)),
                     button(text(t.lyrics_retry).size(11).font(FONT_MEDIUM))
                         .on_press(Message::RetryLyricsFetch)
-                        .style(theme::btn_subtle)
+                        .style(move |th, s| theme::btn_subtle_alpha(th, s, a))
                         .padding([6, 12]),
                 ]
                 .spacing(10)
@@ -23155,15 +23536,15 @@ impl App {
             .align_x(Alignment::Center)
             .into();
         }
-        let Some(data) = self.lyrics_data.as_ref().filter(|_| track_matches) else {
+        let Some(data) = resolved_data else {
             return container(
                 column![
                     text(t.lyrics_empty)
                         .size(if large { 15 } else { 12 })
-                        .color(p.text_muted),
+                        .color(theme::with_alpha(p.text_muted, a)),
                     button(text(t.lyrics_retry).size(11).font(FONT_MEDIUM))
                         .on_press(Message::RetryLyricsFetch)
-                        .style(theme::btn_subtle)
+                        .style(move |th, s| theme::btn_subtle_alpha(th, s, a))
                         .padding([6, 12]),
                 ]
                 .spacing(10)
@@ -23178,7 +23559,7 @@ impl App {
             return container(
                 text(t.lyrics_instrumental)
                     .size(if large { 16 } else { 13 })
-                    .color(p.text_muted),
+                    .color(theme::with_alpha(p.text_muted, a)),
             )
             .padding([36, 12])
             .width(Length::Fill)
@@ -23186,8 +23567,12 @@ impl App {
             .into();
         }
         if !data.synced_lyrics.is_empty() {
-            let active_idx =
-                active_lyric_line_index(&data.synced_lyrics, self.active_position_secs());
+            let active_idx = if using_closing {
+                self.closing_lyrics_active_idx
+            } else {
+                active_lyric_line_index(&data.synced_lyrics, self.active_position_secs())
+            };
+            let focus_progress = self.lyric_focus_anim.value().clamp(0.0, 1.0);
             let mut col = column![]
                 .spacing(if large { 6 } else { 3 })
                 .padding(iced::Padding {
@@ -23197,13 +23582,18 @@ impl App {
                     left: 0.0,
                 });
             for (idx, line) in data.synced_lyrics.iter().enumerate() {
+                let focus_t = if active_idx == Some(idx) {
+                    if using_closing { 1.0 } else { focus_progress }
+                } else if !using_closing && self.lyrics_prev_active_idx == Some(idx) {
+                    1.0 - focus_progress
+                } else {
+                    0.0
+                };
                 let is_active = active_idx == Some(idx);
                 let sz = if large {
-                    if is_active { 22.0 } else { 17.0 }
-                } else if is_active {
-                    14.0
+                    17.0 + 6.0 * focus_t
                 } else {
-                    12.5
+                    12.5 + 2.0 * focus_t
                 };
                 let label = if line.text.trim().is_empty() {
                     "♪"
@@ -23217,7 +23607,7 @@ impl App {
                             .font(if is_active { FONT_BOLD } else { FONT_MEDIUM }),
                     )
                     .on_press(Message::SeekToSeconds(line.time_secs))
-                    .style(move |th, s| theme::btn_lyric_line(th, is_active, s))
+                    .style(move |th, s| theme::btn_lyric_line_animated(th, focus_t, a, s))
                     .padding(if large { [8, 12] } else { [5, 8] })
                     .width(Length::Fill),
                 );
@@ -23235,12 +23625,24 @@ impl App {
         }
         if let Some(plain) = data.plain_lyrics.as_deref().filter(|s| !s.trim().is_empty()) {
             let col = column![
-                container(text(t.lyrics_plain_notice).size(10).color(p.text_muted))
-                    .padding([3, 8])
-                    .style(theme::segmented_track),
+                container(
+                    text(t.lyrics_plain_notice)
+                        .size(10)
+                        .color(theme::with_alpha(p.text_muted, a)),
+                )
+                .padding([3, 8])
+                .style(move |th| {
+                    let mut st = theme::segmented_track(th);
+                    st.background = st.background.map(|b| match b {
+                        iced::Background::Color(c) => theme::with_alpha(c, a).into(),
+                        other => other,
+                    });
+                    st.border.color = theme::with_alpha(st.border.color, a);
+                    st
+                }),
                 text(plain)
                     .size(if large { 15 } else { 12 })
-                    .color(p.text_primary),
+                    .color(theme::with_alpha(p.text_primary, a)),
             ]
             .spacing(12)
             .padding(iced::Padding {
@@ -23259,10 +23661,10 @@ impl App {
             column![
                 text(t.lyrics_empty)
                     .size(if large { 15 } else { 12 })
-                    .color(p.text_muted),
+                    .color(theme::with_alpha(p.text_muted, a)),
                 button(text(t.lyrics_retry).size(11).font(FONT_MEDIUM))
                     .on_press(Message::RetryLyricsFetch)
-                    .style(theme::btn_subtle)
+                    .style(move |th, s| theme::btn_subtle_alpha(th, s, a))
                     .padding([6, 12]),
             ]
             .spacing(10)
@@ -23282,11 +23684,51 @@ impl App {
             return Space::new().width(0).height(0).into();
         };
 
-        let dominant = track.effective_artwork_url().and_then(|raw| {
-            self.artwork_cache
-                .dominant_color(&large_artwork_url(raw))
-                .or_else(|| self.artwork_cache.dominant_color(&thumbnail_url(raw)))
-        });
+        let (ambient_dom, ambient_blend) = self.fs_ambient_color.value();
+        let has_displayable_lyrics = self.fullscreen_has_displayable_lyrics();
+        let split_t = self.fs_lyrics_split_anim.value().clamp(0.0, 1.0);
+        let lyrics_alpha = ((split_t - 0.14) / 0.86).clamp(0.0, 1.0);
+        let track_matches_lyrics = self.lyrics_track_id == Some(track.id);
+        let lyrics_status_el: Element<'_, Message> =
+            if self.fullscreen_show_lyrics && !has_displayable_lyrics {
+                if self.lyrics_loading && track_matches_lyrics {
+                    container(
+                        text(t.lyrics_loading)
+                            .size(11)
+                            .font(FONT_MEDIUM)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding([5, 10])
+                    .style(theme::segmented_track)
+                    .into()
+                } else if track_matches_lyrics
+                    && self.lyrics_data.as_ref().is_some_and(|d| d.instrumental)
+                {
+                    container(
+                        text(t.lyrics_instrumental)
+                            .size(11)
+                            .font(FONT_MEDIUM)
+                            .color(p.text_muted)
+                            .wrapping(text::Wrapping::None),
+                    )
+                    .padding([5, 10])
+                    .style(theme::segmented_track)
+                    .into()
+                } else {
+                    icon_tooltip(
+                        button(text(t.lyrics_retry).size(11).font(FONT_MEDIUM))
+                            .on_press(Message::RetryLyricsFetch)
+                            .style(theme::btn_subtle)
+                            .padding([6, 10]),
+                        t.lyrics_empty,
+                        tooltip::Position::Bottom,
+                    )
+                    .into()
+                }
+            } else {
+                Space::new().width(0).into()
+            };
 
         let speed_active = (self.settings.playback_speed - 1.0).abs() > 0.005;
         let reverb_active = self.settings.reverb_mix > 0.005;
@@ -23412,6 +23854,7 @@ impl App {
                 .color(p.text_muted),
             fx_pill,
             drag_spacer,
+            lyrics_status_el,
             button(text(t.btn_toggle_lyrics).size(11).font(FONT_MEDIUM))
                 .on_press(Message::ToggleFullscreenLyrics)
                 .style(move |th, s| theme::btn_segment(th, self.fullscreen_show_lyrics, s))
@@ -23434,7 +23877,22 @@ impl App {
         })
         .width(Length::Fill);
 
-        let art_sz = (self.window_size.height - 360.0).clamp(160.0, 340.0);
+        let is_narrow = self.window_size.width < 860.0;
+        let body_pad_x = if is_narrow { 24.0 } else { 40.0 };
+        let breathe = 0.965 + 0.035 * self.play_state_anim.value().clamp(0.0, 1.05);
+        let centered_art = (self.window_size.height - 320.0).clamp(180.0, 380.0) * breathe;
+        let split_art = (self.window_size.height - 380.0).clamp(150.0, 300.0) * breathe;
+        let art_sz = (centered_art + (split_art - centered_art) * split_t).max(120.0);
+        let tc_t = self.track_change_anim.value().clamp(0.0, 1.0);
+        let tc_alpha = (0.35 + 0.65 * tc_t).clamp(0.0, 1.0);
+        let tc_shift = (1.0 - tc_t) * 14.0 * self.track_change_dir;
+        let tc_pad = iced::Padding {
+            top: ((1.0 - tc_t) * 6.0).max(0.0),
+            right: if tc_shift < 0.0 { -tc_shift } else { 0.0 },
+            bottom: 0.0,
+            left: if tc_shift > 0.0 { tc_shift } else { 0.0 },
+        };
+
         let big_art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
             && let Some(handle) = self
                 .artwork_cache
@@ -23481,12 +23939,12 @@ impl App {
                     text(truncate_chars(&track.title, 48))
                         .size(24)
                         .font(FONT_BOLD)
-                        .color(p.text_primary),
+                        .color(theme::with_alpha(p.text_primary, tc_alpha)),
                     artist_link_element(
                         track,
                         track.artist_name().to_string(),
                         15.0,
-                        p.text_muted,
+                        theme::with_alpha(p.text_muted, tc_alpha),
                     ),
                 ]
                 .spacing(4)
@@ -23514,30 +23972,58 @@ impl App {
             .align_y(Alignment::Center),
         ]
         .spacing(16)
-        .width(Length::FillPortion(5));
+        .padding(tc_pad)
+        .width(Length::Fill);
 
         if let Some(sub) = meta_sub.clone() {
-            left_col = left_col.push(text(sub).size(12).color(p.text_muted));
+            left_col = left_col.push(
+                text(sub)
+                    .size(12)
+                    .color(theme::with_alpha(p.text_muted, tc_alpha)),
+            );
         }
 
-        let is_narrow = self.window_size.width < 860.0;
-        let center_stage: Element<'_, Message> = if self.fullscreen_show_lyrics && !is_narrow {
-            row![
+        let center_stage: Element<'_, Message> = if !is_narrow {
+            let avail_w = (self.window_size.width - body_pad_x * 2.0).max(520.0);
+            let left_centered = (centered_art + 80.0).min(avail_w * 0.62).clamp(320.0, 460.0);
+            let left_split = (avail_w * 0.39).clamp(270.0, 390.0);
+            let left_w = left_centered + (left_split - left_centered) * split_t;
+            let lead_pad = ((avail_w - left_centered) * 0.5).max(0.0) * (1.0 - split_t);
+            let gap = 36.0 * split_t;
+            let right_w = ((avail_w - left_split - 36.0).max(220.0)) * split_t;
+            let mut stage_row = row![
+                Space::new().width(Length::Fixed(lead_pad)),
                 container(left_col)
-                    .max_width(420.0)
-                    .width(Length::FillPortion(5))
+                    .width(Length::Fixed(left_w))
                     .align_y(Alignment::Center),
-                container(self.view_lyrics_content(true, fullscreen_lyrics_scroll_id()))
-                    .width(Length::FillPortion(6))
-                    .height(Length::Fill)
-                    .padding([4, 12]),
             ]
-            .spacing(36)
+            .spacing(0)
             .align_y(Alignment::Center)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-        } else if self.fullscreen_show_lyrics {
+            .height(Length::Fill);
+            if split_t > 0.015 {
+                let right_slide_in = ((1.0 - split_t) * 42.0).max(0.0);
+                stage_row = stage_row
+                    .push(Space::new().width(Length::Fixed(gap)))
+                    .push(
+                        container(self.view_lyrics_content_alpha(
+                            true,
+                            fullscreen_lyrics_scroll_id(),
+                            lyrics_alpha,
+                        ))
+                        .width(Length::Fixed(right_w.max(1.0)))
+                        .height(Length::Fill)
+                        .clip(true)
+                        .padding(iced::Padding {
+                            top: 4.0,
+                            right: 12.0,
+                            bottom: 4.0,
+                            left: 12.0 + right_slide_in,
+                        }),
+                    );
+            }
+            stage_row.into()
+        } else if split_t > 0.02 {
             let mini_art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
                 && let Some(handle) = self
                     .artwork_cache
@@ -23568,13 +24054,13 @@ impl App {
                 text(truncate_chars(&track.title, 44))
                     .size(16)
                     .font(FONT_BOLD)
-                    .color(p.text_primary)
+                    .color(theme::with_alpha(p.text_primary, tc_alpha))
                     .wrapping(text::Wrapping::None),
                 artist_link_element(
                     track,
                     track.artist_name().to_string(),
                     12.0,
-                    p.text_muted,
+                    theme::with_alpha(p.text_muted, tc_alpha),
                 ),
             ]
             .spacing(2);
@@ -23582,7 +24068,7 @@ impl App {
                 compact_meta = compact_meta.push(
                     text(sub)
                         .size(11)
-                        .color(p.text_muted)
+                        .color(theme::with_alpha(p.text_muted, tc_alpha))
                         .wrapping(text::Wrapping::None),
                 );
             }
@@ -23609,14 +24095,25 @@ impl App {
                 ),
             ]
             .spacing(12)
+            .padding(tc_pad)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
             column![
                 compact_hdr,
-                container(self.view_lyrics_content(true, fullscreen_lyrics_scroll_id()))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
+                container(self.view_lyrics_content_alpha(
+                    true,
+                    fullscreen_lyrics_scroll_id(),
+                    lyrics_alpha,
+                ))
+                .padding(iced::Padding {
+                    top: ((1.0 - split_t) * 24.0).max(0.0),
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
             ]
             .spacing(16)
             .width(Length::Fill)
@@ -23815,7 +24312,7 @@ impl App {
                             .on_press(Message::ToggleMixPopover)
                             .style(move |th, s| theme::btn_mix_dock_pill(th, mix_active, mix_open, s))
                             .padding(if is_narrow { [8, 9] } else { [6, 12] }),
-                        Self::spotify_active_dot(mix_active || mix_open, accent),
+                        Self::spotify_active_dot_animated(self.mix_dot_anim.value(), accent),
                     ]
                     .spacing(1)
                     .align_x(Alignment::Center),
@@ -23855,7 +24352,6 @@ impl App {
         .spacing(14)
         .width(Length::Fill);
 
-        let body_pad_x = if is_narrow { 24.0 } else { 40.0 };
         let fs_t = self.fullscreen_anim.value().clamp(0.0, 1.0);
         let fs_slide = ((1.0 - fs_t) * 28.0).max(0.0);
         let fs_surface = container(
@@ -23882,7 +24378,9 @@ impl App {
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |th| theme::fullscreen_ambient_surface_alpha(th, dominant, fs_t));
+        .style(move |th| {
+            theme::fullscreen_ambient_surface_blended(th, ambient_dom, ambient_blend, fs_t)
+        });
         if self.fullscreen_now_playing {
             iced::widget::opaque(fs_surface).into()
         } else {
@@ -23959,6 +24457,9 @@ impl App {
                 .into()
         };
 
+        let dock_tc_t = self.track_change_anim.value().clamp(0.0, 1.0);
+        let dock_tc_alpha = (0.35 + 0.65 * dock_tc_t).clamp(0.0, 1.0);
+        let dock_tc_drop = ((1.0 - dock_tc_t) * 5.0).max(0.0);
         let left = row![
             icon_tooltip(
                 button(
@@ -23969,11 +24470,17 @@ impl App {
                                 text(bar_title)
                                     .size(13.5)
                                     .font(FONT_SEMIBOLD)
-                                    .color(p.text_primary)
+                                    .color(theme::with_alpha(p.text_primary, dock_tc_alpha))
                                     .wrapping(text::Wrapping::None),
                                 bar_artist_el,
                             ]
                             .spacing(2)
+                            .padding(iced::Padding {
+                                top: dock_tc_drop,
+                                right: 0.0,
+                                bottom: 0.0,
+                                left: 0.0,
+                            })
                             .width(Length::Fill),
                         )
                         .width(Length::Fill)
@@ -24037,7 +24544,7 @@ impl App {
                     .on_press(Message::ToggleShuffle)
                     .style(theme::btn_icon_toggle)
                     .padding(if compact_bar { [4, 5] } else { [5, 7] }),
-                    Self::spotify_active_dot(shuffle_on, accent),
+                    Self::spotify_active_dot_animated(self.shuffle_dot_anim.value(), accent),
                 ]
                 .spacing(1)
                 .align_x(Alignment::Center),
@@ -24120,7 +24627,7 @@ impl App {
                         .on_press(Message::CycleRepeatMode)
                         .style(theme::btn_icon_toggle)
                         .padding(if compact_bar { [4, 5] } else { [5, 7] }),
-                        Self::spotify_active_dot(rep_active, accent),
+                        Self::spotify_active_dot_animated(self.repeat_dot_anim.value(), accent),
                     ]
                     .spacing(1)
                     .align_x(Alignment::Center),
@@ -24167,7 +24674,7 @@ impl App {
                             .on_press(Message::ToggleMixPopover)
                             .style(move |th, s| theme::btn_mix_dock_pill(th, mix_active, mix_open, s))
                             .padding(if compact_bar { [4, 6] } else { [4, 9] }),
-                        Self::spotify_active_dot(mix_active || mix_open, accent),
+                        Self::spotify_active_dot_animated(self.mix_dot_anim.value(), accent),
                     ]
                     .spacing(1)
                     .align_x(Alignment::Center),
@@ -24429,9 +24936,19 @@ impl App {
     }
 
     fn view_playback_notice(&self) -> Option<Element<'_, Message>> {
+        let notice_t = self.playback_notice_anim.value();
+        let is_open = self.playback_notice.is_some();
+        if !is_open && notice_t <= 0.02 {
+            return None;
+        }
+        let alpha = notice_t.clamp(0.0, 1.0);
+        let slide_y = ((1.0 - notice_t) * 12.0).max(0.0);
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
-        let notice = self.playback_notice.as_ref()?;
+        let notice = self
+            .playback_notice
+            .as_ref()
+            .or(self.closing_playback_notice.as_ref())?;
         let body: Element<'_, Message> = match notice {
             PlaybackNotice::DrmProtected(track) => {
                 let mut actions = row![
@@ -24439,7 +24956,7 @@ impl App {
                         row![
                             canvas(UiIcon {
                                 kind: UiIconKind::ExternalLink,
-                                color: p.text_primary,
+                                color: theme::with_alpha(p.text_primary, alpha),
                             })
                             .width(Length::Fixed(12.0))
                             .height(Length::Fixed(12.0)),
@@ -24452,7 +24969,7 @@ impl App {
                         safe_track_url(track),
                         format!("SoundCloud — {}", track.title),
                     ))
-                    .style(theme::btn_subtle)
+                    .style(move |th, s| theme::btn_subtle_alpha(th, s, alpha))
                     .padding([5, 10]),
                 ]
                 .spacing(6)
@@ -24462,7 +24979,7 @@ impl App {
                     actions = actions.push(
                         button(text(t.tip_next).size(11).font(FONT_MEDIUM))
                             .on_press(Message::NextPressed)
-                            .style(move |t, s| theme::btn_ghost(t, false, s))
+                            .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                             .padding([5, 8]),
                     );
                 }
@@ -24471,20 +24988,20 @@ impl App {
                     button(
                         canvas(UiIcon {
                             kind: UiIconKind::CloseSmall,
-                            color: p.text_muted,
+                            color: theme::with_alpha(p.text_muted, alpha),
                         })
                         .width(Length::Fixed(12.0))
                         .height(Length::Fixed(12.0)),
                     )
                     .on_press(Message::DismissPlaybackNotice)
-                    .style(move |t, s| theme::btn_ghost(t, false, s))
+                    .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                     .padding([5, 6]),
                 );
 
                 row![
                     canvas(UiIcon {
                         kind: UiIconKind::Lock,
-                        color: p.warning,
+                        color: theme::with_alpha(p.warning, alpha),
                     })
                     .width(Length::Fixed(14.0))
                     .height(Length::Fixed(14.0)),
@@ -24496,7 +25013,7 @@ impl App {
                         ))
                         .size(12)
                         .font(FONT_MEDIUM)
-                        .color(p.text_primary)
+                        .color(theme::with_alpha(p.text_primary, alpha))
                         .wrapping(text::Wrapping::None),
                     )
                     .width(Length::Fill)
@@ -24517,29 +25034,29 @@ impl App {
                             truncate_for_width(message, 220.0, 11.0)
                         ))
                         .size(12)
-                        .color(p.text_primary)
+                        .color(theme::with_alpha(p.text_primary, alpha))
                         .wrapping(text::Wrapping::None),
                     )
                     .width(Length::Fill)
                     .clip(true),
                     button(text(t.btn_copy_report).size(11).font(FONT_MEDIUM))
                         .on_press(Message::CopyDiagnosticReport)
-                        .style(theme::btn_subtle)
+                        .style(move |th, s| theme::btn_subtle_alpha(th, s, alpha))
                         .padding([5, 10]),
                     button(text(t.notice_retry).size(11).font(FONT_MEDIUM))
                         .on_press(Message::RetryTrack(track.clone()))
-                        .style(theme::btn_subtle)
+                        .style(move |th, s| theme::btn_subtle_alpha(th, s, alpha))
                         .padding([5, 10]),
                     button(
                         canvas(UiIcon {
                             kind: UiIconKind::CloseSmall,
-                            color: p.text_muted,
+                            color: theme::with_alpha(p.text_muted, alpha),
                         })
                         .width(Length::Fixed(12.0))
                         .height(Length::Fixed(12.0)),
                     )
                     .on_press(Message::DismissPlaybackNotice)
-                    .style(move |t, s| theme::btn_ghost(t, false, s))
+                    .style(move |th, s| theme::btn_ghost_alpha(th, false, s, alpha))
                     .padding([5, 6]),
                 ]
                 .spacing(10)
@@ -24549,21 +25066,30 @@ impl App {
         };
 
         Some(
-            container(body)
-                .padding([10, 14])
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(p.bg_elevated.into()),
-                    border: iced::Border {
-                        color: p.border_strong,
-                        width: 1.0,
-                        radius: 10.0.into(),
-                    },
-                    shadow: iced::Shadow::default(),
-                    text_color: Some(p.text_primary),
-                    ..Default::default()
-                })
-                .into(),
+            container(
+                container(body)
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(theme::with_alpha(p.bg_elevated, alpha).into()),
+                        border: iced::Border {
+                            color: theme::with_alpha(p.border_strong, alpha),
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                        shadow: iced::Shadow::default(),
+                        text_color: Some(theme::with_alpha(p.text_primary, alpha)),
+                        ..Default::default()
+                    }),
+            )
+            .padding(iced::Padding {
+                top: slide_y,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill)
+            .into(),
         )
     }
 
@@ -26870,6 +27396,24 @@ mod tests {
             queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
             xfade_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             eq_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
+            fs_lyrics_split_anim: EasedValue::with_curve(0.0, 420, EaseCurve::InOutCubic),
+            closing_lyrics_data: None,
+            closing_lyrics_active_idx: None,
+            lyric_focus_anim: EasedValue::with_curve(1.0, 240, EaseCurve::QuintOut),
+            lyrics_prev_active_idx: None,
+            lyrics_panel_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
+            lyrics_fs_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
+            fs_ambient_color: EasedColor::new(520),
+            hero_ambient_color: EasedColor::new(480),
+            track_change_anim: EasedValue::with_curve(1.0, 260, EaseCurve::ExpoOut),
+            track_change_dir: 1.0,
+            play_state_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            mix_save_anim: EasedValue::with_curve(0.0, 165, EaseCurve::QuintOut),
+            playback_notice_anim: EasedValue::with_curve(0.0, 200, EaseCurve::QuintOut),
+            closing_playback_notice: None,
+            shuffle_dot_anim: EasedValue::with_curve(0.0, 170, EaseCurve::SpringBack),
+            repeat_dot_anim: EasedValue::with_curve(0.0, 170, EaseCurve::SpringBack),
+            mix_dot_anim: EasedValue::with_curve(0.0, 170, EaseCurve::SpringBack),
             app_started_at: Instant::now(),
             anim_now: Instant::now(),
             script_manager: ScriptManagerHandle::new(scripts_dir, None),
@@ -28934,5 +29478,113 @@ mod tests {
         assert_eq!(app.fullscreen_anim.value(), 0.0);
         assert_eq!(app.onboarding_anim.value(), 0.0);
         assert_eq!(app.list_filter_anim.value(), 0.0);
+    }
+
+    #[test]
+    fn fullscreen_lyrics_split_centers_without_lyrics_and_splits_when_found() {
+        let mut app = test_app();
+        let tr1 = test_track(101, 180_000);
+        let tr2 = test_track(102, 180_000);
+        app.current_track = Some(tr1.clone());
+        app.fullscreen_now_playing = true;
+        app.fullscreen_show_lyrics = true;
+        app.lyrics_track_id = Some(tr1.id);
+        app.sync_fullscreen_lyrics_split();
+        assert!(!app.fullscreen_has_displayable_lyrics());
+        assert_eq!(app.fs_lyrics_split_anim.target(), 0.0);
+
+        let synced = ScriptTrackEnrichment {
+            track_id: Some(tr1.id),
+            query_artist: "Artist".to_string(),
+            query_title: "Song".to_string(),
+            matched_artist: Some("Artist".to_string()),
+            matched_title: Some("Song".to_string()),
+            album: None,
+            release_year: None,
+            genre: None,
+            artwork_url: None,
+            plain_lyrics: None,
+            synced_lyrics: vec![
+                ScriptSyncedLyricLine {
+                    time_secs: 0.0,
+                    text: "Line one".to_string(),
+                },
+                ScriptSyncedLyricLine {
+                    time_secs: 10.0,
+                    text: "Line two".to_string(),
+                },
+            ],
+            instrumental: false,
+            sources: vec!["lrclib".to_string()],
+        };
+        let _ = app.update(Message::LyricsLoaded {
+            track_id: tr1.id,
+            result: Ok(synced),
+        });
+        assert!(app.fullscreen_has_displayable_lyrics());
+        assert_eq!(app.fs_lyrics_split_anim.target(), 1.0);
+        assert!(app.fs_lyrics_split_anim.is_active());
+
+        // Settle split open at 1.0.
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(500)));
+        assert!((app.fs_lyrics_split_anim.value() - 1.0).abs() < 1e-4);
+
+        // Switching to a track with empty lyrics keeps closing_lyrics_data while collapsing.
+        let empty = ScriptTrackEnrichment {
+            track_id: Some(tr1.id),
+            query_artist: "Artist".to_string(),
+            query_title: "Instrumental".to_string(),
+            matched_artist: None,
+            matched_title: None,
+            album: None,
+            release_year: None,
+            genre: None,
+            artwork_url: None,
+            plain_lyrics: None,
+            synced_lyrics: Vec::new(),
+            instrumental: true,
+            sources: vec!["lrclib".to_string()],
+        };
+        let _ = app.update(Message::LyricsLoaded {
+            track_id: tr1.id,
+            result: Ok(empty),
+        });
+        assert!(!app.fullscreen_has_displayable_lyrics());
+        assert!(app.closing_lyrics_data.is_some());
+        assert_eq!(app.fs_lyrics_split_anim.target(), 0.0);
+
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(500)));
+        assert!((app.fs_lyrics_split_anim.value() - 0.0).abs() < 1e-4);
+        assert!(app.closing_lyrics_data.is_none());
+
+        app.current_track = Some(tr2);
+        app.reset_lyrics_state();
+        assert_eq!(app.fs_lyrics_split_anim.target(), 0.0);
+    }
+
+    #[test]
+    fn ambient_color_and_new_drawers_snap_cleanly_for_tray() {
+        let mut app = test_app();
+        app.set_mix_save_row_open(true);
+        app.set_playback_notice(Some(PlaybackNotice::DrmProtected(test_track(9, 180_000))));
+        app.fs_ambient_color.set_target(Some([120, 80, 220]));
+        app.hero_ambient_color.set_target(Some([255, 85, 0]));
+        app.trigger_track_change_motion(-1.0);
+        app.play_state_anim.set_target(1.0);
+        app.shuffle_dot_anim.set_target(1.0);
+        app.repeat_dot_anim.set_target(1.0);
+        app.mix_dot_anim.set_target(1.0);
+
+        assert!(app.has_active_animations());
+        assert!(app.mix_save_anim.is_active());
+        assert!(app.playback_notice_anim.is_active());
+        assert!(app.fs_ambient_color.is_active());
+        assert!(app.track_change_anim.is_active());
+        assert!(app.play_state_anim.is_active());
+
+        app.snap_all_popouts_closed();
+        assert!(!app.mix_save_row_open);
+        assert!(app.closing_playback_notice.is_none());
+        assert!(!app.has_active_animations());
     }
 }

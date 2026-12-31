@@ -821,24 +821,37 @@ pub fn main_stage_surface(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn main_hero_wash(mode: ThemeMode, dominant: Option<[u8; 3]>) -> container::Style {
+pub fn main_hero_wash_blended(
+    mode: ThemeMode,
+    dominant: Option<[u8; 3]>,
+    blend: f32,
+) -> container::Style {
     let p = palette(mode);
-    let grad = if let Some(dom_rgb) = dominant {
+    let b = blend.clamp(0.0, 1.0);
+    let grad = if let Some(dom_rgb) = dominant
+        && b > 0.005
+    {
         let dom = clamped_ambient_dom(dom_rgb, p.is_light);
         if theme_layout(mode) == ThemeLayout::LiquidGlass {
+            let base_top = Color { r: 0.36, g: 0.62, b: 0.92, a: 0.20 };
+            let target_top = Color { a: 0.24, ..dom };
+            let top = mix_color(base_top, target_top, b, base_top.a + (target_top.a - base_top.a) * b);
             Linear::new(Radians(std::f32::consts::PI))
-                .add_stop(0.0, Color { a: 0.24, ..dom })
+                .add_stop(0.0, top)
                 .add_stop(0.52, Color { a: 0.0, ..dom })
                 .add_stop(1.0, Color { a: 0.0, ..dom })
         } else if p.is_light {
+            let top_tint = mix_color(p.bg_top_tint, dom, 0.22 * b, 1.0);
             Linear::new(Radians(std::f32::consts::PI))
-                .add_stop(0.0, mix_color(p.bg_island, dom, 0.22, 1.0))
+                .add_stop(0.0, top_tint)
                 .add_stop(0.44, p.bg_island)
                 .add_stop(1.0, p.bg_island)
         } else {
+            let top_tint = mix_color(p.bg_top_tint, dom, 0.36 * b, 1.0);
+            let mid_tint = mix_color(p.bg_island, dom, 0.12 * b, 1.0);
             Linear::new(Radians(std::f32::consts::PI))
-                .add_stop(0.0, mix_color(p.bg_island, dom, 0.36, 1.0))
-                .add_stop(0.22, mix_color(p.bg_island, dom, 0.12, 1.0))
+                .add_stop(0.0, top_tint)
+                .add_stop(0.22, mid_tint)
                 .add_stop(0.48, p.bg_island)
                 .add_stop(1.0, p.bg_island)
         }
@@ -2822,17 +2835,21 @@ pub fn btn_table_header(theme: &Theme, active: bool, status: button::Status) -> 
     }
 }
 
-pub fn fullscreen_ambient_surface_alpha(
+pub fn fullscreen_ambient_surface_blended(
     theme: &Theme,
     dominant: Option<[u8; 3]>,
+    blend: f32,
     alpha: f32,
 ) -> container::Style {
     let p = palette_of(theme);
     let a = alpha.clamp(0.0, 1.0);
-    let (bg, top_tint) = if let Some(rgb_dom) = dominant {
+    let b = blend.clamp(0.0, 1.0);
+    let (bg, top_tint) = if let Some(rgb_dom) = dominant
+        && b > 0.005
+    {
         let dom = clamped_ambient_dom(rgb_dom, p.is_light);
-        let bg_t = if p.is_light { 0.11 } else { 0.16 };
-        let top_t = if p.is_light { 0.22 } else { 0.30 };
+        let bg_t = (if p.is_light { 0.11 } else { 0.16 }) * b;
+        let top_t = (if p.is_light { 0.22 } else { 0.30 }) * b;
         (
             mix_color(p.bg_base, dom, bg_t, a),
             mix_color(p.bg_base, dom, top_t, a),
@@ -2851,26 +2868,50 @@ pub fn fullscreen_ambient_surface_alpha(
     }
 }
 
-pub fn btn_lyric_line(theme: &Theme, active: bool, status: button::Status) -> button::Style {
+pub fn btn_subtle_alpha(theme: &Theme, status: button::Status, alpha: f32) -> button::Style {
+    let a = alpha.clamp(0.0, 1.0);
+    let mut st = btn_subtle(theme, status);
+    st.background = st.background.map(|b| match b {
+        Background::Color(c) => with_alpha(c, a).into(),
+        other => other,
+    });
+    st.text_color = with_alpha(st.text_color, a);
+    st.border.color = with_alpha(st.border.color, a);
+    st
+}
+
+pub fn btn_lyric_line_animated(
+    theme: &Theme,
+    focus_t: f32,
+    alpha: f32,
+    status: button::Status,
+) -> button::Style {
     let p = palette_of(theme);
+    let f = focus_t.clamp(0.0, 1.0);
+    let a = alpha.clamp(0.0, 1.0);
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    let bg = if active {
-        Some(Color { a: 0.14, ..p.accent }.into())
+    let hover_alpha = p.overlay(if p.is_light { 0.06 } else { 0.08 });
+    let bg = if f > 0.01 {
+        Some(
+            Color {
+                a: (0.14 * f + if hover { 0.04 * (1.0 - f) } else { 0.0 }) * a,
+                ..p.accent
+            }
+            .into(),
+        )
     } else if hover {
-        Some(p.overlay(if p.is_light { 0.06 } else { 0.08 }).into())
+        Some(with_alpha(hover_alpha, a).into())
     } else {
         None
     };
+    let text_mix = if hover { f.max(0.85) } else { f };
+    let text_color = mix_color(p.text_muted, p.text_primary, text_mix, a);
     button::Style {
         background: bg,
-        text_color: if active || hover {
-            p.text_primary
-        } else {
-            p.text_muted
-        },
+        text_color,
         border: Border {
-            color: if active { p.accent } else { Color::TRANSPARENT },
-            width: if active { 1.0 } else { 0.0 },
+            color: with_alpha(p.accent, f * a),
+            width: if f > 0.05 { 1.0 } else { 0.0 },
             radius: 6.0.into(),
         },
         ..Default::default()
@@ -3071,7 +3112,7 @@ mod tests {
             relative_luminance(dark_clamped)
         );
         let dark_theme = build_theme(ThemeMode::TrueShuffleDark);
-        let fs_dark = fullscreen_ambient_surface_alpha(&dark_theme, Some([255, 255, 255]), 1.0);
+        let fs_dark = fullscreen_ambient_surface_blended(&dark_theme, Some([255, 255, 255]), 1.0, 1.0);
         if let Some(Background::Gradient(Gradient::Linear(g))) = fs_dark.background {
             let first = g.stops[0].expect("top tint stop").color;
             assert!(
@@ -3090,7 +3131,7 @@ mod tests {
             relative_luminance(light_clamped)
         );
 
-        let active_lyric = btn_lyric_line(&dark_theme, true, button::Status::Active);
+        let active_lyric = btn_lyric_line_animated(&dark_theme, 1.0, 1.0, button::Status::Active);
         assert_eq!(active_lyric.border.width, 1.0);
 
         let pill = fx_badge_pill(&dark_theme);
