@@ -58,16 +58,16 @@ SoundCloud's web player only shuffles the few dozen tracks currently loaded in y
 
 Because the app is written in native Rust instead of wrapping a Chromium browser (Electron), it uses a fraction of the resources and stays completely out of the way during games or heavy workloads.
 
-| Metric | SoundCloud in Chromium Browser *(typical)* | SoundCloud True Shuffle Desktop *(v0.4.0)* | Advantage |
+| Metric | SoundCloud in Chromium Browser *(typical)* | SoundCloud True Shuffle Desktop *(v0.4.1)* | Advantage |
 | --- | --- | --- | --- |
-| **Background / Tray RAM** | ~450 - 900 MB *(browser + renderer + GPU)* | **~80 MB Private** *(~124 MB Working Set)* | **~5 - 10x less RAM** |
+| **Background / Tray RAM** | ~450 - 900 MB *(browser + renderer + GPU)* | **~57 MB Private** *(~7 MB Working Set)* | **~7 - 15x less RAM** |
 | **GPU Usage in Tray** | Active browser compositor & animations | **0% GPU** *(window surface destroyed)* | **Zero GPU contention** |
 | **Idle CPU (Window / Tray)** | ~1 - 5% CPU *(JS timers & DOM updates)* | **0.01% total CPU** *(15.6 ms over 10 s)* | **Virtually zero CPU** |
 | **Heavy Library Scrolling** | DOM reflows & infinite-scroll stutter | **0.23% total CPU** *(virtualized 10,000+ tracks)* | **Instant, jitter-free** |
 | **Core Audio Engine** | Web Audio + JS garbage collection | **~8.7 MB Private / 0.08% CPU** *(lock-free native)* | **No GC audio glitches** |
 | **Unused Optional Features** | Bundled scripts stay resident in memory | **0 MB RAM** *(AI DJ Voice, Scripts, DRM helper)* | **Spawned only on demand** |
 
-<sub>Measured on Windows 11 x64 (16-thread CPU) in `v0.4.0` release builds: active window idle `~194 MB` Working Set (`0.01%` total CPU), rapid scrolling `0.23%` total CPU (`3.56%` of 1 core), tray mode `~79.6 MB` Private / `~124 MB` Working Set with `0` visible windows. Core dual-deck crossfade benchmark: `8.67 MB` Private / `25.34 MB` Working Set and `0.08%` system CPU.</sub>
+<sub>Measured on Windows 11 x64 (16-thread CPU) in `v0.4.1` release builds: default DX12 low-power GPU mode `~162 MB` active idle Working Set (`0.01%` total CPU, `44` threads), optional Ultra-Low-RAM software renderer (`tiny-skia`) `~72 MB` Working Set / `~67 MB` Private RAM idle, rapid scrolling `0.23%` total CPU, tray mode `~57 MB` Private / `~7 MB` Working Set with `0` visible windows. Core dual-deck crossfade benchmark: `8.67 MB` Private / `25.34 MB` Working Set and `0.08%` system CPU.</sub>
 
 ---
 
@@ -251,7 +251,7 @@ bash packaging/build-macos.sh
 bash packaging/build-linux.sh
 
 # Regenerate package manager manifests from checksums
-python3 packaging/generate-package-manifests.py --version 0.4.0 --checksums dist/SHA256SUMS.txt --out-dir dist/manifests
+python3 packaging/generate-package-manifests.py --version 0.4.1 --checksums dist/SHA256SUMS.txt --out-dir dist/manifests
 ```
 
 </details>

@@ -1,5 +1,5 @@
 cask "soundcloud-true-shuffle-desktop" do
-  version "0.4.0"
+  version "0.4.1"
 
   on_arm do
     sha256 "0000000000000000000000000000000000000000000000000000000000000000"

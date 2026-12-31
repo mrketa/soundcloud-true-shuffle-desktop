@@ -5852,7 +5852,7 @@ dependencies = [
 
 [[package]]
 name = "sc-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "regex",
  "reqwest",
@@ -5867,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "sc-app"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -5895,7 +5895,7 @@ dependencies = [
 
 [[package]]
 name = "sc-audio"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "cbc",
@@ -5916,7 +5916,7 @@ dependencies = [
 
 [[package]]
 name = "sc-auth"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "keyring",
@@ -5930,7 +5930,7 @@ dependencies = [
 
 [[package]]
 name = "sc-dj-voice"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5947,7 +5947,7 @@ dependencies = [
 
 [[package]]
 name = "sc-login-helper"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5970,7 +5970,7 @@ dependencies = [
 
 [[package]]
 name = "sc-model"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.23.1",
  "regex",
@@ -5981,7 +5981,7 @@ dependencies = [
 
 [[package]]
 name = "sc-platform"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "dirs",
  "discord-rich-presence",
@@ -5996,7 +5996,7 @@ dependencies = [
 
 [[package]]
 name = "sc-scripts"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "boa_engine",
  "futures-util",
@@ -6014,7 +6014,7 @@ dependencies = [
 
 [[package]]
 name = "sc-shuffle"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "rand 0.9.5",
  "sc-model",
@@ -6023,7 +6023,7 @@ dependencies = [
 
 [[package]]
 name = "sc-spike"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -6054,7 +6054,7 @@ dependencies = [
 
 [[package]]
 name = "sc-storage"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "dirs",
  "hex",
