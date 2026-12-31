@@ -407,12 +407,15 @@ fn soak_24_7_audio_engine_mixer_decoders_and_seeks() {
     // Test DecoderHandle Drop cancellation against a stalled mock HTTP server.
     let stall_listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_accepted = Arc::new(AtomicBool::new(false));
+    let stall_accepted_srv = Arc::clone(&stall_accepted);
     let stall_done = Arc::new(AtomicBool::new(false));
     let stall_done_srv = Arc::clone(&stall_done);
     rt.spawn(async move {
         if let Ok((mut sock, _)) = stall_listener.accept().await {
             let mut req_buf = [0u8; 512];
             let _ = sock.read(&mut req_buf).await;
+            stall_accepted_srv.store(true, Ordering::Release);
             // Hold connection open silently without sending HTTP headers.
             while !stall_done_srv.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -439,15 +442,20 @@ fn soak_24_7_audio_engine_mixer_decoders_and_seeks() {
         Box::new(|_| {}),
         None,
     );
-    std::thread::sleep(Duration::from_millis(60));
+    let accept_deadline = Instant::now() + Duration::from_secs(2);
+    while !stall_accepted.load(Ordering::Acquire) && Instant::now() < accept_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let join_stall = stall_handle.join.take().expect("stall join handle");
     let cancel_t0 = Instant::now();
     drop(stall_handle); // Must trigger signal_stop via Drop!
     let _ = join_stall.join();
     let cancel_elapsed = cancel_t0.elapsed();
     stall_done.store(true, Ordering::Relaxed);
+    // HTTP client read_timeout is 10s (plus retries); < 3s proves Drop cancelled the stalled request
+    // while tolerating thread-join scheduling jitter on loaded CI VMs after 2,000+ thread cycles.
     assert!(
-        cancel_elapsed < Duration::from_millis(500),
+        cancel_elapsed < Duration::from_secs(3),
         "DecoderHandle drop took too long to cancel stalled HTTP: {cancel_elapsed:?}"
     );
 
