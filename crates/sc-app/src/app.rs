@@ -14425,6 +14425,11 @@ impl App {
         Some(stack![backdrop, popover].into())
     }
 
+    fn mix_popover_anchors_top(&self) -> bool {
+        theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic
+            && !(self.fullscreen_now_playing && self.current_track.is_some())
+    }
+
     fn view_mix_popover(&self) -> Option<Element<'_, Message>> {
         if !self.mix_popover_open {
             return None;
@@ -14433,7 +14438,7 @@ impl App {
         let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
         let mix_active = self.is_mix_active();
-        let is_apple = theme::theme_layout(self.settings.theme) == theme::ThemeLayout::AppleMusic;
+        let anchor_top = self.mix_popover_anchors_top();
 
         let mut title_row = row![
             text(t.lbl_mix)
@@ -14509,16 +14514,17 @@ impl App {
             button(
                 container(
                     text(label)
-                        .size(12.5)
+                        .size(12.0)
                         .font(FONT_SEMIBOLD)
-                        .wrapping(text::Wrapping::None),
+                        .align_x(Alignment::Center)
+                        .wrapping(text::Wrapping::Word),
                 )
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
             )
             .on_press(Message::SelectMixTransition(style))
             .style(move |th, s| theme::btn_mix_pill(th, active, s))
-            .padding([9, 12])
+            .padding([9, 8])
             .width(Length::FillPortion(1))
             .into()
         };
@@ -14564,7 +14570,7 @@ impl App {
 
         let card = iced::widget::opaque(
             container(column![header, toggle_row, section_label, grid, footer].spacing(12))
-                .width(Length::Fixed(312.0))
+                .width(Length::Fixed(340.0))
                 .padding(16)
                 .style(|th| {
                     let mut st = theme::context_menu_surface(th);
@@ -14573,7 +14579,7 @@ impl App {
                 }),
         );
 
-        let (align_x, align_y, padding) = if is_apple {
+        let (align_x, align_y, padding) = if anchor_top {
             (
                 Alignment::Start,
                 Alignment::Start,
@@ -28283,5 +28289,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mix_popover_anchors_top_respects_apple_music_and_fullscreen() {
+        let mut app = test_app();
+        app.settings.theme = ThemeMode::AppleMusic;
+        app.fullscreen_now_playing = false;
+        app.current_track = None;
+        assert!(app.mix_popover_anchors_top());
+
+        // Without a current track, fullscreen overlay is inactive.
+        app.fullscreen_now_playing = true;
+        assert!(app.mix_popover_anchors_top());
+
+        // Apple Music + active fullscreen now playing anchors at bottom center.
+        app.current_track = Some(test_track(55, 180_000));
+        assert!(!app.mix_popover_anchors_top());
+
+        // Non-Apple layouts always anchor at bottom center.
+        app.settings.theme = ThemeMode::SpotifyDark;
+        app.fullscreen_now_playing = false;
+        assert!(!app.mix_popover_anchors_top());
+        app.fullscreen_now_playing = true;
+        assert!(!app.mix_popover_anchors_top());
     }
 }
