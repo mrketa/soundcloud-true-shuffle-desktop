@@ -380,6 +380,7 @@ pub struct Strings {
     pub lbl_mix_all_songs: &'static str,
     pub lbl_mix_transition: &'static str,
     pub lbl_mix_no_transition: &'static str,
+    pub lbl_mix_gapless: &'static str,
     pub tip_mix_popover: &'static str,
     pub btn_mix_customize_studio: &'static str,
 }
@@ -736,6 +737,7 @@ static EN: Strings = Strings {
     lbl_mix_all_songs: "Mix all songs",
     lbl_mix_transition: "Transition",
     lbl_mix_no_transition: "No transition",
+    lbl_mix_gapless: "Gapless",
     tip_mix_popover: "Mix transitions",
     btn_mix_customize_studio: "Customize in Audio Studio",
 };
@@ -1092,6 +1094,7 @@ static DE: Strings = Strings {
     lbl_mix_all_songs: "Alle Songs mixen",
     lbl_mix_transition: "Übergang",
     lbl_mix_no_transition: "Kein Übergang",
+    lbl_mix_gapless: "Lückenlos",
     tip_mix_popover: "Mix-Übergänge",
     btn_mix_customize_studio: "Im Audio Studio anpassen",
 };
@@ -1448,6 +1451,7 @@ static ES: Strings = Strings {
     lbl_mix_all_songs: "Mezclar todas las canciones",
     lbl_mix_transition: "Transición",
     lbl_mix_no_transition: "Sin transición",
+    lbl_mix_gapless: "Sin pausas",
     tip_mix_popover: "Transiciones de mezcla",
     btn_mix_customize_studio: "Personalizar en Audio Studio",
 };
@@ -1804,6 +1808,7 @@ static FR: Strings = Strings {
     lbl_mix_all_songs: "Mixer tous les morceaux",
     lbl_mix_transition: "Transition",
     lbl_mix_no_transition: "Aucune transition",
+    lbl_mix_gapless: "Sans interruption",
     tip_mix_popover: "Transitions de mix",
     btn_mix_customize_studio: "Personnaliser dans Audio Studio",
 };
@@ -2160,6 +2165,7 @@ static PT: Strings = Strings {
     lbl_mix_all_songs: "Mixar todas as músicas",
     lbl_mix_transition: "Transição",
     lbl_mix_no_transition: "Sem transição",
+    lbl_mix_gapless: "Sem pausas",
     tip_mix_popover: "Transições de mix",
     btn_mix_customize_studio: "Personalizar no Audio Studio",
 };
@@ -2516,6 +2522,7 @@ static IT: Strings = Strings {
     lbl_mix_all_songs: "Mixa tutti i brani",
     lbl_mix_transition: "Transizione",
     lbl_mix_no_transition: "Nessuna transizione",
+    lbl_mix_gapless: "Senza interruzioni",
     tip_mix_popover: "Transizioni mix",
     btn_mix_customize_studio: "Personalizza in Audio Studio",
 };
@@ -2872,6 +2879,7 @@ static PL: Strings = Strings {
     lbl_mix_all_songs: "Miksuj wszystkie utwory",
     lbl_mix_transition: "Przejście",
     lbl_mix_no_transition: "Brak przejścia",
+    lbl_mix_gapless: "Bez przerw",
     tip_mix_popover: "Przejścia miksu",
     btn_mix_customize_studio: "Dostosuj w Audio Studio",
 };
@@ -3228,6 +3236,7 @@ static RU: Strings = Strings {
     lbl_mix_all_songs: "Миксовать все треки",
     lbl_mix_transition: "Переход",
     lbl_mix_no_transition: "Без перехода",
+    lbl_mix_gapless: "Без пауз",
     tip_mix_popover: "Переходы микса",
     btn_mix_customize_studio: "Настроить в Audio Studio",
 };
@@ -3584,6 +3593,7 @@ static TR: Strings = Strings {
     lbl_mix_all_songs: "Tüm şarkıları miksle",
     lbl_mix_transition: "Geçiş",
     lbl_mix_no_transition: "Geçiş yok",
+    lbl_mix_gapless: "Kesintisiz",
     tip_mix_popover: "Miks geçişleri",
     btn_mix_customize_studio: "Audio Studio'da özelleştir",
 };
@@ -3940,6 +3950,7 @@ static JA: Strings = Strings {
     lbl_mix_all_songs: "すべての曲をミックス",
     lbl_mix_transition: "トランジション",
     lbl_mix_no_transition: "トランジションなし",
+    lbl_mix_gapless: "ギャップレス",
     tip_mix_popover: "ミックストランジション",
     btn_mix_customize_studio: "Audio Studio でカスタマイズ",
 };
@@ -4100,6 +4111,7 @@ mod tests {
                 s.lbl_mix_all_songs,
                 s.lbl_mix_transition,
                 s.lbl_mix_no_transition,
+                s.lbl_mix_gapless,
                 s.tip_mix_popover,
                 s.btn_mix_customize_studio,
             ];

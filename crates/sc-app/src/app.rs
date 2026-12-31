@@ -7213,6 +7213,12 @@ impl App {
         }
     }
 
+    fn will_dj_voice_announce(&self, looping_same: bool) -> bool {
+        (self.dj_radio.is_active() || self.settings.true_dj_enabled)
+            && self.settings.dj_voice_enabled
+            && !looping_same
+    }
+
     fn is_upcoming_dj_chapter_boundary(&self, next_id: u64) -> bool {
         if !self.dj_radio.is_active() {
             return false;
@@ -8919,6 +8925,9 @@ impl App {
                 duration_secs,
             } => {
                 self.settings.crossfade_enabled = enabled;
+                if enabled && self.settings.mix_transition == MixTransitionStyle::None {
+                    self.settings.mix_transition = MixTransitionStyle::Auto;
+                }
                 if let Some(dur) = duration_secs
                     && dur.is_finite()
                 {
@@ -8939,6 +8948,9 @@ impl App {
             } => {
                 if let Some(en) = enabled {
                     self.settings.crossfade_enabled = en;
+                    if en && self.settings.mix_transition == MixTransitionStyle::None {
+                        self.settings.mix_transition = MixTransitionStyle::Auto;
+                    }
                 }
                 if let Some(dur) = duration_secs
                     && dur.is_finite()
@@ -9674,16 +9686,32 @@ impl App {
                 && peeked_next
                     .as_ref()
                     .is_some_and(|n| !is_drm_only_track(n) && self.standby_track_id == Some(n.id));
-            let eff_xfade = compute_effective_crossfade_secs(
-                self.settings.crossfade_duration_secs,
-                remaining,
-                dur_secs,
-            );
-            if self.settings.crossfade_enabled
+            let peeked_next_id = peeked_next.as_ref().map(|n| n.id);
+            let preview_transition = self
+                .current_track
+                .as_ref()
+                .zip(peeked_next.as_ref())
+                .and_then(|(track, n)| {
+                    let looping_same =
+                        self.settings.repeat_mode == RepeatMode::One && track.id == n.id;
+                    self.resolve_transition_for_pair(
+                        track,
+                        n,
+                        self.is_upcoming_dj_chapter_boundary(n.id),
+                        self.will_dj_voice_announce(looping_same),
+                    )
+                });
+            let configured_xfade = preview_transition
+                .as_ref()
+                .map(|(_, dur, _, _)| *dur)
+                .unwrap_or(self.settings.crossfade_duration_secs);
+            let eff_xfade =
+                compute_effective_crossfade_secs(configured_xfade, remaining, dur_secs);
+            if self.is_mix_active()
                 && self.sleep_timer_choice != SleepTimerChoice::EndOfTrack
                 && self.drm_telemetry.playing
                 && dur_secs > 0.0
-                && remaining <= self.settings.crossfade_duration_secs as f64
+                && remaining <= configured_xfade as f64
                 && remaining > 0.25
                 && next_native_matches
                 && self.crossfade_triggered_for_gen != Some(self.playback_generation)
@@ -9696,12 +9724,36 @@ impl App {
                 let Some(next) = self.advance_queue_next_for_mode(policy, false) else {
                     return sync_task;
                 };
+                let looping_same =
+                    self.settings.repeat_mode == RepeatMode::One && cur_id_xf == Some(next.id);
+                let resolved_tx = if peeked_next_id == Some(next.id) {
+                    preview_transition
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    self.current_track.as_ref().and_then(|track| {
+                        self.resolve_transition_for_pair(
+                            track,
+                            &next,
+                            self.is_upcoming_dj_chapter_boundary(next.id),
+                            self.will_dj_voice_announce(looping_same),
+                        )
+                    })
+                });
                 self.emit_track_ended_if_needed(true, false);
                 self.persist_queue();
-                if !(self.settings.repeat_mode == RepeatMode::One && cur_id_xf == Some(next.id)) {
+                if !looping_same {
                     self.maybe_announce_natural_transition(&next);
                 }
-                let curve = self.settings.crossfade_curve.clone();
+                let (resolved_style, curve) = resolved_tx
+                    .map(|(style, _, curve, _)| (style, curve))
+                    .unwrap_or_else(|| {
+                        (
+                            self.settings.mix_transition,
+                            self.settings.crossfade_curve.clone(),
+                        )
+                    });
                 let swapped = expected_id == Some(next.id)
                     && self
                         .engine
@@ -9727,6 +9779,10 @@ impl App {
                         false
                     };
                 if swapped {
+                    self.last_auto_mix_transition = (self.settings.mix_transition
+                        == MixTransitionStyle::Auto
+                        && !looping_same)
+                        .then_some(resolved_style);
                     if let Err(err) = self.drm_deck.fade_out(out_gen, eff_dur, &curve) {
                         crate::diagnostics::warn(
                             "drm",
@@ -10166,13 +10222,14 @@ impl App {
             }
         }
 
+        let peeked_next_id = peeked_next.as_ref().map(|n| n.id);
         let preview_transition = peeked_next.as_ref().and_then(|n| {
             let looping_same = self.settings.repeat_mode == RepeatMode::One && track.id == n.id;
             self.resolve_transition_for_pair(
                 &track,
                 n,
                 self.is_upcoming_dj_chapter_boundary(n.id),
-                self.settings.dj_voice_enabled && !looping_same,
+                self.will_dj_voice_announce(looping_same),
             )
         });
         let configured_xfade = preview_transition
@@ -10199,12 +10256,17 @@ impl App {
             };
             let looping_same =
                 self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
-            let resolved_tx = preview_transition.or_else(|| {
+            let resolved_tx = if peeked_next_id == Some(next.id) {
+                preview_transition
+            } else {
+                None
+            }
+            .or_else(|| {
                 self.resolve_transition_for_pair(
                     &track,
                     &next,
                     self.is_upcoming_dj_chapter_boundary(next.id),
-                    self.settings.dj_voice_enabled && !looping_same,
+                    self.will_dj_voice_announce(looping_same),
                 )
             });
             self.emit_track_ended_if_needed(true, false);
@@ -10258,12 +10320,17 @@ impl App {
             };
             let looping_same =
                 self.settings.repeat_mode == RepeatMode::One && track.id == next.id;
-            let resolved_tx = preview_transition.or_else(|| {
+            let resolved_tx = if peeked_next_id == Some(next.id) {
+                preview_transition
+            } else {
+                None
+            }
+            .or_else(|| {
                 self.resolve_transition_for_pair(
                     &track,
                     &next,
                     self.is_upcoming_dj_chapter_boundary(next.id),
-                    self.settings.dj_voice_enabled && !looping_same,
+                    self.will_dj_voice_announce(looping_same),
                 )
             });
             self.emit_track_ended_if_needed(true, false);
@@ -14543,7 +14610,7 @@ impl App {
         let dur_label = if mix_active {
             format!("{:.1}s", self.settings.crossfade_duration_secs)
         } else {
-            "Gapless".to_string()
+            t.lbl_mix_gapless.to_string()
         };
         let footer = column![
             container(Space::new().height(1).width(Length::Fill)).style(theme::hairline_divider),
@@ -16568,7 +16635,7 @@ impl App {
             .on_press(Message::DragWindow)
             .on_double_click(Message::ToggleMaximizeWindow);
 
-        let lcd_w = (self.window_size.width - 610.0).clamp(190.0, 440.0);
+        let lcd_w = (self.window_size.width - 640.0).clamp(160.0, 440.0);
         let lcd_inner: Element<'_, Message> = if let Some(track) = &self.current_track {
             let art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
                 && let Some(handle) = self.artwork_cache.get(&thumbnail_url(raw))
@@ -17844,7 +17911,7 @@ impl App {
         .padding([14, 18])
         .width(Length::Fill);
 
-        let xfade_on = self.settings.crossfade_enabled;
+        let xfade_on = self.is_mix_active();
         let mut xfade_col = column![switch_row(
             t.lbl_crossfade,
             t.desc_crossfade,
@@ -19639,7 +19706,7 @@ impl App {
         let p = theme::palette(self.settings.theme);
         let t = self.tr();
         let accent = theme::accent_color(self.settings.theme);
-        let xfade_on = self.settings.crossfade_enabled;
+        let xfade_on = self.is_mix_active();
         let handles = handles_for_curve(&self.settings.crossfade_curve);
         let linked = handles.linked;
 
@@ -28313,5 +28380,138 @@ mod tests {
         assert!(!app.mix_popover_anchors_top());
         app.fullscreen_now_playing = true;
         assert!(!app.mix_popover_anchors_top());
+    }
+
+    #[test]
+    fn will_dj_voice_announce_requires_dj_mode_and_not_looping() {
+        let mut app = test_app();
+        app.settings.true_dj_enabled = false;
+        app.settings.dj_voice_enabled = true;
+        assert!(!app.dj_radio.is_active());
+        assert!(!app.will_dj_voice_announce(false));
+        assert!(!app.will_dj_voice_announce(true));
+
+        // True DJ enabled activates announcement when not looping the same track.
+        app.settings.true_dj_enabled = true;
+        assert!(app.will_dj_voice_announce(false));
+        assert!(!app.will_dj_voice_announce(true));
+
+        // Voice disabled suppresses announcement even when True DJ is on.
+        app.settings.dj_voice_enabled = false;
+        assert!(!app.will_dj_voice_announce(false));
+
+        // Active DJ Radio also activates announcement when voice is enabled and not looping.
+        app.settings.true_dj_enabled = false;
+        app.settings.dj_voice_enabled = true;
+        app.likes = (1..=6).map(|id| test_track(id, 180_000)).collect();
+        for id in 1..=6 {
+            app.dj_play_stats_cache.insert(
+                id,
+                TrackPlayStats {
+                    track_id: id,
+                    play_count: 10 - id,
+                    total_played_ms: 180_000,
+                    last_played_at: 1_700_000_000,
+                },
+            );
+        }
+        let lib = DjRadioLibrary {
+            likes: &app.likes,
+            feed: &[],
+            playlist_tracks: &[],
+            discovery_pool: &[],
+            genre_discovery: &app.dj_genre_discovery,
+            prompt_discovery: &app.dj_prompt_discovery,
+            discovery_seed: None,
+            play_stats: &app.dj_play_stats_cache,
+            blocked_tracks: app.queue.blocked_tracks(),
+            blocked_artists: app.queue.blocked_artists(),
+            drm_policy: app.effective_shuffle_drm_policy(),
+            include_discovery: false,
+        };
+        assert!(
+            app.dj_radio
+                .start_or_switch(&lib, Some(DjChapterKind::HeavyRotation), 12)
+                .is_some()
+        );
+        assert!(app.dj_radio.is_active());
+        assert!(app.will_dj_voice_announce(false));
+        assert!(!app.will_dj_voice_announce(true));
+    }
+
+    #[test]
+    fn script_set_crossfade_promotes_none_to_auto_and_keeps_is_mix_active_consistent() {
+        let mut app = test_app();
+
+        // SetCrossfade enabling while mix_transition == None promotes to Auto.
+        app.settings.mix_transition = MixTransitionStyle::None;
+        app.settings.crossfade_enabled = false;
+        assert!(!app.is_mix_active());
+        let _ = app.execute_script_command(
+            "test",
+            ScriptCommand::SetCrossfade {
+                enabled: true,
+                duration_secs: Some(6.0),
+            },
+        );
+        assert!(app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!((app.settings.crossfade_duration_secs - 6.0).abs() < 1e-6);
+        assert!(app.is_mix_active());
+
+        // SetCrossfade disabling preserves mix_transition and turns is_mix_active off.
+        app.settings.mix_transition = MixTransitionStyle::None;
+        let _ = app.execute_script_command(
+            "test",
+            ScriptCommand::SetCrossfade {
+                enabled: false,
+                duration_secs: None,
+            },
+        );
+        assert!(!app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::None);
+        assert!(!app.is_mix_active());
+
+        // SetCrossfadeAdvanced with enabled: None does not promote None -> Auto.
+        let _ = app.execute_script_command(
+            "test",
+            ScriptCommand::SetCrossfadeAdvanced {
+                enabled: None,
+                duration_secs: Some(5.0),
+                curve: None,
+                split_enabled: None,
+                fade_in_secs: None,
+                fade_out_secs: None,
+            },
+        );
+        assert!(!app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::None);
+        assert!(!app.is_mix_active());
+
+        // SetCrossfadeAdvanced enabling while mix_transition == None promotes to Auto.
+        let _ = app.execute_script_command(
+            "test",
+            ScriptCommand::SetCrossfadeAdvanced {
+                enabled: Some(true),
+                duration_secs: None,
+                curve: None,
+                split_enabled: None,
+                fade_in_secs: None,
+                fade_out_secs: None,
+            },
+        );
+        assert!(app.settings.crossfade_enabled);
+        assert_eq!(app.settings.mix_transition, MixTransitionStyle::Auto);
+        assert!(app.is_mix_active());
+
+        // is_mix_active() requires both crossfade_enabled and a non-None style.
+        app.settings.crossfade_enabled = true;
+        app.settings.mix_transition = MixTransitionStyle::None;
+        assert!(!app.is_mix_active());
+        app.settings.crossfade_enabled = false;
+        app.settings.mix_transition = MixTransitionStyle::Blend;
+        assert!(!app.is_mix_active());
+        app.settings.crossfade_enabled = true;
+        assert!(app.is_mix_active());
     }
 }
