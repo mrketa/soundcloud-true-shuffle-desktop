@@ -186,12 +186,32 @@ fi
 cp -R "$BUNDLE_DIR" "$STAGING_DIR/${APP_NAME}.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$STAGING_DIR" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH" >/dev/null
+sync
+sleep 2
+
+HDIUTIL_OK=0
+for attempt in 1 2 3 4 5; do
+  rm -f "$DMG_PATH"
+  if [[ -d "/Volumes/$APP_NAME" ]]; then
+    hdiutil detach "/Volumes/$APP_NAME" -force >/dev/null 2>&1 || true
+  fi
+  if hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$STAGING_DIR" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH" >/dev/null; then
+    HDIUTIL_OK=1
+    break
+  fi
+  echo "hdiutil create failed (attempt ${attempt}/5), retrying in $((attempt * 5))s..." >&2
+  sleep $((attempt * 5))
+done
+
+if [[ "$HDIUTIL_OK" -ne 1 ]]; then
+  echo "ERROR: hdiutil create failed after 5 attempts" >&2
+  exit 1
+fi
 
 rm -rf "$STAGING_DIR"
 
