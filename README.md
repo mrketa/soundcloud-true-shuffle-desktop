@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The native SoundCloud desktop app that actually shuffles your entire library.</strong><br />
-  Gapless audio, Studio EQ &amp; Crossfade, synced lyrics, local AI DJ, 4 native layouts, and ~0% GPU in tray mode — for Windows, macOS, and Linux.
+  Gapless audio, Studio EQ &amp; Crossfade, synced lyrics, local AI DJ, 4 native layouts, and ~0% GPU in tray mode. Available for Windows, macOS, and Linux.
 </p>
 
 <p align="center">
@@ -23,6 +23,8 @@
   &nbsp;&middot;&nbsp;
   <a href="#why-switch-from-the-browser">Why Switch?</a>
   &nbsp;&middot;&nbsp;
+  <a href="#performance-vs-browser">Performance</a>
+  &nbsp;&middot;&nbsp;
   <a href="#features">Features</a>
   &nbsp;&middot;&nbsp;
   <a href="#screenshots">Screenshots</a>
@@ -31,24 +33,41 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/main-obsidian.png" alt="SoundCloud True Shuffle Desktop — Obsidian Main View" width="100%" />
+  <img src="docs/screenshots/main-obsidian.png" alt="SoundCloud True Shuffle Desktop: Obsidian Main View" width="100%" />
 </p>
 
 ---
 
 ## Why switch from the browser?
 
-SoundCloud's web player only shuffles the few dozen tracks currently loaded in your tab — and keeps eating RAM and GPU while you game or work. **SoundCloud True Shuffle Desktop** replaces the browser tab with a fast, native desktop player.
+SoundCloud's web player only shuffles the few dozen tracks currently loaded in your tab, while keeping RAM and GPU busy in the background as you game or work. **SoundCloud True Shuffle Desktop** replaces that browser tab with a fast, native desktop player.
 
 | | SoundCloud in Browser | SoundCloud True Shuffle Desktop |
 | --- | --- | --- |
 | **Shuffle** | Loops the ~50 tracks currently loaded | **True shuffle** across your entire library & merged playlists |
-| **While Gaming** | Heavy browser tab eats RAM & GPU | **Tray mode (~0% GPU)** — music, media keys & hotkeys stay active |
+| **While Gaming** | Heavy browser tab eats RAM & GPU | **Tray mode (~0% GPU):** music, media keys & hotkeys stay active |
 | **Sound & Transitions** | Plain playback, uneven track loudness | **Gapless crossfade**, 5-band EQ, Auto-Level & Slowed / Nightcore |
 | **Look & Feel** | One fixed web interface | **4 native layouts** (Studio Matte, Liquid Glass, Apple Music, Spotify) & **13 themes** |
 | **Discovery & Vibes** | Manual queue skipping | **Floating AI DJ** (vibe chapters, 1-click skip, optional local voice) & **Track Radio** |
 | **Lyrics & Controls** | None | **Synced live lyrics**, Artist pages, dock output switcher & Mini-Player |
 | **Privacy** | Web trackers & bloat | **Zero telemetry**, OS keychain login, 100% open source |
+
+---
+
+## Performance vs. Browser
+
+Because the app is written in native Rust instead of wrapping a Chromium browser (Electron), it uses a fraction of the resources and stays completely out of the way during games or heavy workloads.
+
+| Metric | SoundCloud in Chromium Browser *(typical)* | SoundCloud True Shuffle Desktop *(v0.4.0)* | Advantage |
+| --- | --- | --- | --- |
+| **Background / Tray RAM** | ~450 - 900 MB *(browser + renderer + GPU)* | **~80 MB Private** *(~124 MB Working Set)* | **~5 - 10x less RAM** |
+| **GPU Usage in Tray** | Active browser compositor & animations | **0% GPU** *(window surface destroyed)* | **Zero GPU contention** |
+| **Idle CPU (Window / Tray)** | ~1 - 5% CPU *(JS timers & DOM updates)* | **0.01% total CPU** *(15.6 ms over 10 s)* | **Virtually zero CPU** |
+| **Heavy Library Scrolling** | DOM reflows & infinite-scroll stutter | **0.23% total CPU** *(virtualized 10,000+ tracks)* | **Instant, jitter-free** |
+| **Core Audio Engine** | Web Audio + JS garbage collection | **~8.7 MB Private / 0.08% CPU** *(lock-free native)* | **No GC audio glitches** |
+| **Unused Optional Features** | Bundled scripts stay resident in memory | **0 MB RAM** *(AI DJ Voice, Scripts, DRM helper)* | **Spawned only on demand** |
+
+<sub>Measured on Windows 11 x64 (16-thread CPU) in `v0.4.0` release builds: active window idle `~194 MB` Working Set (`0.01%` total CPU), rapid scrolling `0.23%` total CPU (`3.56%` of 1 core), tray mode `~79.6 MB` Private / `~124 MB` Working Set with `0` visible windows. Core dual-deck crossfade benchmark: `8.67 MB` Private / `25.34 MB` Working Set and `0.08%` system CPU.</sub>
 
 ---
 
@@ -68,7 +87,7 @@ SoundCloud's web player only shuffles the few dozen tracks currently loaded in y
   <tr>
     <td width="50%" valign="top">
       <strong>Floating AI DJ &amp; Track Radio</strong><br />
-      Click the animated DJ orb for Spotify-style radio chapters, 1-click Vibe Skip, and genre discovery — or launch Track Radio from any song. Optionally enable 100% local AI voice hosts (3 quality tiers, 0 MB RAM when off).
+      Click the animated DJ orb for Spotify-style radio chapters, 1-click Vibe Skip, and genre discovery, or launch Track Radio from any song. Optionally enable 100% local AI voice hosts (3 quality tiers, 0 MB RAM when off).
     </td>
     <td width="50%" valign="top">
       <strong>4 Native Layouts &amp; 13 Themes</strong><br />
@@ -88,7 +107,7 @@ SoundCloud's web player only shuffles the few dozen tracks currently loaded in y
   <tr>
     <td width="50%" valign="top">
       <strong>Scriptable &amp; OBS-Ready</strong><br />
-      Run sandboxed JS scripts or connect OBS, Stream Deck, and bots via the opt-in localhost Companion API — with a 1-click <em>Copy AI Spec</em> button to vibecode custom plugins. <a href="https://mrketa.github.io/soundcloud-true-shuffle-desktop/">Read the Docs &rarr;</a>
+      Run sandboxed JS scripts or connect OBS, Stream Deck, and bots via the opt-in localhost Companion API, with a 1-click <em>Copy AI Spec</em> button to vibecode custom plugins. <a href="https://mrketa.github.io/soundcloud-true-shuffle-desktop/">Read the Docs &rarr;</a>
     </td>
     <td width="50%" valign="top">
       <strong>Auto-Updates &amp; Portable Mode</strong><br />
@@ -102,22 +121,22 @@ SoundCloud's web player only shuffles the few dozen tracks currently loaded in y
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/audio-studio.png" alt="Audio Studio — Custom Bézier Crossfade and 5-Band Equalizer" width="100%" />
+  <img src="docs/screenshots/audio-studio.png" alt="Audio Studio: Custom Bézier Crossfade and 5-Band Equalizer" width="100%" />
   <br />
-  <sub><strong>Audio Studio</strong> — Custom Bézier crossfade editor (Linked/Split) and 5-band equalizer</sub>
+  <sub><strong>Audio Studio:</strong> Custom Bézier crossfade editor (Linked/Split) and 5-band equalizer</sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/settings-catppuccin.png" alt="Settings — Catppuccin Mocha Theme" width="100%" />
+      <img src="docs/screenshots/settings-catppuccin.png" alt="Settings: Catppuccin Mocha Theme" width="100%" />
       <br />
-      <sub><strong>Settings</strong> — Catppuccin Mocha theme</sub>
+      <sub><strong>Settings:</strong> Catppuccin Mocha theme</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/light-now-playing.png" alt="Catppuccin Latte (Light) — Now Playing Showcase" width="100%" />
+      <img src="docs/screenshots/light-now-playing.png" alt="Catppuccin Latte (Light): Now Playing Showcase" width="100%" />
       <br />
-      <sub><strong>Catppuccin Latte (Light)</strong> — Now Playing showcase</sub>
+      <sub><strong>Catppuccin Latte (Light):</strong> Now Playing showcase</sub>
     </td>
   </tr>
 </table>
@@ -153,7 +172,7 @@ Ready-to-use manifests are maintained under [`packaging/`](packaging/) and attac
 
 - **macOS Gatekeeper & Intel Macs:** Releases are ad-hoc signed (no Apple Developer ID). If Gatekeeper blocks first launch, run `xattr -cr "/Applications/SoundCloud True Shuffle Desktop.app"` once (or right-click → Open). Local AI DJ Voice runs on Apple Silicon (`arm64`); Intel (`x86_64`) supports all playback, EQ, crossfade, True Shuffle, and DJ queue features (ONNX Runtime no longer ships Intel macOS binaries).
 - **Linux Runtime Libraries:** Requires `libasound2`, `libgtk-3-0`, `libwebkit2gtk-4.1-0`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, and `libssl3`. On minimal window managers without a D-Bus Secret Service daemon, session tokens fall back to a `0600` file at `~/.local/share/sc-desktop-player/session.json`.
-- **SoundCloud Go+ (Widevine DRM):** Non-DRM tracks play natively on all OSes with full Studio FX. Widevine-protected Go+ tracks spin up an on-demand DRM sidecar only when needed — hidden WebView2 on Windows, or an installed Chromium browser (Chrome, Brave, Edge, Vivaldi, Chromium) via headless CDP on macOS & Linux (falling back to WKWebView / WebKitGTK). Override with `SC_DRM_BACKEND=cdp|webview` and `SC_DRM_CHROME_PATH`.
+- **SoundCloud Go+ (Widevine DRM):** Non-DRM tracks play natively on all OSes with full Studio FX. Widevine-protected Go+ tracks spin up an on-demand DRM sidecar only when needed: hidden WebView2 on Windows, or an installed Chromium browser (Chrome, Brave, Edge, Vivaldi, Chromium) via headless CDP on macOS & Linux (falling back to WKWebView / WebKitGTK). Override with `SC_DRM_BACKEND=cdp|webview` and `SC_DRM_CHROME_PATH`.
 
 </details>
 
@@ -175,7 +194,7 @@ Ready-to-use manifests are maintained under [`packaging/`](packaging/) and attac
 | `F11` | Toggle Fullscreen |
 | `Esc` | Cancel Edit / Close Popover |
 
-#### Global Defaults *(fully rebindable in Settings — active in Tray & Fullscreen Games)*
+#### Global Defaults *(fully rebindable in Settings, active in Tray & Fullscreen Games)*
 
 | Shortcut | Action |
 | --- | --- |
@@ -191,10 +210,10 @@ Ready-to-use manifests are maintained under [`packaging/`](packaging/) and attac
 
 ## Privacy & Security
 
-- **OS-Encrypted Login** — Session tokens are stored in Windows Credential Manager, macOS Keychain, or Linux Secret Service (with a `0600` fallback on minimal Linux setups).
-- **Safe Account Actions** — Likes, unlikes, and playlist saves open a visible, user-controlled `soundcloud.com` window — no hidden browser automation and no anti-bot or CAPTCHA bypassing.
-- **Zero Telemetry** — No analytics, tracking beacons, or background reporting.
-- **Opt-In Local AI** — No voice models are bundled with the app or installers. They download from HuggingFace only if you turn on AI DJ Voice, and run 100% locally on your CPU.
+- **OS-Encrypted Login:** Session tokens are stored in Windows Credential Manager, macOS Keychain, or Linux Secret Service (with a `0600` fallback on minimal Linux setups).
+- **Safe Account Actions:** Likes, unlikes, and playlist saves open a visible, user-controlled `soundcloud.com` window, with no hidden browser automation and no anti-bot or CAPTCHA bypassing.
+- **Zero Telemetry:** No analytics, tracking beacons, or background reporting.
+- **Opt-In Local AI:** No voice models are bundled with the app or installers. They download from HuggingFace only if you turn on AI DJ Voice, and run 100% locally on your CPU.
 
 ---
 
