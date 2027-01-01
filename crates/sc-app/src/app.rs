@@ -1428,7 +1428,6 @@ pub struct App {
     dj_voice_client: DjVoiceClient,
     dj_voice_status: DjVoiceStatus,
     dj_script_gen: DjScriptGenerator,
-    dj_tracks_since_spoke: usize,
     dj_last_spoken_line: Option<String>,
     dj_transcript: VecDeque<DjChatEntry>,
     dj_prompt_input: String,
@@ -1834,7 +1833,6 @@ impl App {
             dj_voice_client,
             dj_voice_status,
             dj_script_gen: DjScriptGenerator::new(),
-            dj_tracks_since_spoke: 0,
             dj_last_spoken_line: None,
             dj_transcript: VecDeque::new(),
             dj_prompt_input: String::new(),
@@ -2778,32 +2776,6 @@ impl App {
             Message::RuntimeReady(handle) => {
                 self.rt_handle = Some(handle.clone());
                 handle.spawn_blocking(crate::drm_deck::sweep_stale_drm_temp_dirs);
-                if self.settings.true_dj_enabled
-                    && self.settings.dj_voice_enabled
-                    && !self.dj_voice_client.is_running()
-                {
-                    let cache_dir = self
-                        .storage
-                        .as_ref()
-                        .and_then(|st| st.lock().ok().map(|g| g.base_dir().join("dj-voice")))
-                        .unwrap_or_else(|| sc_storage::default_data_dir().join("dj-voice"));
-                    match self
-                        .dj_voice_client
-                        .ensure_started(&cache_dir, self.settings.dj_voice_model)
-                    {
-                        Ok(()) => {
-                            self.dj_voice_status = DjVoiceStatus::Starting;
-                            self.dj_pending_cold_open = true;
-                        }
-                        Err(err) => {
-                            crate::diagnostics::error(
-                                "dj-voice",
-                                format!("deferred boot start failed: {err}"),
-                            );
-                            self.dj_voice_status = DjVoiceStatus::Error(err);
-                        }
-                    }
-                }
                 if let Some(mut search_rx) = self.companion_search_rx.take() {
                     let search_cache = Arc::clone(&self.script_search_cache);
                     handle.spawn(async move {
@@ -5211,8 +5183,8 @@ impl App {
                 self.settings.true_dj_enabled = !self.settings.true_dj_enabled;
                 self.persist_settings();
                 if self.settings.true_dj_enabled {
-                    if self.settings.dj_voice_enabled {
-                        self.start_dj_voice_sidecar(true);
+                    if self.settings.dj_voice_enabled && self.dj_radio.is_active() {
+                        self.start_dj_voice_sidecar(false);
                     }
                     let moved = self
                         .queue
@@ -5246,7 +5218,10 @@ impl App {
                     let msg = format!("DJ Archetype: {} (reordered {moved})", arch.label());
                     self.last_dj_status = Some(msg.clone());
                     self.status_line = msg;
-                    if self.settings.dj_voice_enabled && self.is_playing() {
+                    if self.settings.dj_voice_enabled
+                        && self.dj_radio.is_active()
+                        && self.is_playing()
+                    {
                         let cur = self.current_track.clone();
                         self.trigger_dj_announcement(DjAnnounceReason::VibeSwitch, cur.as_ref());
                     }
@@ -5269,6 +5244,7 @@ impl App {
                 self.status_line = msg;
                 self.show_toast(format!("Optimized {moved} queue slots"));
                 if self.settings.true_dj_enabled
+                    && self.dj_radio.is_active()
                     && self.settings.dj_voice_enabled
                     && self.is_playing()
                 {
@@ -5316,7 +5292,7 @@ impl App {
                         self.persist_queue();
                     }
                     self.persist_settings();
-                    self.start_dj_voice_sidecar(true);
+                    self.start_dj_voice_sidecar(false);
                     self.show_toast("AI DJ Voice enabled");
                 } else {
                     self.persist_settings();
@@ -5354,7 +5330,6 @@ impl App {
             }
             Message::SelectDjTalkFrequency(freq) => {
                 self.settings.dj_talk_frequency = freq;
-                self.dj_tracks_since_spoke = 0;
                 self.persist_settings();
                 Task::none()
             }
@@ -5477,6 +5452,8 @@ impl App {
             Message::StopDjRadio => {
                 self.deactivate_dj_radio();
                 self.cancel_dj_voice_overlay();
+                self.dj_pending_cold_open = false;
+                self.dj_pending_chapter_announce = None;
                 self.persist_queue();
                 self.status_line = "DJ session stopped".to_string();
                 self.show_toast("DJ stopped");
@@ -7718,10 +7695,9 @@ impl App {
     }
 
     fn maybe_cold_open_on_start(&mut self, track: &Track) {
-        if !self.settings.true_dj_enabled || !self.settings.dj_voice_enabled {
+        if !self.dj_radio.is_active() || !self.settings.dj_voice_enabled {
             return;
         }
-        self.dj_tracks_since_spoke = 0;
         if matches!(self.dj_voice_status, DjVoiceStatus::Ready { .. }) {
             self.trigger_dj_announcement(DjAnnounceReason::ColdOpen, Some(track));
         } else {
@@ -7833,9 +7809,7 @@ impl App {
     }
 
     fn will_dj_voice_announce(&self, looping_same: bool) -> bool {
-        (self.dj_radio.is_active() || self.settings.true_dj_enabled)
-            && self.settings.dj_voice_enabled
-            && !looping_same
+        self.dj_radio.is_active() && self.settings.dj_voice_enabled && !looping_same
     }
 
     fn is_upcoming_dj_chapter_boundary(&self, next_id: u64) -> bool {
@@ -7895,18 +7869,6 @@ impl App {
     fn maybe_announce_natural_transition(&mut self, incoming: &Track) {
         if self.dj_radio.is_active() {
             let _ = self.on_dj_radio_track_advanced(incoming, false);
-            return;
-        }
-        if !self.settings.true_dj_enabled || !self.settings.dj_voice_enabled {
-            return;
-        }
-        let Some(every) = self.settings.dj_talk_frequency.tracks_per_announcement() else {
-            return;
-        };
-        self.dj_tracks_since_spoke = self.dj_tracks_since_spoke.saturating_add(1);
-        if self.dj_tracks_since_spoke >= every {
-            self.dj_tracks_since_spoke = 0;
-            self.trigger_dj_announcement(DjAnnounceReason::SetTransition, Some(incoming));
         }
     }
 
@@ -27548,7 +27510,6 @@ mod tests {
             dj_voice_client: DjVoiceClient::new(),
             dj_voice_status: DjVoiceStatus::Off,
             dj_script_gen: DjScriptGenerator::new(),
-            dj_tracks_since_spoke: 0,
             dj_last_spoken_line: None,
             dj_transcript: VecDeque::new(),
             dj_prompt_input: String::new(),
@@ -29519,10 +29480,13 @@ mod tests {
         assert!(!app.will_dj_voice_announce(false));
         assert!(!app.will_dj_voice_announce(true));
 
-        // True DJ enabled activates announcement when not looping the same track.
+        // True DJ setting alone does NOT announce during regular non-DJ playback.
         app.settings.true_dj_enabled = true;
-        assert!(app.will_dj_voice_announce(false));
+        assert!(!app.will_dj_voice_announce(false));
         assert!(!app.will_dj_voice_announce(true));
+        app.maybe_cold_open_on_start(&test_track(1, 180_000));
+        assert!(!app.dj_pending_cold_open);
+        assert!(!app.dj_voice_client.is_running());
 
         // Voice disabled suppresses announcement even when True DJ is on.
         app.settings.dj_voice_enabled = false;
