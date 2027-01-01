@@ -44,7 +44,9 @@ use sc_shuffle::{
 };
 use sc_storage::AppStorage;
 
-use crate::anim::{EaseCurve, EasedColor, EasedValue, ease_out_back, ease_out_cubic};
+use crate::anim::{
+    EaseCurve, EasedColor, EasedValue, ease_out_back, ease_out_cubic, stagger_progress,
+};
 use crate::artwork::{
     ArtworkMemoryCache, DecodedThumbRgba, artwork_fallback_urls, decode_artwork_and_color,
     is_valid_image_bytes, large_artwork_url, thumbnail_url,
@@ -55,8 +57,9 @@ use crate::drm_deck::{DrmDeck, DrmTelemetry};
 use crate::eq_editor::EqCurveEditor;
 use crate::i18n;
 use crate::icons::{
-    BootSplashWaveIcon, DjOrbIcon, IconKind, NavIcon, NavIconKind, PlayingBarsIcon,
-    TransportIcon, TypingDotsIcon, UiIcon, UiIconKind, brand_logo_handle,
+    AmbientCoverAura, BootSplashWaveIcon, DjOrbIcon, IconKind, NavIcon, NavIconKind,
+    PlayPulseHalo, PlayingBarsIcon, TransportIcon, TypingDotsIcon, UiIcon, UiIconKind,
+    brand_logo_handle,
 };
 use crate::theme::{self, FONT_BOLD, FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD};
 use crate::updater::{
@@ -1519,6 +1522,11 @@ pub struct App {
     shuffle_dot_anim: EasedValue,
     repeat_dot_anim: EasedValue,
     mix_dot_anim: EasedValue,
+    crossfade_glow_anim: EasedValue,
+    theme_veil_anim: EasedValue,
+    theme_veil_color: iced::Color,
+    play_pulse_anim: EasedValue,
+    mini_enter_anim: EasedValue,
     app_started_at: Instant,
     anim_now: Instant,
 
@@ -1880,40 +1888,40 @@ impl App {
             update_checking: false,
             update_stage: UpdateStage::Idle,
             update_download_progress: Arc::new(AtomicU8::new(0)),
-            dock_anim: EasedValue::with_curve(0.0, 220, EaseCurve::QuintOut),
+            dock_anim: EasedValue::with_curve(0.0, 320, EaseCurve::QuintOut),
             sidebar_anim: EasedValue::with_curve(0.0, 280, EaseCurve::QuintOut),
             right_panel_anim: EasedValue::with_curve(0.0, 300, EaseCurve::QuintOut),
-            view_enter_anim: EasedValue::with_curve(0.0, 260, EaseCurve::QuintOut),
-            waveform_reveal_anim: EasedValue::new(1.0, 220),
+            view_enter_anim: EasedValue::with_curve(0.0, 380, EaseCurve::QuintOut),
+            waveform_reveal_anim: EasedValue::with_curve(1.0, 540, EaseCurve::QuintOut),
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(initial_vol, 140),
-            toast_anim: EasedValue::with_curve(0.0, 180, EaseCurve::QuintOut),
-            dj_chat_anim: EasedValue::with_curve(0.0, 190, EaseCurve::SpringBack),
-            mix_popover_anim: EasedValue::with_curve(0.0, 185, EaseCurve::SpringBack),
-            output_device_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
-            profile_menu_anim: EasedValue::with_curve(0.0, 165, EaseCurve::SpringBack),
-            error_popover_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
-            context_menu_anim: EasedValue::with_curve(0.0, 140, EaseCurve::SpringBack),
+            toast_anim: EasedValue::with_curve(0.0, 260, EaseCurve::QuintOut),
+            dj_chat_anim: EasedValue::with_curve(0.0, 260, EaseCurve::SpringBack),
+            mix_popover_anim: EasedValue::with_curve(0.0, 250, EaseCurve::SpringBack),
+            output_device_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            profile_menu_anim: EasedValue::with_curve(0.0, 230, EaseCurve::SpringBack),
+            error_popover_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            context_menu_anim: EasedValue::with_curve(0.0, 210, EaseCurve::SpringBack),
             closing_context_menu: None,
-            fullscreen_anim: EasedValue::with_curve(0.0, 240, EaseCurve::QuintOut),
-            onboarding_anim: EasedValue::with_curve(0.0, 230, EaseCurve::QuintOut),
-            onboarding_step_anim: EasedValue::with_curve(1.0, 175, EaseCurve::QuintOut),
+            fullscreen_anim: EasedValue::with_curve(0.0, 460, EaseCurve::QuintOut),
+            onboarding_anim: EasedValue::with_curve(0.0, 360, EaseCurve::QuintOut),
+            onboarding_step_anim: EasedValue::with_curve(1.0, 240, EaseCurve::QuintOut),
             list_filter_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
             xfade_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             eq_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
-            fs_lyrics_split_anim: EasedValue::with_curve(0.0, 420, EaseCurve::InOutCubic),
+            fs_lyrics_split_anim: EasedValue::with_curve(0.0, 580, EaseCurve::InOutCubic),
             closing_lyrics_data: None,
             closing_lyrics_active_idx: None,
-            lyric_focus_anim: EasedValue::with_curve(1.0, 240, EaseCurve::QuintOut),
+            lyric_focus_anim: EasedValue::with_curve(1.0, 320, EaseCurve::QuintOut),
             lyrics_prev_active_idx: None,
-            lyrics_panel_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
-            lyrics_fs_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
-            fs_ambient_color: EasedColor::new(520),
-            hero_ambient_color: EasedColor::new(480),
-            track_change_anim: EasedValue::with_curve(1.0, 260, EaseCurve::ExpoOut),
+            lyrics_panel_scroll_anim: EasedValue::with_curve(0.0, 420, EaseCurve::QuintOut),
+            lyrics_fs_scroll_anim: EasedValue::with_curve(0.0, 420, EaseCurve::QuintOut),
+            fs_ambient_color: EasedColor::new(850),
+            hero_ambient_color: EasedColor::new(720),
+            track_change_anim: EasedValue::with_curve(1.0, 420, EaseCurve::ExpoOut),
             track_change_dir: 1.0,
-            play_state_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            play_state_anim: EasedValue::with_curve(0.0, 320, EaseCurve::SpringBack),
             mix_save_anim: EasedValue::with_curve(0.0, 165, EaseCurve::QuintOut),
             playback_notice_anim: EasedValue::with_curve(0.0, 200, EaseCurve::QuintOut),
             closing_playback_notice: None,
@@ -1928,6 +1936,11 @@ impl App {
                 170,
                 EaseCurve::SpringBack,
             ),
+            crossfade_glow_anim: EasedValue::with_curve(0.0, 360, EaseCurve::QuintOut),
+            theme_veil_anim: EasedValue::with_curve(0.0, 280, EaseCurve::QuintOut),
+            theme_veil_color: iced::Color::TRANSPARENT,
+            play_pulse_anim: EasedValue::with_curve(1.0, 420, EaseCurve::QuintOut),
+            mini_enter_anim: EasedValue::with_curve(1.0, 320, EaseCurve::QuintOut),
             app_started_at: Instant::now(),
             anim_now: Instant::now(),
             script_manager,
@@ -1998,9 +2011,9 @@ impl App {
             boot_audio_ready: false,
             boot_data_ready: false,
             boot_started_at: Instant::now(),
-            boot_splash_anim: EasedValue::with_curve(1.0, 340, EaseCurve::QuintOut),
-            boot_logo_anim: EasedValue::with_curve(0.0, 420, EaseCurve::SpringBack),
-            boot_reveal_anim: EasedValue::with_curve(0.0, 520, EaseCurve::QuintOut),
+            boot_splash_anim: EasedValue::with_curve(1.0, 520, EaseCurve::QuintOut),
+            boot_logo_anim: EasedValue::with_curve(0.0, 560, EaseCurve::SpringBack),
+            boot_reveal_anim: EasedValue::with_curve(0.0, 720, EaseCurve::QuintOut),
             boot_progress_anim: EasedValue::with_curve(0.22, 260, EaseCurve::QuintOut),
         };
         app.boot_logo_anim.reset_and_animate(0.0, 1.0);
@@ -2347,6 +2360,10 @@ impl App {
             });
         self.mix_dot_anim
             .snap(if self.is_mix_active() { 1.0 } else { 0.0 });
+        self.crossfade_glow_anim.snap(0.0);
+        self.theme_veil_anim.snap(0.0);
+        self.play_pulse_anim.snap(1.0);
+        self.mini_enter_anim.snap(1.0);
         self.boot_splash_visible = false;
         self.boot_splash_anim.snap(0.0);
         self.boot_logo_anim.snap(1.0);
@@ -2453,6 +2470,10 @@ impl App {
             || self.shuffle_dot_anim.is_active()
             || self.repeat_dot_anim.is_active()
             || self.mix_dot_anim.is_active()
+            || self.crossfade_glow_anim.is_active()
+            || self.theme_veil_anim.is_active()
+            || self.play_pulse_anim.is_active()
+            || self.mini_enter_anim.is_active()
             || self.boot_splash_visible
             || self.boot_splash_anim.is_active()
             || self.boot_logo_anim.is_active()
@@ -2579,6 +2600,10 @@ impl App {
                 self.shuffle_dot_anim.tick(now);
                 self.repeat_dot_anim.tick(now);
                 self.mix_dot_anim.tick(now);
+                self.crossfade_glow_anim.tick(now);
+                self.theme_veil_anim.tick(now);
+                self.play_pulse_anim.tick(now);
+                self.mini_enter_anim.tick(now);
                 self.boot_splash_anim.tick(now);
                 self.boot_logo_anim.tick(now);
                 self.boot_reveal_anim.tick(now);
@@ -2629,6 +2654,7 @@ impl App {
             }
             Message::MiniWindowOpened(id) => {
                 self.mini_window = Some(id);
+                self.mini_enter_anim.reset_and_animate(0.0, 1.0);
                 Task::batch([
                     window::raw_id::<Message>(id).map(Message::MiniWindowRawId),
                     self.ensure_pinned_and_hero_artwork(),
@@ -3783,6 +3809,7 @@ impl App {
                 Task::none()
             }
             Message::TogglePlayPause => {
+                self.play_pulse_anim.reset_and_animate(0.0, 1.0);
                 if let Some(notice) = self.playback_notice.clone() {
                     self.consecutive_playback_errors = 0;
                     let retry_track = match notice {
@@ -3819,6 +3846,7 @@ impl App {
                         return self.start_playing_track(track);
                     }
                     self.push_platform_now_playing(true);
+                    self.sync_indicator_dots();
                     return Task::none();
                 }
                 if let Some(engine) = &self.engine {
@@ -3861,6 +3889,7 @@ impl App {
                         return self.start_playing_track(track);
                     }
                     self.push_platform_now_playing(true);
+                    self.sync_indicator_dots();
                 }
                 Task::none()
             }
@@ -6058,6 +6087,10 @@ impl App {
                 self.queue_visible_queue_artwork_fetches()
             }
             Message::SelectTheme(mode) => {
+                if mode != self.settings.theme {
+                    self.theme_veil_color = theme::palette(self.settings.theme).bg_base;
+                    self.theme_veil_anim.reset_and_animate(0.82, 0.0);
+                }
                 self.settings.theme = mode;
                 theme::set_palette_override(None);
                 self.script_palette_owner = None;
@@ -9999,6 +10032,13 @@ impl App {
                 return self.start_playing_track(track);
             }
         }
+        let xfade_live = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.telemetry().crossfade_active)
+            || self.drm_fade_out_deadline.is_some();
+        self.crossfade_glow_anim
+            .set_target(if xfade_live { 1.0 } else { 0.0 });
         let drm_poll = self.drm_deck.poll();
         if let Some((err_gen, ref err_msg)) = drm_poll.error
             && self.active_backend == ActiveBackend::Native
@@ -13182,6 +13222,19 @@ impl App {
             if let Some(menu) = ctx_menu {
                 s = s.push(menu);
             }
+            let veil_a = self.theme_veil_anim.value().clamp(0.0, 1.0);
+            if veil_a > 0.01 {
+                let veil_color = theme::with_alpha(self.theme_veil_color, veil_a * 0.55);
+                s = s.push(
+                    container(Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(veil_color.into()),
+                            ..Default::default()
+                        }),
+                );
+            }
             return s.into();
         }
 
@@ -13288,6 +13341,19 @@ impl App {
         }
         if let Some(menu) = ctx_menu {
             s = s.push(menu);
+        }
+        let veil_a = self.theme_veil_anim.value().clamp(0.0, 1.0);
+        if veil_a > 0.01 {
+            let veil_color = theme::with_alpha(self.theme_veil_color, veil_a * 0.55);
+            s = s.push(
+                container(Space::new().width(Length::Fill).height(Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(veil_color.into()),
+                        ..Default::default()
+                    }),
+            );
         }
         s.into()
     }
@@ -17472,6 +17538,7 @@ impl App {
                 bars: &self.current_waveform,
                 progress,
                 reveal: self.waveform_reveal_anim.value(),
+                crossfade_glow: self.crossfade_glow_anim.value(),
                 edge_to_edge: true,
                 on_seek: Message::SeekFraction,
             })
@@ -17771,6 +17838,7 @@ impl App {
             bars: &self.current_waveform,
             progress,
             reveal: self.waveform_reveal_anim.value(),
+            crossfade_glow: self.crossfade_glow_anim.value(),
             edge_to_edge: false,
             on_seek: Message::SeekFraction,
         })
@@ -17870,8 +17938,9 @@ impl App {
             .unwrap_or_else(|| "True Shuffle".to_string());
 
         let tc_t = self.track_change_anim.value().clamp(0.0, 1.0);
-        let tc_alpha = (0.35 + 0.65 * tc_t).clamp(0.0, 1.0);
-        let tc_drop = ((1.0 - tc_t) * 5.0).max(0.0);
+        let mini_t = self.mini_enter_anim.value().clamp(0.0, 1.0);
+        let tc_alpha = ((0.35 + 0.65 * tc_t) * (0.25 + 0.75 * mini_t)).clamp(0.0, 1.0);
+        let tc_drop = ((1.0 - tc_t) * 5.0).max(0.0) + ((1.0 - mini_t) * 10.0).max(0.0);
         let body = row![
             art,
             container(
@@ -19845,7 +19914,7 @@ impl App {
             left: 32.0,
         });
 
-        let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
+        let enter_offset = (1.0 - self.view_enter_anim.value()) * 20.0;
         let centered = container(
             container(content)
                 .max_width(780.0)
@@ -21462,7 +21531,7 @@ impl App {
             left: 32.0,
         });
 
-        let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
+        let enter_offset = (1.0 - self.view_enter_anim.value()) * 20.0;
         let centered = container(
             container(content)
                 .max_width(820.0)
@@ -21709,7 +21778,7 @@ impl App {
             left: 32.0,
         });
 
-        let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
+        let enter_offset = (1.0 - self.view_enter_anim.value()) * 20.0;
         let centered = container(
             container(content)
                 .max_width(820.0)
@@ -22532,10 +22601,27 @@ impl App {
                 .into()
         };
 
-        let enter_offset = (1.0 - self.view_enter_anim.value()) * 14.0;
+        let view_t = self.view_enter_anim.value().clamp(0.0, 1.0);
+        let hero_offset = (1.0 - stagger_progress(view_t, 0.0, 0.72)) * 16.0;
+        let list_offset = (1.0 - stagger_progress(view_t, 0.14, 0.86)) * 20.0;
         let (hero_dom, hero_blend) = self.hero_ambient_color.value();
-        container(column![top_section, list_view].spacing(8).padding(iced::Padding {
-            top: 22.0 + enter_offset,
+        let hero_wrap = container(top_section).padding(iced::Padding {
+            top: hero_offset,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+        let list_wrap = container(list_view)
+            .padding(iced::Padding {
+                top: list_offset,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .height(Length::Fill)
+            .width(Length::Fill);
+        container(column![hero_wrap, list_wrap].spacing(8).padding(iced::Padding {
+            top: 22.0,
             right: m.main_pad_x,
             bottom: 10.0,
             left: m.main_pad_x,
@@ -23773,6 +23859,22 @@ impl App {
                 } else {
                     0.0
                 };
+                let depth_for = |center: Option<usize>| match center {
+                    Some(c) => match idx.abs_diff(c) {
+                        0 => 1.0_f32,
+                        1 => 0.58,
+                        2 => 0.40,
+                        _ => 0.28,
+                    },
+                    None => 0.78,
+                };
+                let cur_depth = depth_for(active_idx);
+                let depth_alpha = if using_closing {
+                    cur_depth
+                } else {
+                    let prev_depth = depth_for(self.lyrics_prev_active_idx);
+                    prev_depth + (cur_depth - prev_depth) * focus_progress
+                };
                 let is_active = active_idx == Some(idx);
                 let sz = if large {
                     17.0 + 6.0 * focus_t
@@ -23791,7 +23893,9 @@ impl App {
                             .font(if is_active { FONT_BOLD } else { FONT_MEDIUM }),
                     )
                     .on_press(Message::SeekToSeconds(line.time_secs))
-                    .style(move |th, s| theme::btn_lyric_line_animated(th, focus_t, a, s))
+                    .style(move |th, s| {
+                        theme::btn_lyric_line_animated(th, focus_t, depth_alpha, a, s)
+                    })
                     .padding(if large { [8, 12] } else { [5, 8] })
                     .width(Length::Fill),
                 );
@@ -23868,6 +23972,11 @@ impl App {
             return Space::new().width(0).height(0).into();
         };
 
+        let fs_t = self.fullscreen_anim.value().clamp(0.0, 1.0);
+        let top_t = stagger_progress(fs_t, 0.0, 0.65);
+        let stage_t = stagger_progress(fs_t, 0.08, 0.78);
+        let bottom_t = stagger_progress(fs_t, 0.18, 0.82);
+        let xfade_glow = self.crossfade_glow_anim.value().clamp(0.0, 1.0);
         let (ambient_dom, ambient_blend) = self.fs_ambient_color.value();
         let has_displayable_lyrics = self.fullscreen_has_displayable_lyrics();
         let split_t = self.fs_lyrics_split_anim.value().clamp(0.0, 1.0);
@@ -23945,6 +24054,27 @@ impl App {
                 })
                 .padding([4, 10])
                 .into()
+        } else {
+            Space::new().width(0).into()
+        };
+
+        let mixing_pill: Element<'_, Message> = if xfade_glow > 0.02 {
+            container(
+                text(format!("Mixing · {}", self.settings.mix_transition.label()))
+                    .size(11)
+                    .font(FONT_SEMIBOLD)
+                    .color(theme::with_alpha(accent, xfade_glow))
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([4, 10])
+            .style(move |th| {
+                let mut st = theme::segmented_track(th);
+                st.background = Some(theme::with_alpha(accent, 0.14 * xfade_glow).into());
+                st.border.color = theme::with_alpha(accent, 0.42 * xfade_glow);
+                st.border.width = 1.0;
+                st
+            })
+            .into()
         } else {
             Space::new().width(0).into()
         };
@@ -24031,12 +24161,14 @@ impl App {
             tooltip::Position::Bottom,
         );
 
+        let top_drop = ((1.0 - top_t) * 10.0).max(0.0);
         let top_bar = row![
             text(t.hdr_now_playing)
                 .size(11)
                 .font(FONT_SEMIBOLD)
                 .color(p.text_muted),
             fx_pill,
+            mixing_pill,
             drag_spacer,
             lyrics_status_el,
             button(text(t.btn_toggle_lyrics).size(11).font(FONT_MEDIUM))
@@ -24052,9 +24184,9 @@ impl App {
         ]
         .spacing(8)
         .align_y(Alignment::Center)
-        .height(Length::Fixed(36.0))
+        .height(Length::Fixed(36.0 + top_drop))
         .padding(iced::Padding {
-            top: 6.0,
+            top: 6.0 + top_drop,
             right: 12.0,
             bottom: 0.0,
             left: 32.0,
@@ -24064,18 +24196,40 @@ impl App {
         let is_narrow = self.window_size.width < 860.0;
         let body_pad_x = if is_narrow { 24.0 } else { 40.0 };
         let breathe = 0.965 + 0.035 * self.play_state_anim.value().clamp(0.0, 1.05);
-        let centered_art = (self.window_size.height - 320.0).clamp(180.0, 380.0) * breathe;
-        let split_art = (self.window_size.height - 380.0).clamp(150.0, 300.0) * breathe;
-        let art_sz = (centered_art + (split_art - centered_art) * split_t).max(120.0);
+        let centered_art = (self.window_size.height - 340.0).clamp(170.0, 360.0) * breathe;
+        let split_art = (self.window_size.height - 396.0).clamp(146.0, 290.0) * breathe;
+        let art_sz =
+            ((centered_art + (split_art - centered_art) * split_t) * (0.90 + 0.10 * stage_t))
+                .max(120.0);
+        let aura_sz = art_sz + 48.0;
         let tc_t = self.track_change_anim.value().clamp(0.0, 1.0);
-        let tc_alpha = (0.35 + 0.65 * tc_t).clamp(0.0, 1.0);
-        let tc_shift = (1.0 - tc_t) * 14.0 * self.track_change_dir;
+        let cover_tc = stagger_progress(tc_t, 0.0, 0.72);
+        let meta_tc = stagger_progress(tc_t, 0.16, 0.84);
+        let tc_alpha = (0.35 + 0.65 * meta_tc).clamp(0.0, 1.0);
+        let cover_shift = (1.0 - cover_tc) * 14.0 * self.track_change_dir;
+        let cover_pad = iced::Padding {
+            top: ((1.0 - cover_tc) * 6.0).max(0.0),
+            right: if cover_shift < 0.0 { -cover_shift } else { 0.0 },
+            bottom: 0.0,
+            left: if cover_shift > 0.0 { cover_shift } else { 0.0 },
+        };
+        let tc_shift = (1.0 - meta_tc) * 12.0 * self.track_change_dir;
         let tc_pad = iced::Padding {
-            top: ((1.0 - tc_t) * 6.0).max(0.0),
+            top: ((1.0 - meta_tc) * 6.0).max(0.0),
             right: if tc_shift < 0.0 { -tc_shift } else { 0.0 },
             bottom: 0.0,
             left: if tc_shift > 0.0 { tc_shift } else { 0.0 },
         };
+        let aura_color = ambient_dom
+            .map(|[r, g, b]| iced::Color::from_rgb8(r, g, b))
+            .unwrap_or(accent);
+        let aura_alpha = if ambient_dom.is_some() {
+            ambient_blend * (0.35 + 0.65 * stage_t)
+        } else {
+            0.22 * stage_t
+        };
+        let aura_boost =
+            (if self.is_playing() { 0.35 } else { 0.0 } + 0.65 * xfade_glow).clamp(0.0, 1.0);
 
         let big_art: Element<'_, Message> = if let Some(raw) = track.effective_artwork_url()
             && let Some(handle) = self
@@ -24116,9 +24270,28 @@ impl App {
             }
         });
 
+        let art_with_aura: Element<'_, Message> = stack![
+            canvas(AmbientCoverAura {
+                color: aura_color,
+                alpha: aura_alpha,
+                boost: aura_boost,
+            })
+            .width(Length::Fixed(aura_sz))
+            .height(Length::Fixed(aura_sz)),
+            container(big_art)
+                .width(Length::Fixed(aura_sz))
+                .height(Length::Fixed(aura_sz))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        ]
+        .into();
+
         let mut left_col = column![
-            container(big_art).width(Length::Fill).align_x(Alignment::Center),
-            row![
+            container(art_with_aura)
+                .padding(cover_pad)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            container(row![
                 column![
                     text(truncate_chars(&track.title, 48))
                         .size(24)
@@ -24153,17 +24326,25 @@ impl App {
                 ),
             ]
             .spacing(10)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center))
+            .padding(tc_pad),
         ]
-        .spacing(16)
-        .padding(tc_pad)
+        .spacing(8)
         .width(Length::Fill);
 
         if let Some(sub) = meta_sub.clone() {
             left_col = left_col.push(
-                text(sub)
-                    .size(12)
-                    .color(theme::with_alpha(p.text_muted, tc_alpha)),
+                container(
+                    text(sub)
+                        .size(12)
+                        .color(theme::with_alpha(p.text_muted, tc_alpha)),
+                )
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: tc_pad.right,
+                    bottom: 0.0,
+                    left: tc_pad.left,
+                }),
             );
         }
 
@@ -24348,6 +24529,7 @@ impl App {
                 bars: &self.current_waveform,
                 progress,
                 reveal: self.waveform_reveal_anim.value(),
+                crossfade_glow: xfade_glow,
                 edge_to_edge: false,
                 on_seek: Message::SeekFraction,
             })
@@ -24393,33 +24575,54 @@ impl App {
                 t.tip_previous,
                 tooltip::Position::Top,
             ),
-            icon_tooltip(
-                button(
-                    container(
-                        canvas(TransportIcon {
-                            kind: if playing {
-                                IconKind::Pause
-                            } else {
-                                IconKind::Play
-                            },
-                            color: p.play_cta_fg,
-                        })
-                        .width(Length::Fixed(17.0))
-                        .height(Length::Fixed(17.0)),
+            {
+                let fs_play_btn = icon_tooltip(
+                    button(
+                        container(
+                            canvas(TransportIcon {
+                                kind: if playing {
+                                    IconKind::Pause
+                                } else {
+                                    IconKind::Play
+                                },
+                                color: p.play_cta_fg,
+                            })
+                            .width(Length::Fixed(17.0))
+                            .height(Length::Fixed(17.0)),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
                     )
-                    .width(Length::Fill)
-                    .height(Length::Fill)
+                    .on_press(Message::TogglePlayPause)
+                    .style(theme::btn_play_primary)
+                    .padding(0)
+                    .width(Length::Fixed(44.0))
+                    .height(Length::Fixed(44.0)),
+                    if playing { t.tip_pause } else { t.tip_play },
+                    tooltip::Position::Top,
+                );
+                let pulse_p = self.play_pulse_anim.value().clamp(0.0, 1.0);
+                let centered_btn = container(fs_play_btn)
+                    .width(Length::Fixed(56.0))
+                    .height(Length::Fixed(56.0))
                     .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::TogglePlayPause)
-                .style(theme::btn_play_primary)
-                .padding(0)
-                .width(Length::Fixed(44.0))
-                .height(Length::Fixed(44.0)),
-                if playing { t.tip_pause } else { t.tip_play },
-                tooltip::Position::Top,
-            ),
+                    .align_y(Alignment::Center);
+                if pulse_p < 0.99 {
+                    stack![
+                        canvas(PlayPulseHalo {
+                            progress: pulse_p,
+                            accent,
+                        })
+                        .width(Length::Fixed(56.0))
+                        .height(Length::Fixed(56.0)),
+                        centered_btn,
+                    ]
+                } else {
+                    stack![centered_btn]
+                }
+            },
             icon_tooltip(
                 button(
                     canvas(TransportIcon {
@@ -24527,16 +24730,25 @@ impl App {
         .spacing(16)
         .align_y(Alignment::Center);
 
-        let bottom_stage = column![
-            scrubber_row,
-            container(transport_row)
-                .width(Length::Fill)
-                .align_x(Alignment::Center),
-        ]
-        .spacing(14)
+        let bottom_drop = ((1.0 - bottom_t) * 14.0).max(0.0);
+        let bottom_stage = container(
+            column![
+                scrubber_row,
+                container(transport_row)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            ]
+            .spacing(14)
+            .width(Length::Fill),
+        )
+        .padding(iced::Padding {
+            top: bottom_drop,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
         .width(Length::Fill);
 
-        let fs_t = self.fullscreen_anim.value().clamp(0.0, 1.0);
         let fs_slide = ((1.0 - fs_t) * 28.0).max(0.0);
         let fs_surface = container(
             column![
@@ -24750,33 +24962,54 @@ impl App {
                 t.tip_previous,
                 tooltip::Position::Top,
             ),
-            icon_tooltip(
-                button(
-                    container(
-                        canvas(TransportIcon {
-                            kind: if playing {
-                                IconKind::Pause
-                            } else {
-                                IconKind::Play
-                            },
-                            color: p.play_cta_fg,
-                        })
-                        .width(Length::Fixed(13.0))
-                        .height(Length::Fixed(13.0)),
+            {
+                let dock_play_btn = icon_tooltip(
+                    button(
+                        container(
+                            canvas(TransportIcon {
+                                kind: if playing {
+                                    IconKind::Pause
+                                } else {
+                                    IconKind::Play
+                                },
+                                color: p.play_cta_fg,
+                            })
+                            .width(Length::Fixed(13.0))
+                            .height(Length::Fixed(13.0)),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
                     )
-                    .width(Length::Fill)
-                    .height(Length::Fill)
+                    .on_press(Message::TogglePlayPause)
+                    .style(theme::btn_play_primary)
+                    .padding(0)
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0)),
+                    if playing { t.tip_pause } else { t.tip_play },
+                    tooltip::Position::Top,
+                );
+                let pulse_p = self.play_pulse_anim.value().clamp(0.0, 1.0);
+                let centered_btn = container(dock_play_btn)
+                    .width(Length::Fixed(48.0))
+                    .height(Length::Fixed(48.0))
                     .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::TogglePlayPause)
-                .style(theme::btn_play_primary)
-                .padding(0)
-                .width(Length::Fixed(36.0))
-                .height(Length::Fixed(36.0)),
-                if playing { t.tip_pause } else { t.tip_play },
-                tooltip::Position::Top,
-            ),
+                    .align_y(Alignment::Center);
+                if pulse_p < 0.99 {
+                    stack![
+                        canvas(PlayPulseHalo {
+                            progress: pulse_p,
+                            accent,
+                        })
+                        .width(Length::Fixed(48.0))
+                        .height(Length::Fixed(48.0)),
+                        centered_btn,
+                    ]
+                } else {
+                    stack![centered_btn]
+                }
+            },
             icon_tooltip(
                 button(
                     canvas(TransportIcon {
@@ -24878,6 +25111,7 @@ impl App {
             bars: &self.current_waveform,
             progress,
             reveal: self.waveform_reveal_anim.value(),
+            crossfade_glow: self.crossfade_glow_anim.value(),
             edge_to_edge: true,
             on_seek: Message::SeekFraction,
         })
@@ -27557,46 +27791,51 @@ mod tests {
             update_checking: false,
             update_stage: UpdateStage::Idle,
             update_download_progress: Arc::new(AtomicU8::new(0)),
-            dock_anim: EasedValue::with_curve(0.0, 220, EaseCurve::QuintOut),
-            sidebar_anim: EasedValue::with_curve(1.0, 190, EaseCurve::QuintOut),
-            right_panel_anim: EasedValue::with_curve(1.0, 210, EaseCurve::QuintOut),
-            view_enter_anim: EasedValue::with_curve(1.0, 190, EaseCurve::QuintOut),
-            waveform_reveal_anim: EasedValue::new(1.0, 220),
+            dock_anim: EasedValue::with_curve(0.0, 320, EaseCurve::QuintOut),
+            sidebar_anim: EasedValue::with_curve(1.0, 280, EaseCurve::QuintOut),
+            right_panel_anim: EasedValue::with_curve(1.0, 300, EaseCurve::QuintOut),
+            view_enter_anim: EasedValue::with_curve(1.0, 380, EaseCurve::QuintOut),
+            waveform_reveal_anim: EasedValue::with_curve(1.0, 540, EaseCurve::QuintOut),
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(1.0, 140),
-            toast_anim: EasedValue::with_curve(0.0, 180, EaseCurve::QuintOut),
-            dj_chat_anim: EasedValue::with_curve(0.0, 190, EaseCurve::SpringBack),
-            mix_popover_anim: EasedValue::with_curve(0.0, 185, EaseCurve::SpringBack),
-            output_device_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
-            profile_menu_anim: EasedValue::with_curve(0.0, 165, EaseCurve::SpringBack),
-            error_popover_anim: EasedValue::with_curve(0.0, 175, EaseCurve::SpringBack),
-            context_menu_anim: EasedValue::with_curve(0.0, 140, EaseCurve::SpringBack),
+            toast_anim: EasedValue::with_curve(0.0, 260, EaseCurve::QuintOut),
+            dj_chat_anim: EasedValue::with_curve(0.0, 260, EaseCurve::SpringBack),
+            mix_popover_anim: EasedValue::with_curve(0.0, 250, EaseCurve::SpringBack),
+            output_device_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            profile_menu_anim: EasedValue::with_curve(0.0, 230, EaseCurve::SpringBack),
+            error_popover_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            context_menu_anim: EasedValue::with_curve(0.0, 210, EaseCurve::SpringBack),
             closing_context_menu: None,
-            fullscreen_anim: EasedValue::with_curve(0.0, 240, EaseCurve::QuintOut),
-            onboarding_anim: EasedValue::with_curve(0.0, 230, EaseCurve::QuintOut),
-            onboarding_step_anim: EasedValue::with_curve(1.0, 175, EaseCurve::QuintOut),
+            fullscreen_anim: EasedValue::with_curve(0.0, 460, EaseCurve::QuintOut),
+            onboarding_anim: EasedValue::with_curve(0.0, 360, EaseCurve::QuintOut),
+            onboarding_step_anim: EasedValue::with_curve(1.0, 240, EaseCurve::QuintOut),
             list_filter_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
             xfade_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             eq_save_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
-            fs_lyrics_split_anim: EasedValue::with_curve(0.0, 420, EaseCurve::InOutCubic),
+            fs_lyrics_split_anim: EasedValue::with_curve(0.0, 580, EaseCurve::InOutCubic),
             closing_lyrics_data: None,
             closing_lyrics_active_idx: None,
-            lyric_focus_anim: EasedValue::with_curve(1.0, 240, EaseCurve::QuintOut),
+            lyric_focus_anim: EasedValue::with_curve(1.0, 320, EaseCurve::QuintOut),
             lyrics_prev_active_idx: None,
-            lyrics_panel_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
-            lyrics_fs_scroll_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
-            fs_ambient_color: EasedColor::new(520),
-            hero_ambient_color: EasedColor::new(480),
-            track_change_anim: EasedValue::with_curve(1.0, 260, EaseCurve::ExpoOut),
+            lyrics_panel_scroll_anim: EasedValue::with_curve(0.0, 420, EaseCurve::QuintOut),
+            lyrics_fs_scroll_anim: EasedValue::with_curve(0.0, 420, EaseCurve::QuintOut),
+            fs_ambient_color: EasedColor::new(850),
+            hero_ambient_color: EasedColor::new(720),
+            track_change_anim: EasedValue::with_curve(1.0, 420, EaseCurve::ExpoOut),
             track_change_dir: 1.0,
-            play_state_anim: EasedValue::with_curve(0.0, 240, EaseCurve::SpringBack),
+            play_state_anim: EasedValue::with_curve(0.0, 320, EaseCurve::SpringBack),
             mix_save_anim: EasedValue::with_curve(0.0, 165, EaseCurve::QuintOut),
             playback_notice_anim: EasedValue::with_curve(0.0, 200, EaseCurve::QuintOut),
             closing_playback_notice: None,
             shuffle_dot_anim: EasedValue::with_curve(0.0, 170, EaseCurve::SpringBack),
             repeat_dot_anim: EasedValue::with_curve(0.0, 170, EaseCurve::SpringBack),
             mix_dot_anim: EasedValue::with_curve(0.0, 170, EaseCurve::SpringBack),
+            crossfade_glow_anim: EasedValue::with_curve(0.0, 360, EaseCurve::QuintOut),
+            theme_veil_anim: EasedValue::with_curve(0.0, 280, EaseCurve::QuintOut),
+            theme_veil_color: iced::Color::TRANSPARENT,
+            play_pulse_anim: EasedValue::with_curve(1.0, 420, EaseCurve::QuintOut),
+            mini_enter_anim: EasedValue::with_curve(1.0, 320, EaseCurve::QuintOut),
             app_started_at: Instant::now(),
             anim_now: Instant::now(),
             script_manager: ScriptManagerHandle::new(scripts_dir, None),
@@ -27671,9 +27910,9 @@ mod tests {
             boot_audio_ready: true,
             boot_data_ready: true,
             boot_started_at: Instant::now(),
-            boot_splash_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
-            boot_logo_anim: EasedValue::with_curve(1.0, 420, EaseCurve::SpringBack),
-            boot_reveal_anim: EasedValue::with_curve(1.0, 520, EaseCurve::QuintOut),
+            boot_splash_anim: EasedValue::with_curve(0.0, 520, EaseCurve::QuintOut),
+            boot_logo_anim: EasedValue::with_curve(1.0, 560, EaseCurve::SpringBack),
+            boot_reveal_anim: EasedValue::with_curve(1.0, 720, EaseCurve::QuintOut),
             boot_progress_anim: EasedValue::with_curve(1.0, 260, EaseCurve::QuintOut),
         }
     }
@@ -29720,7 +29959,7 @@ mod tests {
         assert!(app.fs_lyrics_split_anim.is_active());
 
         // Settle split open at 1.0.
-        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(500)));
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(800)));
         assert!((app.fs_lyrics_split_anim.value() - 1.0).abs() < 1e-4);
 
         // Switching to a track with empty lyrics keeps closing_lyrics_data while collapsing.
@@ -29747,7 +29986,7 @@ mod tests {
         assert!(app.closing_lyrics_data.is_some());
         assert_eq!(app.fs_lyrics_split_anim.target(), 0.0);
 
-        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(500)));
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(800)));
         assert!((app.fs_lyrics_split_anim.value() - 0.0).abs() < 1e-4);
         assert!(app.closing_lyrics_data.is_none());
 
@@ -29857,7 +30096,7 @@ mod tests {
         assert_eq!(app.sidebar_anim.target(), 1.0);
         assert_eq!(app.right_panel_anim.target(), 1.0);
 
-        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(600)));
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(900)));
         assert_eq!(app.boot_splash_anim.value(), 0.0);
         assert_eq!(app.boot_reveal_anim.value(), 1.0);
         assert!(!app.has_active_animations());
@@ -29871,5 +30110,38 @@ mod tests {
         app.maybe_dismiss_boot_splash();
         assert!(!app.boot_splash_visible);
         assert_eq!(app.boot_splash_anim.target(), 0.0);
+    }
+
+    #[test]
+    fn cinematic_veil_pulse_mini_and_crossfade_glow_settle_to_zero_idle() {
+        let mut app = test_app();
+        app.settings.theme = ThemeMode::TrueShuffleDark;
+        let _ = app.update(Message::SelectTheme(ThemeMode::CatppuccinLatte));
+        assert!(app.theme_veil_anim.is_active());
+        assert!(app.theme_veil_anim.value() > 0.7);
+        assert!(app.has_active_animations());
+
+        let _ = app.update(Message::TogglePlayPause);
+        assert!(app.play_pulse_anim.is_active());
+        assert_eq!(app.play_pulse_anim.target(), 1.0);
+
+        let mini_id = window::Id::unique();
+        let _ = app.update(Message::MiniWindowOpened(mini_id));
+        assert!(app.mini_enter_anim.is_active());
+        assert_eq!(app.mini_enter_anim.target(), 1.0);
+
+        app.crossfade_glow_anim.set_target(1.0);
+        assert!(app.crossfade_glow_anim.is_active());
+
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(600)));
+        assert_eq!(app.theme_veil_anim.value(), 0.0);
+        assert_eq!(app.play_pulse_anim.value(), 1.0);
+        assert_eq!(app.mini_enter_anim.value(), 1.0);
+        assert_eq!(app.crossfade_glow_anim.value(), 1.0);
+
+        app.crossfade_glow_anim.set_target(0.0);
+        app.snap_all_popouts_closed();
+        assert_eq!(app.crossfade_glow_anim.value(), 0.0);
+        assert!(!app.has_active_animations());
     }
 }

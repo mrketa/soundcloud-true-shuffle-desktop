@@ -70,6 +70,7 @@ pub struct WaveformScrubber<'a, M> {
     pub bars: &'a [f32],
     pub progress: f32,
     pub reveal: f32,
+    pub crossfade_glow: f32,
     pub edge_to_edge: bool,
     pub on_seek: fn(f32) -> M,
 }
@@ -77,7 +78,7 @@ pub struct WaveformScrubber<'a, M> {
 pub struct WaveformState {
     dragging: bool,
     cache: Cache,
-    last_key: Cell<(u32, u32, u32, u32, u32, bool, bool, u32, u32)>,
+    last_key: Cell<(u32, u32, u32, u32, u32, bool, bool, u32, u32, u32, u32)>,
 }
 
 impl Default for WaveformState {
@@ -85,7 +86,7 @@ impl Default for WaveformState {
         Self {
             dragging: false,
             cache: Cache::new(),
-            last_key: Cell::new((0, 0, u32::MAX, u32::MAX, 0, false, false, 0, 0)),
+            last_key: Cell::new((0, 0, u32::MAX, u32::MAX, 0, false, false, 0, 0, 0, 0)),
         }
     }
 }
@@ -139,7 +140,6 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let _ = self.bars;
         let p = palette_of(theme);
         let accent = p.accent;
         let hovered = cursor.is_over(bounds);
@@ -149,8 +149,17 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
         let track_w = (bounds.width - pad_x * 2.0).max(1.0);
         let reveal = finite_clamp(self.reveal, 0.0, 1.0);
         let progress = finite_clamp(self.progress, 0.0, 1.0);
+        let glow = finite_clamp(self.crossfade_glow, 0.0, 1.0);
         let progress_px = (progress * track_w * 2.0).round() as u32;
         let reveal_q = (reveal * 200.0).round() as u32;
+        let glow_q = (glow * 100.0).round() as u32;
+        let bars_fp = (self.bars.len() as u32)
+            ^ self.bars.first().map(|v| v.to_bits()).unwrap_or(0)
+            ^ self
+                .bars
+                .get(self.bars.len() / 2)
+                .map(|v| v.to_bits())
+                .unwrap_or(0);
         let hover_pos = if hovered && !state.dragging {
             cursor.position_in(bounds)
         } else {
@@ -169,6 +178,8 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
             state.dragging,
             color_key(accent),
             color_key(p.overlay(0.14)),
+            glow_q,
+            bars_fp,
         );
         if state.last_key.get() != key {
             state.cache.clear();
@@ -177,6 +188,113 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
 
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
         let cy = bounds.height * 0.5;
+        let fill_w = track_w * progress;
+        let played_color = if active || glow > 0.01 {
+            let boost = if active { 0.06 } else { 0.0 } + 0.12 * glow;
+            Color {
+                r: (accent.r + boost).min(1.0),
+                g: (accent.g + boost).min(1.0),
+                b: (accent.b + boost).min(1.0),
+                a: accent.a,
+            }
+        } else {
+            accent
+        };
+
+        // Tall mode: cinematic rolling-wave vertical capsules for Fullscreen Now Playing.
+        if !self.edge_to_edge && bounds.height >= 24.0 && !self.bars.is_empty() {
+            let bar_count = 72usize.min(self.bars.len()).max(1);
+            let step = track_w / bar_count as f32;
+            let bar_w = (step * 0.62).clamp(2.0, 5.0);
+            let max_h = (bounds.height - 6.0).max(8.0);
+            let fill_x = pad_x + fill_w;
+            let hover_x = hover_pos.map(|pos| pad_x + finite_clamp(pos.x - pad_x, 0.0, track_w));
+
+            if glow > 0.01 {
+                let halo_h = (max_h * 0.85).max(12.0);
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(pad_x, cy - halo_h * 0.5),
+                        Size::new(track_w, halo_h),
+                        (halo_h * 0.5).into(),
+                    ),
+                    Color {
+                        a: 0.08 * glow,
+                        ..accent
+                    },
+                );
+            }
+
+            let unplayed_color = p.overlay(if active { 0.26 } else { 0.18 });
+            let preview_color = p.overlay(0.32);
+            for i in 0..bar_count {
+                let src_idx = (i * self.bars.len()) / bar_count;
+                let amp = finite_clamp(self.bars[src_idx], 0.08, 1.0);
+                let x_frac = if bar_count > 1 {
+                    i as f32 / (bar_count - 1) as f32
+                } else {
+                    0.0
+                };
+                let bar_t = ((reveal * 1.45) - x_frac * 0.45).clamp(0.0, 1.0);
+                let eased_t = bar_t * bar_t * (3.0 - 2.0 * bar_t);
+                let h = (max_h * amp * (0.14 + 0.86 * eased_t)).max(2.5);
+                let x = pad_x + i as f32 * step + (step - bar_w) * 0.5;
+                let center_x = x + bar_w * 0.5;
+                let y = cy - h * 0.5;
+                let r = (bar_w * 0.5).into();
+
+                let is_played = center_x <= fill_x;
+                if is_played && glow > 0.01 {
+                    frame.fill(
+                        &Path::rounded_rectangle(
+                            Point::new(x - 1.5, y - 2.0),
+                            Size::new(bar_w + 3.0, h + 4.0),
+                            ((bar_w + 3.0) * 0.5).into(),
+                        ),
+                        Color {
+                            a: 0.22 * glow,
+                            ..accent
+                        },
+                    );
+                }
+
+                let color = if is_played {
+                    played_color
+                } else if hover_x.is_some_and(|hx| center_x <= hx) {
+                    preview_color
+                } else {
+                    unplayed_color
+                };
+                frame.fill(&Path::rounded_rectangle(Point::new(x, y), Size::new(bar_w, h), r), color);
+            }
+
+            if glow > 0.01 && fill_w > 0.5 {
+                let beam_w = 18.0_f32;
+                let beam_x = (fill_x - beam_w * 0.5).clamp(pad_x, (pad_x + track_w - beam_w).max(pad_x));
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(beam_x, cy - max_h * 0.48),
+                        Size::new(beam_w.min(track_w), max_h * 0.96),
+                        6.0.into(),
+                    ),
+                    Color {
+                        a: 0.26 * glow,
+                        ..accent
+                    },
+                );
+            }
+
+            if active {
+                let knob_outer_r = 6.0_f32;
+                let knob_inner_r = 4.5_f32;
+                let knob_center = Point::new(fill_x, cy);
+                frame.fill(&Path::circle(knob_center, knob_outer_r), p.bg_base);
+                frame.fill(&Path::circle(knob_center, knob_inner_r), p.text_primary);
+            }
+            return;
+        }
+
+        // Minimalist thin rail mode (dock, apple music top bar, mini-player).
         let (track_h, track_y, radius, knob_cy, knob_outer_r) = if self.edge_to_edge {
             let h = (if active { 4.5 } else { 2.5 }) * (0.55 + 0.45 * reveal);
             let outer_r = (bounds.height * 0.5).min(5.5).max(2.5);
@@ -186,7 +304,21 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
             (h, cy - h * 0.5, h * 0.5, cy, 5.5_f32)
         };
         let knob_inner_r = (knob_outer_r - 1.0).max(1.5);
-        let fill_w = track_w * progress;
+
+        if glow > 0.01 {
+            let aura_h = (track_h + 6.0).min(bounds.height.max(track_h));
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(pad_x, cy - aura_h * 0.5),
+                    Size::new(track_w, aura_h),
+                    (aura_h * 0.5).into(),
+                ),
+                Color {
+                    a: 0.24 * glow,
+                    ..accent
+                },
+            );
+        }
 
         // Unplayed rail
         frame.fill(
@@ -197,6 +329,23 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
             ),
             p.overlay(if self.edge_to_edge { 0.12 } else { 0.14 }),
         );
+
+        // Soft accent reveal sheen while animating in
+        if reveal < 0.99 {
+            let sheen_w = (track_w * 0.22).max(16.0);
+            let sheen_x = pad_x + (track_w - sheen_w) * reveal;
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(sheen_x, track_y),
+                    Size::new(sheen_w.min(track_w), track_h),
+                    radius.into(),
+                ),
+                Color {
+                    a: 0.35 * (1.0 - reveal),
+                    ..accent
+                },
+            );
+        }
 
         // Subtle hover preview segment ahead of playhead
         if let Some(pos) = hover_pos {
@@ -215,16 +364,6 @@ impl<M> Program<M> for WaveformScrubber<'_, M> {
 
         // Played accent fill
         if fill_w > 0.5 {
-            let played_color = if active {
-                Color {
-                    r: (accent.r + 0.06).min(1.0),
-                    g: (accent.g + 0.06).min(1.0),
-                    b: (accent.b + 0.06).min(1.0),
-                    a: accent.a,
-                }
-            } else {
-                accent
-            };
             frame.fill(
                 &Path::rounded_rectangle(
                     Point::new(pad_x, track_y),

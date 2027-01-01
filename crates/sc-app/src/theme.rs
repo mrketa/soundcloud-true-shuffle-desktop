@@ -2883,12 +2883,14 @@ pub fn btn_subtle_alpha(theme: &Theme, status: button::Status, alpha: f32) -> bu
 pub fn btn_lyric_line_animated(
     theme: &Theme,
     focus_t: f32,
+    depth_alpha: f32,
     alpha: f32,
     status: button::Status,
 ) -> button::Style {
     let p = palette_of(theme);
     let f = focus_t.clamp(0.0, 1.0);
     let a = alpha.clamp(0.0, 1.0);
+    let depth = depth_alpha.clamp(0.20, 1.0);
     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let hover_alpha = p.overlay(if p.is_light { 0.06 } else { 0.08 });
     let bg = if f > 0.01 {
@@ -2905,7 +2907,8 @@ pub fn btn_lyric_line_animated(
         None
     };
     let text_mix = if hover { f.max(0.85) } else { f };
-    let text_color = mix_color(p.text_muted, p.text_primary, text_mix, a);
+    let text_a = if hover { a } else { a * depth };
+    let text_color = mix_color(p.text_muted, p.text_primary, text_mix, text_a);
     button::Style {
         background: bg,
         text_color,
@@ -3146,7 +3149,8 @@ mod tests {
             relative_luminance(light_clamped)
         );
 
-        let active_lyric = btn_lyric_line_animated(&dark_theme, 1.0, 1.0, button::Status::Active);
+        let active_lyric =
+            btn_lyric_line_animated(&dark_theme, 1.0, 1.0, 1.0, button::Status::Active);
         assert_eq!(active_lyric.border.width, 1.0);
 
         let pill = fx_badge_pill(&dark_theme);

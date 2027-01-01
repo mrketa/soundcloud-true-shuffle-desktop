@@ -54,6 +54,12 @@ pub fn ease_out_expo(t: f32) -> f32 {
     }
 }
 
+/// Computes a staggered quint-out sub-progress in `[0.0..=1.0]` from a master progress.
+#[inline]
+pub fn stagger_progress(master: f32, delay: f32, span: f32) -> f32 {
+    ease_out_quint(((master - delay) / span.max(1e-4)).clamp(0.0, 1.0))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EaseCurve {
     #[default]
@@ -328,6 +334,18 @@ mod tests {
         assert!((ease_out_expo(0.0) - 0.0).abs() < 1e-5);
         assert!((ease_out_expo(1.0) - 1.0).abs() < 1e-5);
         assert!(ease_out_expo(0.25) > ease_out_quint(0.25));
+    }
+
+    #[test]
+    fn stagger_progress_delays_and_clamps_cleanly() {
+        assert_eq!(stagger_progress(0.0, 0.2, 0.5), 0.0);
+        assert_eq!(stagger_progress(0.2, 0.2, 0.5), 0.0);
+        let mid = stagger_progress(0.45, 0.2, 0.5);
+        assert!(mid > 0.5 && mid < 1.0, "expected eased midpoint, got {mid}");
+        assert_eq!(stagger_progress(0.7, 0.2, 0.5), 1.0);
+        assert_eq!(stagger_progress(1.0, 0.2, 0.5), 1.0);
+        assert_eq!(stagger_progress(0.5, 0.5, 0.0), 0.0);
+        assert_eq!(stagger_progress(0.6, 0.5, 0.0), 1.0);
     }
 
     #[test]

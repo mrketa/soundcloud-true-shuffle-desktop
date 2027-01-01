@@ -1390,3 +1390,89 @@ impl<M> Program<M> for BootSplashWaveIcon {
         vec![frame.into_geometry()]
     }
 }
+
+/// Soft concentric translucent aura rendered behind the Fullscreen album artwork.
+pub struct AmbientCoverAura {
+    pub color: Color,
+    pub alpha: f32,
+    pub boost: f32,
+}
+
+impl<M> Program<M> for AmbientCoverAura {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let a = self.alpha.clamp(0.0, 1.0);
+        if a <= 0.005 {
+            return Vec::new();
+        }
+        let boost = self.boost.clamp(0.0, 1.0);
+        let mult = 1.0 + 0.45 * boost;
+        let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
+        let max_r = bounds.width.min(bounds.height) * 0.5;
+        let mut frame = Frame::new(renderer, bounds.size());
+        for (r_frac, base_a) in [(0.98_f32, 0.08_f32), (0.84, 0.13), (0.70, 0.18)] {
+            frame.fill(
+                &Path::circle(center, (max_r * r_frac).max(1.0)),
+                Color {
+                    a: (base_a * a * mult).clamp(0.0, 0.55),
+                    ..self.color
+                },
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Expanding, fading accent ring emitted around the primary Play/Pause button on click.
+pub struct PlayPulseHalo {
+    pub progress: f32,
+    pub accent: Color,
+}
+
+impl<M> Program<M> for PlayPulseHalo {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let p = self.progress.clamp(0.0, 1.0);
+        if p >= 0.99 {
+            return Vec::new();
+        }
+        let fade = 1.0 - p;
+        let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
+        let max_r = bounds.width.min(bounds.height) * 0.5;
+        let radius = max_r * (0.64 + 0.34 * p);
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.fill(
+            &Path::circle(center, radius),
+            Color {
+                a: 0.16 * fade * fade,
+                ..self.accent
+            },
+        );
+        frame.stroke(
+            &Path::circle(center, radius),
+            Stroke::default()
+                .with_width((2.2 * fade).max(0.8))
+                .with_color(Color {
+                    a: 0.58 * fade,
+                    ..self.accent
+                }),
+        );
+        vec![frame.into_geometry()]
+    }
+}
