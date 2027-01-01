@@ -58,7 +58,7 @@ SoundCloud's web player only shuffles the few dozen tracks currently loaded in y
 
 Because the app is written in native Rust instead of wrapping a Chromium browser (Electron), it uses a fraction of the resources and stays completely out of the way during games or heavy workloads.
 
-| Metric | SoundCloud in Chromium Browser *(typical)* | SoundCloud True Shuffle Desktop *(v0.4.1)* | Advantage |
+| Metric | SoundCloud in Chromium Browser *(typical)* | SoundCloud True Shuffle Desktop *(v0.4.2)* | Advantage |
 | --- | --- | --- | --- |
 | **Background / Tray RAM** | ~450 - 900 MB *(browser + renderer + GPU)* | **~57 MB Private** *(~7 MB Working Set)* | **~7 - 15x less RAM** |
 | **GPU Usage in Tray** | Active browser compositor & animations | **0% GPU** *(window surface destroyed)* | **Zero GPU contention** |
@@ -251,7 +251,7 @@ bash packaging/build-macos.sh
 bash packaging/build-linux.sh
 
 # Regenerate package manager manifests from checksums
-python3 packaging/generate-package-manifests.py --version 0.4.1 --checksums dist/SHA256SUMS.txt --out-dir dist/manifests
+python3 packaging/generate-package-manifests.py --version 0.4.2 --checksums dist/SHA256SUMS.txt --out-dir dist/manifests
 ```
 
 </details>

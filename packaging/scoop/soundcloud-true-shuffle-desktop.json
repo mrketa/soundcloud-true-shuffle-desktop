@@ -1,11 +1,11 @@
 {
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Lightweight native Rust SoundCloud player with True Shuffle, gapless dual-deck audio, low-RAM tray mode, and optional local AI DJ.",
   "homepage": "https://github.com/mrketa/soundcloud-true-shuffle-desktop",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/v0.4.1/SoundCloud-True-Shuffle-Desktop-v0.4.1-win64-portable.zip",
+      "url": "https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/download/v0.4.2/SoundCloud-True-Shuffle-Desktop-v0.4.2-win64-portable.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },

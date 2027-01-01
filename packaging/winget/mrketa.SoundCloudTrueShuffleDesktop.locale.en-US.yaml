@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: mrketa.SoundCloudTrueShuffleDesktop
-PackageVersion: 0.4.1
+PackageVersion: 0.4.2
 PackageLocale: en-US
 Publisher: mrketa
 PublisherUrl: https://github.com/mrketa
@@ -16,6 +16,6 @@ Tags:
   - audio-player
   - shuffle
   - rust
-ReleaseNotesUrl: https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/tag/v0.4.1
+ReleaseNotesUrl: https://github.com/mrketa/soundcloud-true-shuffle-desktop/releases/tag/v0.4.2
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
