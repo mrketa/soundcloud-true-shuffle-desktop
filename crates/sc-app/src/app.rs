@@ -55,8 +55,8 @@ use crate::drm_deck::{DrmDeck, DrmTelemetry};
 use crate::eq_editor::EqCurveEditor;
 use crate::i18n;
 use crate::icons::{
-    DjOrbIcon, IconKind, NavIcon, NavIconKind, PlayingBarsIcon, TransportIcon, TypingDotsIcon,
-    UiIcon, UiIconKind, brand_logo_handle,
+    BootSplashWaveIcon, DjOrbIcon, IconKind, NavIcon, NavIconKind, PlayingBarsIcon,
+    TransportIcon, TypingDotsIcon, UiIcon, UiIconKind, brand_logo_handle,
 };
 use crate::theme::{self, FONT_BOLD, FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD};
 use crate::updater::{
@@ -749,6 +749,7 @@ pub enum Message {
     ToggleKeepDrmEngineWarm,
     SelectOutputDevice(Option<String>),
     RefreshOutputDevices,
+    OutputDevicesLoaded(Vec<String>),
     ClearArtworkCache,
     ToggleMiniPlayer,
     ShowMainFromMini,
@@ -1591,6 +1592,16 @@ pub struct App {
     onboarding_step: OnboardingStep,
     sign_in_in_flight: bool,
     onboarding_auth_error: Option<String>,
+
+    // Fast-Boot Splash & Staggered Reveal
+    boot_splash_visible: bool,
+    boot_audio_ready: bool,
+    boot_data_ready: bool,
+    boot_started_at: Instant,
+    boot_splash_anim: EasedValue,
+    boot_logo_anim: EasedValue,
+    boot_reveal_anim: EasedValue,
+    boot_progress_anim: EasedValue,
 }
 
 fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
@@ -1599,13 +1610,18 @@ fn bezier_drag_msg(handle_idx: usize, x: f32, y: f32) -> Message {
 
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
-        let storage = match AppStorage::open_default() {
-            Ok(s) => Some(Arc::new(Mutex::new(s))),
-            Err(err) => {
-                crate::diagnostics::error("storage", format!("AppStorage::open_default failed: {err}"));
-                None
-            }
-        };
+        let storage = crate::take_initial_storage()
+            .or_else(|| match AppStorage::open_default() {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    crate::diagnostics::error(
+                        "storage",
+                        format!("AppStorage::open_default failed: {err}"),
+                    );
+                    None
+                }
+            })
+            .map(|s| Arc::new(Mutex::new(s)));
         let (mut settings, has_saved_settings) = storage
             .as_ref()
             .and_then(|st| {
@@ -1637,7 +1653,6 @@ impl App {
             })
             .unwrap_or((0, 0, Vec::new(), Vec::new()));
 
-        crate::drm_deck::sweep_stale_drm_temp_dirs();
         let http = reqwest::Client::builder()
             .user_agent(sc_api::DEFAULT_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
@@ -1649,33 +1664,12 @@ impl App {
         if let Ok(mut g) = MAIN_WINDOW_ID.lock() {
             *g = Some(main_id);
         }
-        let output_devices = sc_audio::list_output_devices();
+        let output_devices = Vec::new();
 
         let initial_vol = settings.volume;
-        let initial_sidebar = if settings.sidebar_collapsed {
-            0.0
-        } else {
-            1.0
-        };
-        let mut dj_voice_client = DjVoiceClient::new();
-        let mut dj_voice_status = DjVoiceStatus::Off;
-        let mut dj_pending_cold_open = false;
-        if settings.true_dj_enabled && settings.dj_voice_enabled {
-            let cache_dir = storage
-                .as_ref()
-                .and_then(|st| st.lock().ok().map(|g| g.base_dir().join("dj-voice")))
-                .unwrap_or_else(|| sc_storage::default_data_dir().join("dj-voice"));
-            match dj_voice_client.ensure_started(&cache_dir, settings.dj_voice_model) {
-                Ok(()) => {
-                    dj_voice_status = DjVoiceStatus::Starting;
-                    dj_pending_cold_open = true;
-                }
-                Err(err) => {
-                    crate::diagnostics::error("dj-voice", format!("boot start failed: {err}"));
-                    dj_voice_status = DjVoiceStatus::Error(err);
-                }
-            }
-        }
+        let dj_voice_client = DjVoiceClient::new();
+        let dj_voice_status = DjVoiceStatus::Off;
+        let dj_pending_cold_open = false;
         #[cfg(target_os = "macos")]
         let platform = crate::init_macos_platform(
             settings.global_hotkeys_enabled,
@@ -1889,9 +1883,9 @@ impl App {
             update_stage: UpdateStage::Idle,
             update_download_progress: Arc::new(AtomicU8::new(0)),
             dock_anim: EasedValue::with_curve(0.0, 220, EaseCurve::QuintOut),
-            sidebar_anim: EasedValue::with_curve(initial_sidebar, 190, EaseCurve::QuintOut),
-            right_panel_anim: EasedValue::with_curve(1.0, 210, EaseCurve::QuintOut),
-            view_enter_anim: EasedValue::with_curve(1.0, 190, EaseCurve::QuintOut),
+            sidebar_anim: EasedValue::with_curve(0.0, 280, EaseCurve::QuintOut),
+            right_panel_anim: EasedValue::with_curve(0.0, 300, EaseCurve::QuintOut),
+            view_enter_anim: EasedValue::with_curve(0.0, 260, EaseCurve::QuintOut),
             waveform_reveal_anim: EasedValue::new(1.0, 220),
             playhead_anim: EasedValue::new(0.0, 140),
             volume_anim: EasedValue::new(initial_vol, 140),
@@ -1904,11 +1898,7 @@ impl App {
             context_menu_anim: EasedValue::with_curve(0.0, 140, EaseCurve::SpringBack),
             closing_context_menu: None,
             fullscreen_anim: EasedValue::with_curve(0.0, 240, EaseCurve::QuintOut),
-            onboarding_anim: EasedValue::with_curve(
-                if onboarding_open { 1.0 } else { 0.0 },
-                230,
-                EaseCurve::QuintOut,
-            ),
+            onboarding_anim: EasedValue::with_curve(0.0, 230, EaseCurve::QuintOut),
             onboarding_step_anim: EasedValue::with_curve(1.0, 175, EaseCurve::QuintOut),
             list_filter_anim: EasedValue::with_curve(0.0, 160, EaseCurve::QuintOut),
             queue_tab_anim: EasedValue::with_curve(1.0, 150, EaseCurve::QuintOut),
@@ -2006,7 +1996,17 @@ impl App {
             onboarding_step: OnboardingStep::Appearance,
             sign_in_in_flight: false,
             onboarding_auth_error: None,
+            boot_splash_visible: true,
+            boot_audio_ready: false,
+            boot_data_ready: false,
+            boot_started_at: Instant::now(),
+            boot_splash_anim: EasedValue::with_curve(1.0, 340, EaseCurve::QuintOut),
+            boot_logo_anim: EasedValue::with_curve(0.0, 420, EaseCurve::SpringBack),
+            boot_reveal_anim: EasedValue::with_curve(0.0, 520, EaseCurve::QuintOut),
+            boot_progress_anim: EasedValue::with_curve(0.22, 260, EaseCurve::QuintOut),
         };
+        app.boot_logo_anim.reset_and_animate(0.0, 1.0);
+        app.sync_ambient_colors();
         app.apply_blocklist_to_queue();
 
         if let Some(platform) = &app.platform {
@@ -2349,6 +2349,50 @@ impl App {
             });
         self.mix_dot_anim
             .snap(if self.is_mix_active() { 1.0 } else { 0.0 });
+        self.boot_splash_visible = false;
+        self.boot_splash_anim.snap(0.0);
+        self.boot_logo_anim.snap(1.0);
+        self.boot_reveal_anim.snap(1.0);
+        self.boot_progress_anim.snap(1.0);
+        self.sidebar_anim
+            .snap(if self.settings.sidebar_collapsed {
+                0.0
+            } else {
+                1.0
+            });
+        self.right_panel_anim
+            .snap(if self.show_queue { 1.0 } else { 0.0 });
+    }
+
+    fn maybe_dismiss_boot_splash(&mut self) {
+        const BOOT_SPLASH_MIN_MS: u64 = 320;
+        const BOOT_SPLASH_MAX_MS: u64 = 1800;
+        if !self.boot_splash_visible {
+            return;
+        }
+        let elapsed_ms = self.boot_started_at.elapsed().as_millis() as u64;
+        let ready = self.boot_audio_ready && (self.boot_data_ready || self.onboarding_open);
+        if (ready && elapsed_ms >= BOOT_SPLASH_MIN_MS) || elapsed_ms >= BOOT_SPLASH_MAX_MS {
+            self.dismiss_boot_splash();
+        }
+    }
+
+    fn dismiss_boot_splash(&mut self) {
+        self.boot_splash_visible = false;
+        self.boot_progress_anim.set_target(1.0);
+        self.boot_splash_anim.set_target(0.0);
+        self.boot_reveal_anim.reset_and_animate(0.0, 1.0);
+        self.view_enter_anim.reset_and_animate(0.0, 1.0);
+        self.sync_ambient_colors();
+        if !self.settings.sidebar_collapsed {
+            self.sidebar_anim.set_target(1.0);
+        }
+        if self.show_queue {
+            self.right_panel_anim.set_target(1.0);
+        }
+        if self.onboarding_open {
+            self.onboarding_anim.reset_and_animate(0.0, 1.0);
+        }
     }
 
     fn is_dj_typing(&self) -> bool {
@@ -2411,6 +2455,11 @@ impl App {
             || self.shuffle_dot_anim.is_active()
             || self.repeat_dot_anim.is_active()
             || self.mix_dot_anim.is_active()
+            || self.boot_splash_visible
+            || self.boot_splash_anim.is_active()
+            || self.boot_logo_anim.is_active()
+            || self.boot_reveal_anim.is_active()
+            || self.boot_progress_anim.is_active()
             || ((self.dj_chat_open || self.dj_chat_anim.value() > 0.03)
                 && (self.has_animating_dj_bubbles()
                     || self.is_dj_typing()
@@ -2532,6 +2581,13 @@ impl App {
                 self.shuffle_dot_anim.tick(now);
                 self.repeat_dot_anim.tick(now);
                 self.mix_dot_anim.tick(now);
+                self.boot_splash_anim.tick(now);
+                self.boot_logo_anim.tick(now);
+                self.boot_reveal_anim.tick(now);
+                self.boot_progress_anim.tick(now);
+                if self.boot_splash_visible {
+                    self.maybe_dismiss_boot_splash();
+                }
                 let mut scroll_tasks = Vec::new();
                 if self.lyrics_panel_scroll_anim.is_active() {
                     let _ = self.lyrics_panel_scroll_anim.tick(now);
@@ -2721,6 +2777,33 @@ impl App {
             Message::Platform(ev) => self.handle_platform_event(ev),
             Message::RuntimeReady(handle) => {
                 self.rt_handle = Some(handle.clone());
+                handle.spawn_blocking(crate::drm_deck::sweep_stale_drm_temp_dirs);
+                if self.settings.true_dj_enabled
+                    && self.settings.dj_voice_enabled
+                    && !self.dj_voice_client.is_running()
+                {
+                    let cache_dir = self
+                        .storage
+                        .as_ref()
+                        .and_then(|st| st.lock().ok().map(|g| g.base_dir().join("dj-voice")))
+                        .unwrap_or_else(|| sc_storage::default_data_dir().join("dj-voice"));
+                    match self
+                        .dj_voice_client
+                        .ensure_started(&cache_dir, self.settings.dj_voice_model)
+                    {
+                        Ok(()) => {
+                            self.dj_voice_status = DjVoiceStatus::Starting;
+                            self.dj_pending_cold_open = true;
+                        }
+                        Err(err) => {
+                            crate::diagnostics::error(
+                                "dj-voice",
+                                format!("deferred boot start failed: {err}"),
+                            );
+                            self.dj_voice_status = DjVoiceStatus::Error(err);
+                        }
+                    }
+                }
                 if let Some(mut search_rx) = self.companion_search_rx.take() {
                     let search_cache = Arc::clone(&self.script_search_cache);
                     handle.spawn(async move {
@@ -2841,12 +2924,33 @@ impl App {
                         self.status_line = format!("Audio init error: {err}");
                     }
                 }
+                self.boot_audio_ready = true;
+                self.boot_progress_anim.set_target(
+                    if self.boot_data_ready || self.onboarding_open {
+                        1.0
+                    } else {
+                        0.65
+                    },
+                );
+                self.maybe_dismiss_boot_splash();
+                let devices_task = Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(sc_audio::list_output_devices)
+                            .await
+                            .unwrap_or_default()
+                    },
+                    Message::OutputDevicesLoaded,
+                );
                 if self.settings.update_check_enabled
                     && now_unix().saturating_sub(self.settings.last_update_check_unix)
                         >= UPDATE_CHECK_INTERVAL_SECS
                 {
-                    return self.start_update_check(false);
+                    return Task::batch([devices_task, self.start_update_check(false)]);
                 }
+                devices_task
+            }
+            Message::OutputDevicesLoaded(devices) => {
+                self.output_devices = devices;
                 Task::none()
             }
             Message::Tick => self.handle_tick(),
@@ -3001,6 +3105,11 @@ impl App {
                 self.dj_playlists_preloaded = false;
                 self.refresh_listening_stats();
                 self.refresh_dj_detected_genres();
+                self.boot_data_ready = true;
+                self.sync_ambient_colors();
+                self.boot_progress_anim
+                    .set_target(if self.boot_audio_ready { 1.0 } else { 0.72 });
+                self.maybe_dismiss_boot_splash();
                 if self.settings.scripts_enabled || self.companion_server.is_some() {
                     self.push_script_state_and_event(None);
                 }
@@ -9759,6 +9868,9 @@ impl App {
     }
 
     fn handle_tick_inner(&mut self) -> Task<Message> {
+        if self.boot_splash_visible {
+            self.maybe_dismiss_boot_splash();
+        }
         self.sync_indicator_dots();
         if self.is_playing() && self.main_window.is_some() {
             self.eq_anim_tick = self.eq_anim_tick.wrapping_add(1);
@@ -12904,10 +13016,18 @@ impl App {
         } else {
             main_area
         };
+        let reveal_t = self.boot_reveal_anim.value().clamp(0.0, 1.0);
+        let reveal_drop = ((1.0 - reveal_t) * 18.0).max(0.0);
         let layout = theme::theme_layout(self.settings.theme);
         let center_stage = container(center_body)
             .width(Length::Fill)
             .height(Length::Fill)
+            .padding(iced::Padding {
+                top: reveal_drop,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
             .clip(matches!(
                 layout,
                 theme::ThemeLayout::LiquidGlass
@@ -13059,6 +13179,7 @@ impl App {
             && self.current_track.is_some())
         .then(|| self.view_fullscreen_now_playing());
         let onboarding_overlay = self.view_onboarding();
+        let boot_splash = self.view_boot_splash();
         let error_popover = self.view_error_popover();
         let profile_menu = self.view_profile_menu();
         let output_device_popover = self.view_output_device_popover();
@@ -13074,6 +13195,9 @@ impl App {
             }
             if let Some(onb) = onboarding_overlay {
                 s = s.push(onb);
+            }
+            if let Some(bs) = boot_splash {
+                s = s.push(bs);
             }
             if let Some(ep) = error_popover {
                 s = s.push(ep);
@@ -13178,6 +13302,9 @@ impl App {
         if let Some(onb) = onboarding_overlay {
             s = s.push(onb);
         }
+        if let Some(bs) = boot_splash {
+            s = s.push(bs);
+        }
         s = s.push(resize_overlay);
         if let Some(ep) = error_popover {
             s = s.push(ep);
@@ -13201,6 +13328,82 @@ impl App {
             s = s.push(menu);
         }
         s.into()
+    }
+
+    fn view_boot_splash(&self) -> Option<Element<'_, Message>> {
+        let splash_t = self.boot_splash_anim.value();
+        if !self.boot_splash_visible && splash_t <= 0.02 {
+            return None;
+        }
+        let alpha = splash_t.clamp(0.0, 1.0);
+        let logo_t = self.boot_logo_anim.value();
+        let logo_alpha = (logo_t.clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+        let logo_sz = (58.0 + 14.0 * logo_t.clamp(0.0, 1.08)).max(48.0);
+        let logo_slide =
+            ((1.0 - logo_t) * 16.0).max(0.0) + ((1.0 - splash_t) * 12.0).max(0.0);
+        let phase = self
+            .anim_now
+            .saturating_duration_since(self.app_started_at)
+            .as_secs_f32();
+        let p = theme::palette(self.settings.theme);
+        let accent = theme::accent_color(self.settings.theme);
+        let stage_label = if !self.boot_audio_ready {
+            "Starting audio..."
+        } else if !self.boot_data_ready && !self.onboarding_open {
+            "Loading library..."
+        } else {
+            "Ready"
+        };
+        let drag_bar = mouse_area(Space::new().width(Length::Fill).height(Length::Fixed(36.0)))
+            .on_press(Message::DragWindow);
+        let center = container(
+            column![
+                image(brand_logo_handle())
+                    .width(logo_sz)
+                    .height(logo_sz)
+                    .border_radius(16.0)
+                    .content_fit(ContentFit::Contain),
+                text("True Shuffle")
+                    .size(22)
+                    .font(FONT_BOLD)
+                    .color(theme::with_alpha(p.text_primary, logo_alpha)),
+                canvas(BootSplashWaveIcon {
+                    phase,
+                    progress: self.boot_progress_anim.value(),
+                    alpha: logo_alpha,
+                    accent,
+                    track_bg: p.overlay(0.14),
+                })
+                .width(Length::Fixed(144.0))
+                .height(Length::Fixed(28.0)),
+                text(stage_label)
+                    .size(11.5)
+                    .font(FONT_MEDIUM)
+                    .color(theme::with_alpha(p.text_muted, logo_alpha)),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .padding(iced::Padding {
+                top: logo_slide,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+
+        let splash = container(column![drag_bar, center].width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |th| theme::boot_splash_surface_alpha(th, alpha));
+        if self.boot_splash_visible {
+            Some(iced::widget::opaque(splash).into())
+        } else {
+            Some(splash.into())
+        }
     }
 
     fn view_toast(&self) -> Option<Element<'_, Message>> {
@@ -27503,6 +27706,14 @@ mod tests {
             onboarding_step: OnboardingStep::Appearance,
             sign_in_in_flight: false,
             onboarding_auth_error: None,
+            boot_splash_visible: false,
+            boot_audio_ready: true,
+            boot_data_ready: true,
+            boot_started_at: Instant::now(),
+            boot_splash_anim: EasedValue::with_curve(0.0, 340, EaseCurve::QuintOut),
+            boot_logo_anim: EasedValue::with_curve(1.0, 420, EaseCurve::SpringBack),
+            boot_reveal_anim: EasedValue::with_curve(1.0, 520, EaseCurve::QuintOut),
+            boot_progress_anim: EasedValue::with_curve(1.0, 260, EaseCurve::QuintOut),
         }
     }
 
@@ -29653,5 +29864,48 @@ mod tests {
         // Pending native load still takes precedence and clamps to 0.0.
         app.active_stream_loading_gen = Some(42);
         assert_eq!(app.native_position_secs(&tel), 0.0);
+    }
+
+    #[test]
+    fn boot_splash_waits_for_readiness_respects_timeout_and_reveals_smoothly() {
+        let mut app = test_app();
+        app.boot_splash_visible = true;
+        app.boot_audio_ready = false;
+        app.boot_data_ready = false;
+        app.boot_splash_anim.snap(1.0);
+        app.boot_reveal_anim.snap(0.0);
+        app.sidebar_anim.snap(0.0);
+        app.right_panel_anim.snap(0.0);
+        app.boot_started_at = Instant::now();
+
+        assert!(app.has_active_animations());
+        app.maybe_dismiss_boot_splash();
+        assert!(app.boot_splash_visible);
+
+        // Ready after minimum anti-flicker window triggers fade-out and staggered reveal.
+        app.boot_audio_ready = true;
+        app.boot_data_ready = true;
+        app.boot_started_at = Instant::now() - Duration::from_millis(400);
+        app.maybe_dismiss_boot_splash();
+        assert!(!app.boot_splash_visible);
+        assert_eq!(app.boot_splash_anim.target(), 0.0);
+        assert_eq!(app.boot_reveal_anim.target(), 1.0);
+        assert_eq!(app.sidebar_anim.target(), 1.0);
+        assert_eq!(app.right_panel_anim.target(), 1.0);
+
+        let _ = app.update(Message::AnimFrame(Instant::now() + Duration::from_millis(600)));
+        assert_eq!(app.boot_splash_anim.value(), 0.0);
+        assert_eq!(app.boot_reveal_anim.value(), 1.0);
+        assert!(!app.has_active_animations());
+
+        // Timeout fallback guarantees boot never hangs offline.
+        app.boot_splash_visible = true;
+        app.boot_audio_ready = false;
+        app.boot_data_ready = false;
+        app.boot_splash_anim.snap(1.0);
+        app.boot_started_at = Instant::now() - Duration::from_millis(2000);
+        app.maybe_dismiss_boot_splash();
+        assert!(!app.boot_splash_visible);
+        assert_eq!(app.boot_splash_anim.target(), 0.0);
     }
 }

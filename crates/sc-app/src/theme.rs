@@ -2930,6 +2930,21 @@ pub fn queue_drop_indicator(theme: &Theme) -> container::Style {
     }
 }
 
+pub fn boot_splash_surface_alpha(theme: &Theme, alpha: f32) -> container::Style {
+    let p = palette_of(theme);
+    let a = alpha.clamp(0.0, 1.0);
+    let top = mix_color(p.bg_base, p.accent, if p.is_light { 0.08 } else { 0.12 }, a);
+    let grad = Linear::new(Radians(std::f32::consts::PI))
+        .add_stop(0.0, top)
+        .add_stop(0.48, with_alpha(p.bg_base, a))
+        .add_stop(1.0, with_alpha(p.bg_island, a));
+    container::Style {
+        background: Some(grad.into()),
+        text_color: Some(with_alpha(p.text_primary, a)),
+        ..Default::default()
+    }
+}
+
 pub fn fx_badge_pill(theme: &Theme) -> container::Style {
     let p = palette_of(theme);
     let bg = mix_color(p.bg_base, p.accent, if p.is_light { 0.14 } else { 0.24 }, 0.92);

@@ -1312,3 +1312,81 @@ impl<M> Program<M> for TypingDotsIcon {
         vec![frame.into_geometry()]
     }
 }
+
+/// Minimalist animated wave capsules and sleek progress pill for the boot splash screen.
+pub struct BootSplashWaveIcon {
+    pub phase: f32,
+    pub progress: f32,
+    pub alpha: f32,
+    pub accent: Color,
+    pub track_bg: Color,
+}
+
+impl<M> Program<M> for BootSplashWaveIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let a = self.alpha.clamp(0.0, 1.0);
+        let cx = bounds.width * 0.5;
+
+        // 5 undulating rounded wave capsules centered above the progress pill.
+        let bar_w = 3.5_f32;
+        let gap = 5.5_f32;
+        let count = 5usize;
+        let total_w = count as f32 * bar_w + (count - 1) as f32 * gap;
+        let start_x = cx - total_w * 0.5;
+        let wave_cy = 9.0_f32;
+        let bases = [0.42_f32, 0.72, 1.0, 0.72, 0.42];
+        for (i, &base) in bases.iter().enumerate() {
+            let mod_val = (self.phase * 4.2 + i as f32 * 0.85).sin() * 0.28 + 0.72;
+            let bar_h = (15.0 * base * mod_val).clamp(4.0, 16.0);
+            let x = start_x + i as f32 * (bar_w + gap);
+            let y = wave_cy - bar_h * 0.5;
+            let bar_a = ((0.55 + 0.45 * base) * a).clamp(0.0, 1.0);
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x, y),
+                    Size::new(bar_w, bar_h),
+                    (bar_w * 0.5).into(),
+                ),
+                Color { a: bar_a, ..self.accent },
+            );
+        }
+
+        // Sleek 140x3 px progress track pill with animated accent fill.
+        let track_w = 140.0_f32.min(bounds.width);
+        let track_h = 3.0_f32;
+        let track_x = cx - track_w * 0.5;
+        let track_y = bounds.height - track_h - 1.0;
+        frame.fill(
+            &Path::rounded_rectangle(
+                Point::new(track_x, track_y),
+                Size::new(track_w, track_h),
+                1.5.into(),
+            ),
+            Color {
+                a: self.track_bg.a * a,
+                ..self.track_bg
+            },
+        );
+        let fill_w = (track_w * self.progress.clamp(0.08, 1.0)).max(8.0);
+        frame.fill(
+            &Path::rounded_rectangle(
+                Point::new(track_x, track_y),
+                Size::new(fill_w, track_h),
+                1.5.into(),
+            ),
+            Color { a, ..self.accent },
+        );
+
+        vec![frame.into_geometry()]
+    }
+}

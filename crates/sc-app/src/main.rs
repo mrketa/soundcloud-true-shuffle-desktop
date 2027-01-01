@@ -27,6 +27,7 @@ use crate::app::App;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+static INITIAL_STORAGE_CELL: OnceLock<Mutex<Option<sc_storage::AppStorage>>> = OnceLock::new();
 #[cfg(not(target_os = "macos"))]
 static PLATFORM_HANDLE_CELL: OnceLock<Mutex<Option<PlatformHandle>>> = OnceLock::new();
 static PLATFORM_EVENTS_CELL: OnceLock<Mutex<Option<UnboundedReceiver<PlatformEvent>>>> =
@@ -63,6 +64,12 @@ pub fn init_macos_platform(
     Some(handle)
 }
 
+pub fn take_initial_storage() -> Option<sc_storage::AppStorage> {
+    INITIAL_STORAGE_CELL
+        .get()
+        .and_then(|m| m.lock().ok()?.take())
+}
+
 pub fn take_platform_events() -> Option<UnboundedReceiver<PlatformEvent>> {
     PLATFORM_EVENTS_CELL
         .get()
@@ -93,10 +100,14 @@ fn main() -> iced::Result {
         ),
     );
 
-    let settings = sc_storage::AppStorage::open_default()
-        .ok()
+    let initial_storage = sc_storage::AppStorage::open_default().ok();
+    let settings = initial_storage
+        .as_ref()
         .and_then(|st| st.db.load_settings().ok())
         .unwrap_or_default();
+    if let Some(st) = initial_storage {
+        let _ = INITIAL_STORAGE_CELL.set(Mutex::new(Some(st)));
+    }
     memory::configure_renderer_env(&settings);
 
     #[cfg(not(target_os = "macos"))]
